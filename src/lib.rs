@@ -8,6 +8,7 @@ pub mod devices;
 pub mod emoji;
 pub mod files;
 pub mod images;
+pub mod links;
 pub mod model;
 mod palette;
 pub mod renamed;

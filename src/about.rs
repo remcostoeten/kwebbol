@@ -63,7 +63,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Partly, "Polls", "Vote and see the results. You can't create a poll."),
     feature(Coverage::Partly, "Reactions", "Choose from six emoji."),
     feature(Coverage::Partly, "Mute", "On or off. You can't mute for a set time."),
-    feature(Coverage::Partly, "Links", "Previews show on messages you receive. Links can't be clicked."),
+    feature(Coverage::Partly, "Links", "Select a link or its preview to open it in your browser. Previews show only on messages you receive."),
     feature(Coverage::Missing, "Disappearing messages", "Messages stay in Kwebbol after their timer ends."),
     feature(Coverage::Missing, "View once", "A photo or video that reaches this computer stays in the chat."),
     feature(Coverage::Missing, "Forward a message", ""),
