@@ -1,0 +1,1023 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::*;
+use qrcode::{Color, QrCode};
+
+use async_channel::Sender;
+use gpui_kit::prelude::FluentBuilder;
+
+use gpui_kit::component::{FocusTrapElement, TitleBar, window_paddings};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+
+use crate::model::Filter;
+use crate::palette::px;
+use crate::palette::*;
+use crate::settings::{SIDEBAR_NARROWEST, SIDEBAR_RAIL, SIDEBAR_WIDEST, Settings, zoom_step};
+use crate::store::{Link, Store, StoreEvent};
+use crate::tray::{Action, Snapshot, Tray};
+use crate::ui::about::{About, AboutClosed};
+use crate::ui::call::CallBar;
+use crate::ui::conversation::Conversation;
+use crate::ui::parts::{text_button, window_button};
+use crate::ui::settings::{SettingsEvent, SettingsPage};
+use crate::ui::sidebar::{Sidebar, SidebarEvent};
+use crate::ui::status::{StatusClosed, StatusComposer};
+
+actions!(
+    kwebbel,
+    [Quit, Hide, Search, Find, NextChat, PreviousChat, Attach, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
+);
+
+const SIDEBAR_STEP: f32 = 24.;
+const SAVE_AFTER: Duration = Duration::from_millis(400);
+
+struct SidebarEdge;
+
+impl Render for SidebarEdge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+enum Page {
+    About(Entity<About>),
+    Settings(Entity<SettingsPage>),
+}
+
+impl Page {
+    fn view(&self) -> AnyView {
+        match self {
+            Self::About(page) => page.clone().into(),
+            Self::Settings(page) => page.clone().into(),
+        }
+    }
+}
+
+pub struct Messenger {
+    store: Entity<Store>,
+    sidebar: Entity<Sidebar>,
+    conversation: Entity<Conversation>,
+    call_bar: Entity<CallBar>,
+    status: Option<(Entity<StatusComposer>, Subscription)>,
+    page: Option<(Page, Subscription)>,
+    saving: Option<Task<()>>,
+    qr: Option<(SharedString, Arc<Image>)>,
+    focus: FocusHandle,
+    dialog_focus: FocusHandle,
+    tray: Option<Tray>,
+    tray_snapshot: Snapshot,
+    actions: Sender<Action>,
+    new_chat: Option<Entity<InputState>>,
+    new_chat_query: String,
+    new_chat_targets: Vec<(String, String)>,
+    new_chat_contacts_revision: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+/**
+ * @name bind_shortcuts
+ * @description Registers the app's keyboard shortcuts from the settings, skipping any that do not parse.
+ *
+ * @example
+ * bind_shortcuts(&settings, cx);
+ */
+pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
+    let actions: [(&str, Box<dyn gpui_kit::Action>); 18] = [
+        ("quit", Box::new(Quit)),
+        ("hide", Box::new(Hide)),
+        ("search", Box::new(Search)),
+        ("find", Box::new(Find)),
+        ("next_chat", Box::new(NextChat)),
+        ("previous_chat", Box::new(PreviousChat)),
+        ("attach", Box::new(Attach)),
+        ("voice", Box::new(Voice)),
+        ("settings", Box::new(OpenSettings)),
+        ("mute", Box::new(ToggleMute)),
+        ("pin", Box::new(TogglePin)),
+        ("new_chat", Box::new(NewChat)),
+        ("archive", Box::new(ToggleArchive)),
+        ("about", Box::new(OpenAbout)),
+        ("zoom_in", Box::new(ZoomIn)),
+        ("zoom_out", Box::new(ZoomOut)),
+        ("zoom_reset", Box::new(ZoomReset)),
+        ("sidebar", Box::new(ToggleSidebar)),
+    ];
+    let mut bindings = Vec::new();
+    if settings.shortcut("zoom_in") == "ctrl-=" {
+        bindings.extend(["ctrl-+", "ctrl-shift-=", "ctrl-shift-+"].map(|keys| KeyBinding::new(keys, ZoomIn, None)));
+    }
+    if settings.shortcut("zoom_out") == "ctrl--" {
+        bindings.extend(["ctrl-_", "ctrl-shift-_"].map(|keys| KeyBinding::new(keys, ZoomOut, None)));
+    }
+    for (name, action) in actions {
+        let keys = settings.shortcut(name);
+        match KeyBinding::load(&keys, action, None, false, None, cx) {
+            Ok(binding) => bindings.push(binding),
+            Err(_) => eprintln!("ignoring shortcut \"{keys}\" for {name}: not a valid keystroke"),
+        }
+    }
+    cx.bind_keys(bindings);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+}
+
+impl Messenger {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = cx.new(Store::new);
+        let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
+        let conversation = cx.new(|cx| Conversation::new(store.clone(), window, cx));
+        let call_bar = cx.new(|cx| CallBar::new(store.clone(), cx));
+        let (actions, action_rx) = async_channel::unbounded();
+        let settings = store.read(cx).settings().clone();
+        let contacts_revision = store.read(cx).contacts_revision();
+        let tray_snapshot = Snapshot {
+            unread: store.read(cx).unread_chats(),
+            notifications: settings.notifications,
+        };
+        let tray = crate::tray::start(tray_snapshot.clone(), actions.clone());
+        let subscriptions = vec![
+            cx.subscribe_in(&sidebar, window, Self::on_sidebar),
+            cx.subscribe_in(&store, window, Self::on_store),
+            cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+            cx.observe(&store, |this, store, cx| {
+                let code = store.read(cx).qr().cloned();
+                if this.qr.as_ref().map(|(c, _)| c) != code.as_ref() {
+                    this.qr = code.and_then(|code| qr_image(&code).map(|image| (code, image)));
+                }
+                let revision = store.read(cx).contacts_revision();
+                if this.new_chat_contacts_revision != revision {
+                    this.new_chat_contacts_revision = revision;
+                    if this.new_chat.is_some() {
+                        this.new_chat_targets = this.search_new_chat_targets(cx);
+                    }
+                }
+                this.sync_tray(cx);
+                cx.notify();
+            }),
+        ];
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(action) = action_rx.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.tray_action(action, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let keep_running = weak.upgrade().is_some_and(|this| this.read(cx).stays_in_tray(cx));
+            if keep_running {
+                window.minimize_window();
+            }
+            !keep_running
+        });
+        if crate::autostart::launched_at_login() && tray.is_some() {
+            window.minimize_window();
+        }
+        conversation.update(cx, |conversation, cx| conversation.focus_composer(window, cx));
+        Self {
+            store,
+            sidebar,
+            conversation,
+            call_bar,
+            status: None,
+            page: None,
+            saving: None,
+            qr: None,
+            focus: cx.focus_handle(),
+            dialog_focus: cx.focus_handle(),
+            tray,
+            tray_snapshot,
+            actions,
+            new_chat: None,
+            new_chat_query: String::new(),
+            new_chat_targets: Vec::new(),
+            new_chat_contacts_revision: contacts_revision,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn stays_in_tray(&self, cx: &App) -> bool {
+        self.tray.is_some() && self.store.read(cx).settings().close_to_tray
+    }
+
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (glyph, label) = if window.is_maximized() {
+            ("restore", "Restore")
+        } else {
+            ("maximize", "Maximize")
+        };
+        TitleBar::new()
+            .window_controls(false)
+            .h(px(34.))
+            .pr(px(8.))
+            .border_b_0()
+            .bg(themed_rgb(CANVAS))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        window_button("minimize", "Minimize").on_click(|_, window, _| window.minimize_window()),
+                    )
+                    .child(window_button(glyph, label).on_click(|_, window, _| window.zoom_window()))
+                    .child(window_button("close", "Close window").on_click(cx.listener(|this, _, window, cx| {
+                        if this.stays_in_tray(cx) {
+                            window.minimize_window();
+                        } else {
+                            window.remove_window();
+                        }
+                    }))),
+            )
+    }
+
+    fn sync_tray(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let snapshot = Snapshot {
+            unread: store.unread_chats(),
+            notifications: store.settings().notifications,
+        };
+        if snapshot != self.tray_snapshot {
+            self.tray_snapshot = snapshot.clone();
+            if let Some(tray) = &self.tray {
+                tray.update(snapshot);
+            }
+        }
+    }
+
+    fn tray_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::Show => window.activate_window(),
+            Action::OpenChat(chat) => {
+                window.activate_window();
+                self.open_chat(chat.into(), window, cx);
+            }
+            Action::ToggleNotifications => {
+                self.store.update(cx, |store, cx| {
+                    store.update_settings(|s| s.notifications = !s.notifications, cx)
+                });
+            }
+            Action::Quit => cx.quit(),
+        }
+    }
+
+    fn on_store(
+        &mut self,
+        store: &Entity<Store>,
+        event: &StoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = store.read(cx).settings().clone();
+        if !settings.notifications {
+            return;
+        }
+        let active = window.is_window_active();
+        let notices = match event {
+            StoreEvent::Incoming(notices) => notices,
+            StoreEvent::Ringing(notice) => {
+                crate::tray::notify(
+                    notice.title.clone(),
+                    notice.body.clone(),
+                    notice.chat.to_string(),
+                    Some("phone-incoming-call"),
+                    self.actions.clone(),
+                );
+                return;
+            }
+        };
+        let current = store.read(cx).current_id().cloned();
+        for notice in notices {
+            if active && current.as_ref() == Some(&notice.chat) {
+                continue;
+            }
+            let body = if settings.notification_previews {
+                notice.body.clone()
+            } else {
+                "New message".to_string()
+            };
+            crate::tray::notify(notice.title.clone(), body, notice.chat.to_string(), None, self.actions.clone());
+        }
+    }
+
+    fn on_sidebar(
+        &mut self,
+        _: &Entity<Sidebar>,
+        event: &SidebarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SidebarEvent::Open(id) => {
+                self.open_chat(id.clone(), window, cx);
+            }
+            SidebarEvent::NewChat => self.open_new_chat(window, cx),
+            SidebarEvent::NewStatus => self.open_status(window, cx),
+            SidebarEvent::Settings => self.toggle_settings(window, cx),
+            SidebarEvent::Search => self.focus_search(window, cx),
+        }
+    }
+
+    fn remeasure(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.read(cx).remeasure();
+        self.conversation.read(cx).remeasure();
+        window.refresh();
+    }
+
+    fn set_zoom(&mut self, change: fn(u32) -> u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.update_settings(|settings| settings.zoom = change(settings.zoom), cx)
+        });
+        crate::palette::apply_theme(self.store.read(cx).settings().theme, cx);
+        self.remeasure(window, cx);
+    }
+
+    fn change_sidebar(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.preview_settings(change, cx));
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_AFTER).await;
+            this.update(cx, |this, cx| {
+                this.store.update(cx, |store, cx| store.update_settings(|_| {}, cx));
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn sidebar_width(&self, window: &Window, cx: &App) -> f32 {
+        let frame = window_paddings(window);
+        let width = window.viewport_size().width - frame.left - frame.right;
+        self.store.read(cx).settings().sidebar_in(f32::from(width) / zoom())
+    }
+
+    fn on_edge_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let width = self.sidebar_width(window, cx);
+        let target = match event.keystroke.key.as_str() {
+            "left" if width <= SIDEBAR_NARROWEST => 0.,
+            "left" => width - SIDEBAR_STEP,
+            "right" if width <= SIDEBAR_RAIL => SIDEBAR_NARROWEST,
+            "right" => width + SIDEBAR_STEP,
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.change_sidebar(|settings| settings.drag_sidebar(target), cx);
+    }
+
+    fn render_edge(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("sidebar-edge")
+            .group("sidebar-edge")
+            .role(Role::Splitter)
+            .aria_label("Width of the chat list")
+            .aria_min_numeric_value(SIDEBAR_RAIL as f64)
+            .aria_max_numeric_value(SIDEBAR_WIDEST as f64)
+            .aria_numeric_value(width as f64)
+            .focusable()
+            .tab_index(0)
+            .absolute()
+            .top_0()
+            .bottom(px(8.))
+            .left(px(width - 5.))
+            .w(px(9.))
+            .flex()
+            .justify_center()
+            .occlude()
+            .cursor_col_resize()
+            .focus_visible(|style| style.bg(themed_rgb(FOCUS)))
+            .child(
+                div()
+                    .h_full()
+                    .w(px(3.))
+                    .rounded(px(2.))
+                    .group_hover("sidebar-edge", |style| style.bg(themed_rgb(WAVE))),
+            )
+            .on_drag(SidebarEdge, |_, _, _, cx| cx.new(|_| SidebarEdge))
+            .on_key_down(cx.listener(Self::on_edge_key))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.change_sidebar(
+                        |settings| {
+                            settings.sidebar_width = None;
+                            settings.sidebar_collapsed = false;
+                        },
+                        cx,
+                    );
+                }
+            }))
+    }
+
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.page, Some((Page::Settings(_), _))) {
+            self.close_page(window, cx);
+            return;
+        }
+        let page = cx.new(|cx| SettingsPage::new(self.store.clone(), window, cx));
+        let events = cx.subscribe_in(&page, window, |this, _, event: &SettingsEvent, window, cx| match event {
+            SettingsEvent::Closed => this.close_page(window, cx),
+            SettingsEvent::About => this.toggle_about(window, cx),
+            SettingsEvent::Changed => {
+                let enter_sends = this.store.read(cx).settings().enter_sends;
+                this.conversation
+                    .update(cx, |conversation, cx| conversation.set_enter_sends(enter_sends, cx));
+                this.remeasure(window, cx);
+            }
+        });
+        self.page = Some((Page::Settings(page), events));
+        cx.notify();
+    }
+
+    fn toggle_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.page, Some((Page::About(_), _))) {
+            self.close_page(window, cx);
+            return;
+        }
+        let page = cx.new(|cx| About::new(window, cx));
+        let events = cx.subscribe_in(&page, window, |this, _, _: &AboutClosed, window, cx| {
+            this.close_page(window, cx);
+        });
+        self.page = Some((Page::About(page), events));
+        cx.notify();
+    }
+
+    fn close_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = None;
+        self.conversation.update(cx, |c, cx| c.focus_composer(window, cx));
+        cx.notify();
+    }
+
+    fn open_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = cx.new(|cx| StatusComposer::new(self.store.clone(), window, cx));
+        let closed = cx.subscribe_in(&composer, window, |this, _, _: &StatusClosed, window, cx| {
+            this.close_status(window, cx);
+        });
+        self.status = Some((composer, closed));
+        cx.notify();
+    }
+
+    fn close_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status = None;
+        self.conversation.update(cx, |c, cx| c.focus_composer(window, cx));
+        cx.notify();
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).settings().sidebar_collapsed {
+            self.change_sidebar(|settings| settings.sidebar_collapsed = false, cx);
+        }
+        self.conversation.update(cx, |c, cx| {
+            c.close_menu(cx);
+        });
+        self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+    }
+
+    fn step_chat(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let order = store.visible(Filter::All, "");
+        if order.is_empty() {
+            return;
+        }
+        let at = store
+            .current_id()
+            .and_then(|current| order.iter().position(|id| id == current));
+        let next = match at {
+            Some(at) => (at as isize + step).clamp(0, order.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.open_chat(order[next].clone(), window, cx);
+    }
+
+    fn open_chat(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = None;
+        self.conversation
+            .update(cx, |conversation, cx| conversation.open(id, window, cx));
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.store.read(cx).linked() {
+            if event.keystroke.key == "escape" && self.page.is_some() {
+                self.close_page(window, cx);
+            }
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let key = keystroke.key.as_str();
+
+        if self.conversation.read(cx).lightbox_open() {
+            let handled = match key {
+                "escape" => {
+                    self.conversation.update(cx, |c, cx| c.close_lightbox(window, cx));
+                    true
+                }
+                "left" => {
+                    self.conversation.update(cx, |c, cx| c.step_lightbox(-1, window, cx));
+                    true
+                }
+                "right" => {
+                    self.conversation.update(cx, |c, cx| c.step_lightbox(1, window, cx));
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if key == "enter"
+            && modifiers.control
+            && !self.store.read(cx).settings().enter_sends
+            && self.conversation.read(cx).composer_focused(window, cx)
+        {
+            self.conversation.update(cx, |c, cx| c.send(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        let in_search = self.sidebar.read(cx).search_focused(window, cx);
+        let in_list = self.sidebar.read(cx).list_focused(window);
+
+        if (in_search || in_list) && !modifiers.modified() && (key == "up" || key == "down") {
+            let step = if key == "down" { 1 } else { -1 };
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.move_cursor(step, window, cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        if in_list && key == "enter" {
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.open_cursor_or_first(cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        if key != "escape" {
+            return;
+        }
+        cx.stop_propagation();
+        if self.status.is_some() {
+            self.close_status(window, cx);
+            return;
+        }
+        if self.new_chat.take().is_some() {
+            self.conversation.update(cx, |c, cx| c.focus_composer(window, cx));
+            cx.notify();
+            return;
+        }
+        if self.page.is_some() {
+            self.close_page(window, cx);
+            return;
+        }
+        if self.conversation.update(cx, |c, cx| c.cancel_compose(window, cx)) {
+            return;
+        }
+        if self.conversation.update(cx, |c, cx| c.close_menu(cx)) {
+            return;
+        }
+        if self.conversation.update(cx, |c, cx| c.pause_recording(cx)) {
+            return;
+        }
+        if self.conversation.read(cx).is_find_open() && !in_search {
+            self.conversation.update(cx, |c, cx| {
+                c.close_find(window, cx);
+                c.focus_composer(window, cx);
+            });
+            return;
+        }
+        if self.sidebar.read(cx).has_query(cx) {
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.clear_search(window, cx));
+            return;
+        }
+        if in_search || in_list {
+            self.conversation
+                .update(cx, |c, cx| c.focus_composer(window, cx));
+        }
+    }
+
+    fn open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name or phone number with country code"));
+        let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    this.new_chat_query = input.read(cx).value().to_string();
+                    let targets = this.search_new_chat_targets(cx);
+                    this.new_chat_targets = targets;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some((jid, name)) = this.new_chat_targets.first().cloned() {
+                        this.start_chat(jid, name, window, cx);
+                    }
+                }
+                _ => {}
+            }
+        });
+        self._subscriptions.push(subscription);
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.new_chat_query.clear();
+        self.new_chat_targets = self.search_new_chat_targets(cx);
+        self.new_chat_contacts_revision = self.store.read(cx).contacts_revision();
+        self.new_chat = Some(input);
+        cx.notify();
+    }
+
+    fn search_new_chat_targets(&self, cx: &App) -> Vec<(String, String)> {
+        let query = self.new_chat_query.trim();
+        let digits: String = query.chars().filter(char::is_ascii_digit).collect();
+        let looks_like_number = digits.len() >= 8
+            && query.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')'));
+        let mut targets = Vec::new();
+        if looks_like_number {
+            let digits = digits.trim_start_matches("00").to_string();
+            targets.push((format!("{digits}@s.whatsapp.net"), String::new()));
+        }
+        targets.extend(self.store.read(cx).contacts(query));
+        targets
+    }
+
+    fn start_chat(&mut self, jid: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.store.update(cx, |store, cx| store.start_chat(jid, name, cx));
+        self.new_chat = None;
+        self.open_chat(id, window, cx);
+    }
+
+    fn render_new_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let targets = self.new_chat_targets.clone();
+        let input = self.new_chat.clone();
+        deferred(
+            div()
+                .id("new-chat-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x000000b0))
+                .flex()
+                .justify_center()
+                .pt(px(120.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.new_chat = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("new-chat")
+                        .role(Role::Dialog)
+                        .aria_label("New chat")
+                        .tab_group()
+                        .w(px(480.))
+                        .max_h(px(520.))
+                        .p(px(16.))
+                        .rounded(px(14.))
+                        .bg(themed_rgb(SHEET))
+                        .border_1()
+                        .border_color(themed_rgb(MENU_LINE))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(div().text_size(text_px(18.)).font_weight(FontWeight(650.)).px(px(4.)).child("New chat"))
+                        .child(
+                            div()
+                                .h(px(38.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .bg(themed_rgb(FIELD))
+                                .flex()
+                                .items_center()
+                                .when_some(input, |el, input| {
+                                    el.child(div().flex_1().child(Input::new(&input).appearance(false)))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("new-chat-results")
+                                .flex()
+                                .flex_col()
+                                .overflow_y_scroll()
+                                .when(targets.is_empty(), |el| {
+                                    el.child(
+                                        div().py(px(12.)).child(
+                                            gpui_empty_states::EmptyState::new("new-chat-empty", "No matching contacts")
+                                                .description("Type a name from your contacts, or a number with its country code, like +31 6 12345678.")
+                                                .illustration(gpui_empty_states::Illustration::Search)
+                                                .colors(crate::ui::parts::empty_colors(SHEET))
+                                                .animated(true),
+                                        ),
+                                    )
+                                })
+                                .children(targets.into_iter().enumerate().map(|(ix, (jid, name))| {
+                                    let number = crate::model::phone_label(&jid);
+                                    let title = if name.is_empty() { format!("Message {number}") } else { name.clone() };
+                                    let (target_jid, target_name) = (jid.clone(), name.clone());
+                                    div()
+                                        .id(("new-chat-target", ix))
+                                        .role(Role::Button)
+                                        .aria_label(title.clone())
+                                        .aria_description(number.clone())
+                                        .focusable()
+                                        .tab_index(0)
+                                        .focus_visible(|style| style.bg(themed_rgb(FOCUS)))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(12.))
+                                        .px(px(10.))
+                                        .py(px(8.))
+                                        .rounded(px(8.))
+                                        .cursor_pointer()
+                                        .when(ix == 0, |el| el.bg(themed_rgb(ACTIVE)))
+                                        .hover(|s| s.bg(themed_rgb(HOVER)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_chat(target_jid.clone(), target_name.clone(), window, cx)
+                                        }))
+                                        .child(crate::ui::parts::avatar(
+                                            crate::model::initials(if name.is_empty() { &number } else { &name }),
+                                            crate::model::tint_for(&jid),
+                                            32.,
+                                        ))
+                                        .child(
+                                            div()
+                                                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                                                .child(div().text_size(text_px(12.)).text_color(themed_rgb(tertiary())).child(number)),
+                                        )
+                                })),
+                        )
+                        .focus_trap("new-chat-trap", &self.dialog_focus),
+                ),
+        )
+        .with_priority(3)
+    }
+
+    fn render_closed(&self, reason: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("messages-closed")
+                    .role(Role::Alert)
+                    .aria_label(format!("Your messages could not be opened: {reason}"))
+                    .w(px(460.))
+                    .p(px(32.))
+                    .rounded(px(14.))
+                    .bg(themed_rgb(SHEET))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(text_px(22.))
+                            .line_height(text_px(28.))
+                            .font_weight(FontWeight(650.))
+                            .child("Your messages could not be opened"),
+                    )
+                    .child(div().text_color(themed_rgb(SECONDARY)).child(reason))
+                    .child(
+                        div()
+                            .text_color(themed_rgb(tertiary()))
+                            .child("Nothing was changed or removed. Fix the cause, then try again."),
+                    )
+                    .child(
+                        text_button("reopen", "Try again", true).on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |store, cx| store.open_database(cx));
+                        })),
+                    ),
+            )
+    }
+
+    fn render_pairing(&self, cx: &App) -> impl IntoElement {
+        let connecting = self.store.read(cx).link() == Link::Connecting && self.qr.is_none();
+        let step = |number: &'static str, text: &'static str| {
+            div()
+                .flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .size(px(22.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(themed_rgb(NEST))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(text_px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(number),
+                )
+                .child(div().text_color(themed_rgb(SECONDARY)).line_height(text_px(22.)).child(text))
+        };
+        let code: AnyElement = match &self.qr {
+            Some((_, image)) => div()
+                .size(px(280.))
+                .rounded(px(12.))
+                .bg(themed_rgb(STRONG))
+                .p(px(14.))
+                .child(img(image.clone()).size_full())
+                .into_any_element(),
+            None => div()
+                .size(px(280.))
+                .rounded(px(12.))
+                .bg(themed_rgb(BAND))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(themed_rgb(tertiary()))
+                .child(if connecting { "Connecting to WhatsApp…" } else { "Preparing a code…" })
+                .into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(56.))
+                    .p(px(40.))
+                    .rounded(px(14.))
+                    .bg(themed_rgb(SHEET))
+                    .child(
+                        div()
+                            .w(px(340.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .text_size(text_px(26.))
+                                    .line_height(text_px(30.))
+                                    .font_weight(FontWeight(650.))
+                                    .child("Link your WhatsApp"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(themed_rgb(tertiary()))
+                                    .mb(px(6.))
+                                    .child("Kwebbel links as a companion device, like WhatsApp Web. Your phone stays the main device."),
+                            )
+                            .child(step("1", "Open WhatsApp on your phone."))
+                            .child(step("2", "Go to Settings, then Linked devices."))
+                            .child(step("3", "Tap Link a device and scan this code.")),
+                    )
+                    .child(code),
+            )
+    }
+}
+
+impl Render for Messenger {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let linked = self.store.read(cx).linked();
+        let error = self.store.read(cx).error().cloned();
+        let side = self.sidebar_width(window, cx);
+        let root = div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(themed_rgb(CANVAS))
+            .text_color(themed_rgb(PRIMARY))
+            .font_family("Inter")
+            .text_size(text_px(13.5))
+            .line_height(text_px(19.5))
+            .capture_key_down(cx.listener(Self::on_key))
+            .on_action(cx.listener(|_, _: &Hide, window, _| window.minimize_window()))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.toggle_settings(window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.set_zoom(|zoom| zoom_step(zoom, true), window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.set_zoom(|zoom| zoom_step(zoom, false), window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.set_zoom(|_| 100, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenAbout, window, cx| this.toggle_about(window, cx)))
+            .when(cfg!(target_os = "linux"), |el| el.child(self.render_title_bar(window, cx)))
+            .when_some(error, |el, message| {
+                el.child(
+                    div()
+                        .id("app-error")
+                        .role(Role::Alert)
+                        .aria_label(message.clone())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .py(px(10.))
+                        .bg(themed_rgb(ACCENT))
+                        .text_color(themed_rgb(ON_ACCENT))
+                        .child(message)
+                        .child(
+                            div()
+                                .id("dismiss-app-error")
+                                .role(Role::Button)
+                                .aria_label("Dismiss error")
+                                .focusable()
+                                .tab_index(0)
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(themed_rgb(MENU_HOVER)).text_color(themed_rgb(STRONG)))
+                                .focus_visible(|style| style.bg(themed_rgb(FOCUS)).text_color(themed_rgb(STRONG)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| store.clear_error(cx));
+                                }))
+                                .child("Dismiss"),
+                        ),
+                )
+            });
+        if let Some(reason) = self.store.read(cx).closed().cloned() {
+            return root.child(self.render_closed(reason, cx));
+        }
+        let page = self.page.as_ref().map(|(page, _)| page.view());
+        if !linked {
+            return match page {
+                Some(page) => root.child(div().flex_1().min_h(px(0.)).pl(px(8.)).child(page)),
+                None => root.child(self.render_pairing(cx)),
+            };
+        }
+        root.on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
+        .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+            this.change_sidebar(|settings| settings.sidebar_collapsed = !settings.sidebar_collapsed, cx);
+        }))
+        .on_action(cx.listener(|this, _: &Find, window, cx| {
+            this.page = None;
+            this.conversation.update(cx, |c, cx| c.open_find(window, cx));
+        }))
+        .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
+        .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
+        .on_action(cx.listener(|this, _: &Attach, _, cx| {
+            this.page = None;
+            this.conversation.update(cx, |c, cx| c.pick_file(cx));
+        }))
+        .on_action(cx.listener(|this, _: &Voice, window, cx| {
+            this.page = None;
+            this.conversation.update(cx, |c, cx| c.start_recording(window, cx));
+        }))
+        .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
+            this.store.update(cx, |store, cx| store.toggle_mute(cx));
+        }))
+        .on_action(cx.listener(|this, _: &TogglePin, _, cx| {
+            this.store.update(cx, |store, cx| store.toggle_pin(cx));
+        }))
+        .on_action(cx.listener(|this, _: &ToggleArchive, _, cx| {
+            this.store.update(cx, |store, cx| store.toggle_archive(cx));
+        }))
+        .on_action(cx.listener(|this, _: &NewChat, window, cx| this.open_new_chat(window, cx)))
+        .when(self.new_chat.is_some(), |el| el.child(self.render_new_chat(cx)))
+        .when_some(self.status.as_ref().map(|(composer, _)| composer.clone()), |el, composer| {
+            el.child(deferred(composer).with_priority(3))
+        })
+        .child(self.call_bar.clone())
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .relative()
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SidebarEdge>, _, cx| {
+                    let width = f32::from(event.event.position.x - event.bounds.left()) / zoom();
+                    this.change_sidebar(|settings| settings.drag_sidebar(width), cx);
+                }))
+                .child(
+                    AnyView::from(self.sidebar.clone())
+                        .cached(StyleRefinement::default().h_full().w(px(side)).flex_none()),
+                )
+                .child(
+                    page
+                        .unwrap_or_else(|| AnyView::from(self.conversation.clone()))
+                        .cached(StyleRefinement::default().h_full().flex_1().min_w(px(0.))),
+                )
+                .child(self.render_edge(side, cx)),
+        )
+    }
+}
+
+fn qr_image(code: &str) -> Option<Arc<Image>> {
+    let qr = QrCode::new(code.as_bytes()).ok()?;
+    let width = qr.width();
+    let mut svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {width}" shape-rendering="crispEdges"><rect width="{width}" height="{width}" fill="#fff"/>"##
+    );
+    for (ix, color) in qr.to_colors().into_iter().enumerate() {
+        if color == Color::Dark {
+            svg.push_str(&format!(
+                r##"<rect x="{}" y="{}" width="1" height="1" fill="#000"/>"##,
+                ix % width,
+                ix / width
+            ));
+        }
+    }
+    svg.push_str("</svg>");
+    Some(Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())))
+}

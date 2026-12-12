@@ -1,0 +1,122 @@
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Coverage {
+    Covered,
+    Partly,
+    Missing,
+    Extra,
+}
+
+impl Coverage {
+    pub const ALL: [Coverage; 4] = [Self::Covered, Self::Partly, Self::Missing, Self::Extra];
+
+    /**
+     * @name label
+     * @description The name of this group of features in the app.
+     *
+     * @example
+     * assert_eq!(Coverage::Partly.label(), "Partly");
+     */
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Covered => "Covered",
+            Self::Partly => "Partly",
+            Self::Missing => "Not yet",
+            Self::Extra => "Extra",
+        }
+    }
+}
+
+pub struct Feature {
+    pub coverage: Coverage,
+    pub name: &'static str,
+    pub note: &'static str,
+}
+
+const fn feature(coverage: Coverage, name: &'static str, note: &'static str) -> Feature {
+    Feature { coverage, name, note }
+}
+
+pub const FEATURES: &[Feature] = &[
+    feature(Coverage::Covered, "End-to-end encryption", "Kwebbel is a linked device, like WhatsApp Web."),
+    feature(Coverage::Covered, "Text messages and emoji", "Your unsent text is kept per chat until you quit."),
+    feature(Coverage::Covered, "Replies", "Select a quoted message to jump to it."),
+    feature(Coverage::Covered, "Edit and delete for everyone", "You can edit for 15 minutes after sending."),
+    feature(Coverage::Covered, "Files", "Send any file and open the ones you receive."),
+    feature(Coverage::Covered, "Read receipts and typing", "Both ways, including online and last seen."),
+    feature(Coverage::Covered, "Pin, archive and mark as unread", "Synced with your phone."),
+    feature(Coverage::Covered, "Chat with a new number", "You don't have to save the contact first."),
+    feature(Coverage::Covered, "Older messages", "Kwebbel asks your phone for them while you scroll up."),
+    feature(Coverage::Covered, "Notifications", "With or without the message text."),
+    feature(Coverage::Covered, "Microphone choice", "Choose and test it in Settings, next to a camera test."),
+    feature(Coverage::Covered, "Zoom", "Ctrl and +, - or 0. Your choice is kept."),
+    feature(Coverage::Partly, "Calls", "One person at a time with audio. No video or group calls."),
+    feature(Coverage::Partly, "Status", "Post text to contacts you pick. You can't see other people's statuses."),
+    feature(Coverage::Partly, "Groups", "Read and send messages. You can't create or manage groups."),
+    feature(Coverage::Partly, "Photos", "Send and view them. You can't add a caption."),
+    feature(Coverage::Partly, "Videos", "They open in your video player. Videos you send arrive as files."),
+    feature(Coverage::Partly, "Voice notes", "Pause and listen back before you send. You can't skip ahead or change the speed."),
+    feature(Coverage::Partly, "Stickers, contacts and locations", "View the ones you receive. You can't send them."),
+    feature(Coverage::Partly, "Polls", "Vote and see the results. You can't create a poll."),
+    feature(Coverage::Partly, "Reactions", "Choose from six emoji."),
+    feature(Coverage::Partly, "Search", "Chat names, and the open chat's full history. Not all chats at once."),
+    feature(Coverage::Partly, "Mute", "On or off. You can't mute for a set time."),
+    feature(Coverage::Partly, "Links", "Previews show on messages you receive. Links can't be clicked."),
+    feature(Coverage::Missing, "Disappearing messages", "Messages stay in Kwebbel after their timer ends."),
+    feature(Coverage::Missing, "View once", "A photo or video that reaches this computer stays in the chat."),
+    feature(Coverage::Missing, "Copy or forward a message", ""),
+    feature(Coverage::Missing, "Star or pin a message", ""),
+    feature(Coverage::Missing, "Mention people", ""),
+    feature(Coverage::Missing, "Bold, italic and other formatting", "The formatting characters show as typed."),
+    feature(Coverage::Missing, "Paste or drag files into a chat", ""),
+    feature(Coverage::Missing, "Communities, channels and broadcast lists", ""),
+    feature(Coverage::Missing, "Block and report", ""),
+    feature(Coverage::Missing, "Edit your profile", ""),
+    feature(Coverage::Missing, "More than one account", ""),
+    feature(Coverage::Extra, "An app for Linux", "WhatsApp's own desktop apps are for Windows and Mac."),
+    feature(Coverage::Extra, "Your own shortcuts", "Change them in the settings file."),
+    feature(Coverage::Extra, "Sand and Midnight themes", "They colour the whole app, not only the chat."),
+    feature(Coverage::Extra, "Notifications from the tray", "Turn them on or off in the tray menu."),
+];
+
+/**
+ * @name features
+ * @description The features in one group, in the order they are shown.
+ *
+ * @example
+ * let missing = features(Coverage::Missing).count();
+ */
+pub fn features(coverage: Coverage) -> impl Iterator<Item = &'static Feature> {
+    FEATURES.iter().filter(move |feature| feature.coverage == coverage)
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Release {
+    pub version: &'static str,
+    pub date: &'static str,
+    pub changes: Vec<&'static str>,
+}
+
+/**
+ * @name releases
+ * @description Reads the versions and their changes from CHANGELOG.md, newest first.
+ *
+ * @example
+ * let latest = releases().first().map(|release| release.version);
+ */
+pub fn releases() -> Vec<Release> {
+    let mut releases: Vec<Release> = Vec::new();
+    for line in CHANGELOG.lines() {
+        if let Some((version, date)) = line.strip_prefix("## ").and_then(|title| title.split_once(" - ")) {
+            releases.push(Release {
+                version,
+                date,
+                changes: Vec::new(),
+            });
+        } else if let (Some(change), Some(release)) = (line.strip_prefix("- "), releases.last_mut()) {
+            release.changes.push(change);
+        }
+    }
+    releases
+}

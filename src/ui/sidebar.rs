@@ -1,0 +1,744 @@
+use chrono::{Datelike, NaiveDate};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::model::{Chat, ChatId, Filter, Timestamp, today};
+use crate::palette::px;
+use crate::palette::*;
+use crate::store::{Link, Store};
+use gpui_empty_states::{EmptyState, EmptyStateAction, Illustration};
+
+use crate::ui::parts::{avatar, empty_colors, icon, icon_button, kbd, pressable, tick};
+
+const ROW_HEIGHT: f32 = 60.;
+const LABEL_HEIGHT: f32 = 35.;
+const WIDE_FROM: f32 = 330.;
+const RAIL_GAP: f32 = 13.;
+const RAIL_ROW: f32 = 56.;
+
+pub enum SidebarEvent {
+    Open(ChatId),
+    NewChat,
+    NewStatus,
+    Settings,
+    Search,
+}
+
+#[derive(Clone, PartialEq)]
+enum Row {
+    Label(&'static str),
+    Chat(ChatId),
+}
+
+pub struct Sidebar {
+    store: Entity<Store>,
+    search: Entity<InputState>,
+    focus: FocusHandle,
+    filter: Filter,
+    rows: Vec<Row>,
+    cursor: Option<usize>,
+    list: ListState,
+    rail: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<SidebarEvent> for Sidebar {}
+
+impl Sidebar {
+    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let subscriptions = vec![
+            cx.observe(&store, |this, _, cx| {
+                this.rebuild(cx);
+                cx.notify();
+            }),
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.cursor = None;
+                    this.rebuild(cx);
+                    this.list.scroll_to(ListOffset::default());
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.open_cursor_or_first(cx),
+                _ => {}
+            }),
+        ];
+        let mut sidebar = Self {
+            store,
+            search,
+            focus: cx.focus_handle(),
+            filter: Filter::All,
+            rows: Vec::new(),
+            cursor: None,
+            list: ListState::new(0, ListAlignment::Top, px(240.)),
+            rail: false,
+            _subscriptions: subscriptions,
+        };
+        sidebar.rebuild(cx);
+        sidebar
+    }
+
+    pub fn remeasure(&self) {
+        self.list.remeasure();
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+    }
+
+    pub fn search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    pub fn list_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    pub fn has_query(&self, cx: &App) -> bool {
+        !self.search.read(cx).value().is_empty()
+    }
+
+    pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.cursor = None;
+        self.rebuild(cx);
+        cx.notify();
+    }
+
+    pub fn move_cursor(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let chats: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, row)| matches!(row, Row::Chat(_)).then_some(ix))
+            .collect();
+        if chats.is_empty() {
+            return;
+        }
+        let current = self.store.read(cx).current_id().cloned();
+        let start = self
+            .cursor
+            .or_else(|| {
+                let current = current?;
+                self.rows.iter().position(|row| *row == Row::Chat(current.clone()))
+            })
+            .and_then(|ix| chats.iter().position(|&c| c == ix));
+        let next = match start {
+            Some(at) => (at as isize + step).clamp(0, chats.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.cursor = Some(chats[next]);
+        self.list.scroll_to_reveal_item(chats[next]);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn open_cursor_or_first(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .cursor
+            .and_then(|ix| self.rows.get(ix).cloned())
+            .or_else(|| self.rows.iter().find(|row| matches!(row, Row::Chat(_))).cloned());
+        if let Some(Row::Chat(id)) = target {
+            self.cursor = None;
+            cx.emit(SidebarEvent::Open(id));
+        }
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let collapsed = store.settings().sidebar_collapsed;
+        let ids = if collapsed {
+            store.visible(Filter::All, "")
+        } else {
+            store.visible(self.filter, &self.search.read(cx).value())
+        };
+        let (pinned, recent): (Vec<ChatId>, Vec<ChatId>) = ids
+            .into_iter()
+            .partition(|id| store.chat(id).is_some_and(|chat| chat.pinned));
+        let mut rows = Vec::with_capacity(pinned.len() + recent.len() + 2);
+        if !pinned.is_empty() {
+            rows.push(Row::Label("Pinned"));
+            rows.extend(pinned.into_iter().map(Row::Chat));
+        }
+        if !recent.is_empty() {
+            rows.push(Row::Label("Recent"));
+            rows.extend(recent.into_iter().map(Row::Chat));
+        }
+        if rows != self.rows {
+            let top = self.list.logical_scroll_top();
+            self.rows = rows;
+            self.list.reset(self.rows.len());
+            self.list.scroll_to(top);
+        }
+        if self.rail != collapsed {
+            self.rail = collapsed;
+            self.list.remeasure();
+        }
+        if self.cursor.is_some_and(|ix| ix >= self.rows.len()) {
+            self.cursor = None;
+        }
+    }
+
+    fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.cursor = None;
+        self.rebuild(cx);
+        self.list.scroll_to(ListOffset::default());
+        cx.notify();
+    }
+
+    fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        match self.rows.get(ix).cloned() {
+            Some(Row::Label(_)) if self.rail => div()
+                .w_full()
+                .h(px(RAIL_GAP))
+                .when(ix > 0, |el| {
+                    el.flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(24.)).h(px(1.)).bg(themed_rgb(MENU_LINE)))
+                })
+                .into_any_element(),
+            Some(Row::Label(label)) => div()
+                .h(px(LABEL_HEIGHT))
+                .px(px(10.))
+                .pt(px(12.))
+                .text_size(text_px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(themed_rgb(tertiary()))
+                .child(label.to_uppercase())
+                .into_any_element(),
+            Some(Row::Chat(id)) => {
+                let store = self.store.read(cx);
+                let current = store.current_id() == Some(&id);
+                let draft = (!current)
+                    .then(|| store.draft(&id).cloned())
+                    .flatten();
+                let Some(chat) = store.chat(&id).map(row_snapshot) else {
+                    return div().into_any_element();
+                };
+                if self.rail {
+                    return rail_row(&chat, current, self.cursor == Some(ix), cx).into_any_element();
+                }
+                chat_row(&chat, current, self.cursor == Some(ix), draft, cx).into_any_element()
+            }
+            None => div().into_any_element(),
+        }
+    }
+
+    fn chip(&self, filter: Filter, label: &'static str, count: Option<usize>, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.filter == filter;
+        let (bg, fg, count_fg) = if on {
+            (ACCENT, ON_ACCENT, CHIP_COUNT_ON_ACCENT)
+        } else {
+            (CANVAS, SECONDARY, tertiary())
+        };
+        let name = match count {
+            Some(count) => format!("{label}, {count}"),
+            None => label.to_string(),
+        };
+        pressable(div().id(label), Role::Button, name)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .h(px(28.))
+            .px(px(11.))
+            .rounded(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .bg(themed_rgb(bg))
+            .text_color(themed_rgb(fg))
+            .text_size(text_px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .hover(move |style| {
+                if on {
+                    style.bg(themed_rgb(ACCENT_ACTIVE))
+                } else {
+                    style.bg(themed_rgb(FIELD)).text_color(themed_rgb(STRONG))
+                }
+            })
+            .when(on, |el| el.focus_visible(|style| style.bg(themed_rgb(ACCENT_ACTIVE))))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
+            .child(label)
+            .children(count.map(|n| div().text_color(themed_rgb(count_fg)).child(n.to_string())))
+    }
+}
+
+impl Sidebar {
+    fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .pb(px(12.))
+            .child(
+                icon_button("rail-search", "search", 18., false)
+                    .aria_label("Search chats")
+                    .tooltip(|window, cx| Tooltip::new("Search chats").build(window, cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Search))),
+            )
+            .child(
+                icon_button("new-chat", "compose", 18., false)
+                    .tooltip(|window, cx| Tooltip::new("New chat").build(window, cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewChat))),
+            )
+            .child(
+                div()
+                    .id("chat-list")
+                    .track_focus(&self.focus)
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .px(px(8.))
+                    .child(
+                        list(self.list.clone(), cx.processor(|this, ix, _, cx| this.render_row(ix, cx)))
+                            .size_full(),
+                    ),
+            )
+            .child(
+                icon_button("new-status", "status", 18., false)
+                    .tooltip(|window, cx| Tooltip::new("New status").build(window, cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewStatus))),
+            )
+            .child(
+                icon_button("open-settings", "settings", 17., false)
+                    .tooltip(|window, cx| Tooltip::new("Settings and themes").build(window, cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Settings))),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.rail {
+            return self.render_rail(cx);
+        }
+        let store = self.store.read(cx);
+        let unread = store.unread_chats();
+        let groups = store.group_chats();
+        let archived = store.archived_count();
+        let summary = match (store.link(), store.syncing()) {
+            (Link::Connecting, _) => "Connecting…".to_string(),
+            (Link::Online, Some(Some(progress))) => format!("Syncing history · {progress}%"),
+            (Link::Online, Some(None)) => "Syncing history…".to_string(),
+            (Link::Online, None) if unread > 0 => format!("{unread} unread conversations"),
+            (Link::Online, None) => "You are all caught up".to_string(),
+        };
+        let me = if store.me().is_empty() {
+            SharedString::from("Me")
+        } else {
+            crate::model::initials(store.me())
+        };
+        let has_chats = store.has_visible_chats();
+        let has_query = !self.search.read(cx).value().is_empty();
+        let window_width = f32::from(window.viewport_size().width) / zoom();
+        let wide = store.settings().sidebar_in(window_width) >= WIDE_FROM;
+        let empty = self.rows.is_empty();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(20.))
+                    .pt(px(4.))
+                    .pb(px(14.))
+                    .child(
+                        div()
+                            .child(
+                                div()
+                                    .text_size(text_px(if wide { 26. } else { 23. }))
+                                    .line_height(text_px(30.))
+                                    .font_weight(FontWeight(650.))
+                                    .child("Messages"),
+                            )
+                            .child(div().text_size(text_px(12.)).text_color(themed_rgb(tertiary())).child(summary)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(if wide { 6. } else { 2. }))
+                            .child(
+                                icon_button("new-status", "status", 18., false)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewStatus))),
+                            )
+                            .child(
+                                icon_button("new-chat", "compose", 18., false)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewChat))),
+                            )
+                            .child(
+                                icon_button("open-settings", "settings", 17., false)
+                                    .tooltip(|window, cx| Tooltip::new("Settings and themes").build(window, cx))
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Settings))),
+                            )
+                            .when(wide, |el| el.child(
+                        div()
+                            .size(px(36.))
+                            .rounded_full()
+                            .bg(themed_rgb(ACCENT))
+                            .text_color(themed_rgb(ON_ACCENT))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(text_px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(me),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .mx(px(12.))
+                    .h(px(36.))
+                    .pl(px(10.))
+                    .pr(px(8.))
+                    .rounded(px(8.))
+                    .bg(themed_rgb(FIELD))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon("search", 16., tertiary()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(Input::new(&self.search).appearance(false).text_size(text_px(13.5))),
+                    )
+                    .child(kbd("Ctrl K")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .pb(px(6.))
+                    .child(self.chip(Filter::All, "All", None, cx))
+                    .child(self.chip(Filter::Unread, "Unread", Some(unread), cx))
+                    .child(self.chip(Filter::Groups, "Groups", Some(groups), cx))
+                    .when(archived > 0 || self.filter == Filter::Archived, |el| {
+                        el.child(self.chip(Filter::Archived, "Archived", Some(archived), cx))
+                    }),
+            )
+            .child(if empty {
+                let state = if has_query {
+                    EmptyState::new("sidebar-no-results", "No chats found")
+                        .description("No chat name matches your search.")
+                        .illustration(Illustration::Search)
+                        .action(
+                            EmptyStateAction::new("sidebar-clear", "Clear search")
+                                .secondary()
+                                .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                        )
+                } else if !has_chats {
+                    EmptyState::new("sidebar-no-chats", "No chats yet")
+                        .description("Your chats appear here while WhatsApp syncs.")
+                        .illustration(Illustration::Inbox)
+                } else {
+                    match self.filter {
+                        Filter::Unread => EmptyState::new("sidebar-caught-up", "All caught up")
+                            .description("There are no unread chats.")
+                            .illustration(Illustration::Activity),
+                        Filter::Archived => EmptyState::new("sidebar-no-archive", "Nothing archived")
+                            .description("Chats you archive are kept here.")
+                            .illustration(Illustration::Records),
+                        _ => EmptyState::new("sidebar-no-groups", "No groups")
+                            .description("Group chats you are in appear here.")
+                            .illustration(Illustration::Projects),
+                    }
+                };
+                div()
+                    .flex_1()
+                    .px(px(12.))
+                    .pt(px(24.))
+                    .child(state.colors(empty_colors(CANVAS)).animated(true))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("chat-list")
+                    .track_focus(&self.focus)
+                    .flex_1()
+                    .min_h(px(0.))
+                    .pl(px(12.))
+                    .pr(px(8.))
+                    .pb(px(12.))
+                    .child(
+                        list(self.list.clone(), cx.processor(|this, ix, _, cx| this.render_row(ix, cx)))
+                            .size_full(),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+}
+
+fn chat_row(
+    chat: &Chat,
+    current: bool,
+    cursor: bool,
+    draft: Option<SharedString>,
+    cx: &mut Context<Sidebar>,
+) -> impl IntoElement {
+    let id = chat.id.clone();
+    let unread = chat.unread > 0;
+    let bg = if cursor {
+        Some(FOCUS)
+    } else if current {
+        Some(ACTIVE)
+    } else {
+        None
+    };
+    let time = chat.last_at().map(list_time).unwrap_or_default();
+
+    let row = div()
+        .id(SharedString::from(format!("row-{id}")))
+        .role(Role::Button)
+        .aria_label(format!("Open chat with {}", chat.name))
+        .aria_description(if unread { format!("{} unread messages", chat.unread) } else { chat.status.to_string() })
+        .focusable()
+        .tab_index(0)
+        .focus_visible(|style| style.bg(themed_rgb(FOCUS)))
+        .h(px(ROW_HEIGHT))
+        .w_full()
+        .px(px(10.))
+        .rounded(px(9.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .cursor_pointer()
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))));
+    let row = match bg {
+        Some(color) => row.bg(themed_rgb(color)),
+        None => row.hover(|style| style.bg(themed_rgb(HOVER))),
+    };
+
+    let picture = chat_picture(chat, 38.);
+    row.child(picture).child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .child(
+                div()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(text_px(14.))
+                            .font_weight(if unread { FontWeight(650.) } else { FontWeight::MEDIUM })
+                            .text_color(themed_rgb(if unread { STRONG } else { PRIMARY }))
+                            .child(chat.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(text_px(11.5))
+                            .text_color(themed_rgb(if unread { PRIMARY } else { tertiary() }))
+                            .when(unread, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .child(time),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(preview(chat, draft, unread))
+                    .when(chat.muted, |el| el.child(icon("mute", 13., tertiary())))
+                    .when(chat.pinned, |el| el.child(icon("pin", 13., tertiary())))
+                    .when(unread, |el| {
+                        let (bg, fg) = if chat.muted {
+                            (QUIET_BADGE, SECONDARY)
+                        } else {
+                            (ACCENT, ON_ACCENT)
+                        };
+                        el.child(
+                            div()
+                                .flex_none()
+                                .min_w(px(19.))
+                                .h(px(19.))
+                                .px(px(6.))
+                                .rounded(px(10.))
+                                .bg(themed_rgb(bg))
+                                .text_color(themed_rgb(fg))
+                                .text_size(text_px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(chat.unread.to_string()),
+                        )
+                    }),
+            ),
+    )
+}
+
+fn chat_picture(chat: &Chat, size: f32) -> AnyElement {
+    chat.avatar
+        .as_ref()
+        .and_then(|path| crate::model::cached_image(std::path::Path::new(path.as_ref())))
+        .map(|image| {
+            img(image)
+                .size(px(size))
+                .flex_none()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        })
+        .unwrap_or_else(|| avatar(chat.initials.clone(), chat.tint, size).into_any_element())
+}
+
+fn rail_row(chat: &Chat, current: bool, cursor: bool, cx: &mut Context<Sidebar>) -> impl IntoElement {
+    let id = chat.id.clone();
+    let name = chat.name.clone();
+    let unread = chat.unread > 0;
+    let fill = if cursor {
+        Some(FOCUS)
+    } else if current {
+        Some(ACTIVE)
+    } else {
+        None
+    };
+    pressable(
+        div().id(SharedString::from(format!("rail-{id}"))),
+        Role::Button,
+        format!("Open chat with {name}"),
+    )
+    .aria_description(if unread { format!("{} unread messages", chat.unread) } else { String::new() })
+    .relative()
+    .h(px(RAIL_ROW))
+    .w_full()
+    .rounded(px(9.))
+    .flex()
+    .items_center()
+    .justify_center()
+    .cursor_pointer()
+    .when_some(fill, |el, fill| el.bg(themed_rgb(fill)))
+    .when(fill.is_none(), |el| el.hover(|style| style.bg(themed_rgb(HOVER))))
+    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))))
+    .child(chat_picture(chat, 42.))
+    .when(unread, |el| {
+        let (bg, fg) = if chat.muted { (QUIET_BADGE, SECONDARY) } else { (ACCENT, ON_ACCENT) };
+        el.child(
+            div()
+                .absolute()
+                .top(px(5.))
+                .right(px(4.))
+                .min_w(px(18.))
+                .h(px(18.))
+                .px(px(5.))
+                .rounded(px(9.))
+                .bg(themed_rgb(bg))
+                .text_color(themed_rgb(fg))
+                .text_size(text_px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(chat.unread.to_string()),
+        )
+    })
+}
+
+fn row_snapshot(chat: &Chat) -> Chat {
+    Chat {
+        id: chat.id.clone(),
+        name: chat.name.clone(),
+        initials: chat.initials.clone(),
+        tint: chat.tint,
+        group: chat.group,
+        status: chat.status.clone(),
+        pinned: chat.pinned,
+        muted: chat.muted,
+        unread: chat.unread,
+        typing: chat.typing,
+        archived: chat.archived,
+        avatar: chat.avatar.clone(),
+        presence: chat.presence.clone(),
+        preview: chat.last().cloned(),
+        messages: Vec::new(),
+        loaded: false,
+    }
+}
+
+fn preview(chat: &Chat, draft: Option<SharedString>, unread: bool) -> Div {
+    let base = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .overflow_hidden()
+        .text_size(text_px(13.))
+        .text_color(themed_rgb(if unread { SECONDARY } else { tertiary() }));
+    if chat.typing {
+        return base.child(
+            div()
+                .text_color(themed_rgb(PRIMARY))
+                .font_weight(FontWeight::MEDIUM)
+                .child("typing…"),
+        );
+    }
+    if let Some(draft) = draft {
+        return base.child(div().truncate().child(format!("Draft: {draft}")));
+    }
+    let Some(message) = chat.last() else {
+        return base;
+    };
+    if message.revoked {
+        return base.child(div().truncate().child("This message was deleted"));
+    }
+    let media_icon = message.media.icon();
+    let body: SharedString = if message.text.is_empty() {
+        message.media.summary().unwrap_or_default()
+    } else {
+        message.text.replace('\n', " ").into()
+    };
+    let prefix = if message.sender.is_me() {
+        "You: ".to_string()
+    } else if chat.group {
+        format!("{}: ", message.sender.label())
+    } else {
+        String::new()
+    };
+    base.when(message.sender.is_me(), |el| el.child(tick(message.delivery)))
+        .when_some(media_icon, |el, name| el.child(icon(name, 13., tertiary())))
+        .child(div().truncate().child(format!("{prefix}{body}")))
+}
+
+fn list_time(at: Timestamp) -> SharedString {
+    let date = at.date();
+    let diff = (today() - date).num_days();
+    match diff {
+        0 => at.format("%H:%M").to_string().into(),
+        1 => "Yesterday".into(),
+        2..=6 => date.format("%a").to_string().into(),
+        _ => day_month(date).into(),
+    }
+}
+
+fn day_month(date: NaiveDate) -> String {
+    format!("{} {}", date.day(), date.format("%b"))
+}
