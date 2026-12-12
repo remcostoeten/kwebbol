@@ -21,8 +21,9 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::call::{CallUpdate, Calls};
 use crate::db::{self, ChatPatch, MediaKeys, NameRank, StoredMessage};
+use crate::mentions::{show_names, user_of, wire_text};
 use crate::model::{
-    Attachment, Delivery, FileInfo, LinkPreview, Media, Message, MessageId, PollInfo, PollOption,
+    Attachment, Delivery, FileInfo, LinkPreview, Media, Member, Mention, Message, MessageId, PollInfo, PollOption,
     Quote, Sender, Transfer, VoiceNote, local_time, phone_label, thumbnail,
 };
 
@@ -70,6 +71,10 @@ pub enum Command {
         text: String,
         local: MessageId,
         quote: Option<QuoteTarget>,
+        mentions: Vec<Member>,
+    },
+    FetchMembers {
+        chat: String,
     },
     Edit {
         chat: String,
@@ -193,6 +198,10 @@ pub enum Inbound {
     Avatar {
         chat: String,
         path: String,
+    },
+    Members {
+        chat: String,
+        members: Vec<Member>,
     },
     Downloaded {
         chat: String,
@@ -394,11 +403,12 @@ async fn serve_commands(
     let downloads = Arc::new(tokio::sync::Semaphore::new(3));
     while let Ok(command) = commands.recv().await {
         match command {
-            Command::Send { chat, text, local, quote } => {
+            Command::Send { chat, text, local, quote, mentions } => {
                 let sent_at = chrono::Local::now().timestamp();
                 let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
                 let local_quote = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
-                let mut outgoing_message = reply_message(&text, quote.as_ref(), &me);
+                let (wire, mentioned) = wire_text(&text, &mentions);
+                let mut outgoing_message = reply_message(&wire, quote.as_ref(), &me, mentioned.clone());
                 with_chat_timer(&state, &chat, &mut outgoing_message);
                 let result = match chat.parse::<Jid>() {
                     Ok(jid) => client
@@ -412,6 +422,14 @@ async fn serve_commands(
                 if let Some(id) = &wire_id {
                     let mut message = outgoing(id, sent_at, text.into(), Media::None, None);
                     message.quote = local_quote;
+                    message.mentions = mentions
+                        .iter()
+                        .filter(|member| mentioned.contains(&member.jid.to_string()))
+                        .map(|member| Mention {
+                            name: member.name.clone(),
+                            me: false,
+                        })
+                        .collect();
                     if let Err(error) = record_sent(&state, &chat, message, None, None, sent_at) {
                         inbound.send(Inbound::Error(format!("Message sent but could not be saved locally: {error}"))).await.ok();
                     }
@@ -646,6 +664,16 @@ async fn serve_commands(
                     report(&inbound, format!("Could not save the archive change: {error}")).await;
                 }
             }
+            Command::FetchMembers { chat } => {
+                let client = client.clone();
+                let state = state.clone();
+                let inbound = inbound.clone();
+                tokio::spawn(async move {
+                    if let Some(members) = fetch_members(&client, &state, &chat).await {
+                        inbound.send(Inbound::Members { chat, members }).await.ok();
+                    }
+                });
+            }
             Command::FetchAvatars => {
                 let client = client.clone();
                 let state = state.clone();
@@ -770,13 +798,15 @@ fn forwarded_context() -> wa::ContextInfo {
     context
 }
 
-fn reply_message(text: &str, quote: Option<&QuoteTarget>, me: &str) -> wa::Message {
-    let Some(quote) = quote else {
+fn reply_message(text: &str, quote: Option<&QuoteTarget>, me: &str, mentioned: Vec<String>) -> wa::Message {
+    if quote.is_none() && mentioned.is_empty() {
         return wa::Message::text(text.to_string());
-    };
+    }
+    let mut context = quote.map(|quote| quote_context(quote, me)).unwrap_or_default();
+    context.mentioned_jid = mentioned;
     let mut extended = wa::message::ExtendedTextMessage::default();
     extended.text = Some(text.to_string());
-    extended.context_info = MessageField::some(quote_context(quote, me));
+    extended.context_info = MessageField::some(context);
     let mut message = wa::Message::default();
     message.extended_text_message = MessageField::some(extended);
     message
@@ -801,6 +831,73 @@ fn stored_quote(state: &Shared, quote: &QuoteTarget, me: &str) -> Quote {
         },
         text: quote.text.clone().into(),
     }
+}
+
+async fn fetch_members(client: &Arc<Client>, state: &Shared, chat: &str) -> Option<Vec<Member>> {
+    let jid = chat.parse::<Jid>().ok()?;
+    let meta = client
+        .groups()
+        .fetch_metadata(&jid)
+        .await
+        .map_err(|error| eprintln!("could not load the group members: {error}"))
+        .ok()?;
+    let state = state.lock().ok()?;
+    let mut members: Vec<Member> = meta
+        .participants
+        .iter()
+        .filter_map(|participant| {
+            let address = participant
+                .phone_number
+                .as_ref()
+                .map(|phone| phone.to_non_ad().to_string())
+                .unwrap_or_else(|| normalize(&state.aliases, &participant.jid));
+            if address == state.me {
+                return None;
+            }
+            let saved: Option<String> = state
+                .db
+                .query_row("SELECT name FROM names WHERE jid = ?1", [&address], |row| row.get(0))
+                .ok();
+            let name = saved
+                .or_else(|| {
+                    participant
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.display_name.as_ref().map(|name| name.to_string()))
+                })
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| phone_label(&address));
+            Some(Member {
+                jid: participant.jid.to_non_ad().to_string().into(),
+                name: name.into(),
+            })
+        })
+        .collect();
+    members.sort_by_key(|member| member.name.to_lowercase());
+    Some(members)
+}
+
+fn resolve_mentions(state: &State, text: String, jids: &[String]) -> (String, Vec<Mention>) {
+    if jids.is_empty() {
+        return (text, Vec::new());
+    }
+    let mut people = Vec::new();
+    let mut mentions = Vec::new();
+    for raw in jids {
+        let address = raw
+            .parse::<Jid>()
+            .map(|jid| normalize(&state.aliases, &jid))
+            .unwrap_or_else(|_| raw.clone());
+        let me = !state.me.is_empty() && address == state.me;
+        let name = if me {
+            "You".to_string()
+        } else {
+            quote_sender(state, Some(raw.as_str())).label().to_string()
+        };
+        people.push((user_of(raw).to_string(), name.clone()));
+        mentions.push(Mention { name: name.into(), me });
+    }
+    (show_names(&text, &people), mentions)
 }
 
 async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSender<Inbound>) {
@@ -883,6 +980,7 @@ fn outgoing(
         edited: false,
         revoked: false,
         reactions: Vec::new(),
+        mentions: Vec::new(),
     }
 }
 
@@ -1360,6 +1458,9 @@ async fn handle(
             if let Ok(mut state) = state.lock() {
                 db::set_meta(&state.db, "linked", "1").ok();
                 if let Some(me) = client.pn() {
+                    if let Some(lid) = client.lid() {
+                        remember_alias(&mut state, &lid, &me).ok();
+                    }
                     let me = me.to_non_ad_string();
                     db::set_meta(&state.db, "me_jid", &me).ok();
                     state.me = me;
@@ -1754,6 +1855,7 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
             sender: quote_sender(state, participant.as_deref()),
             text: text.into(),
         });
+        let (text, mentions) = resolve_mentions(state, content.text, &content.mentions);
         live.stored.push(StoredMessage {
             chat,
             sender_name: sender_name.clone(),
@@ -1772,7 +1874,7 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 },
                 sender_jid: Some(sender_jid.into()),
                 sent_at: local_time(ts),
-                text: content.text.into(),
+                text: text.into(),
                 media: content.media,
                 link: content.link,
                 quote,
@@ -1781,6 +1883,7 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 edited: false,
                 revoked: false,
                 reactions: Vec::new(),
+                mentions,
             },
         });
     }
@@ -1999,6 +2102,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                 sender: quote_sender(state, participant.as_deref()),
                 text: text.into(),
             });
+            let (text, mentions) = resolve_mentions(state, content.text, &content.mentions);
             stored.push(StoredMessage {
                 chat: chat.clone(),
                 sender_name: push_name.clone(),
@@ -2015,7 +2119,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                     },
                     sender_jid: sender_jid.map(Into::into),
                     sent_at: local_time(ts),
-                    text: content.text.into(),
+                    text: text.into(),
                     media: content.media,
                     link: content.link,
                     quote,
@@ -2024,6 +2128,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                     edited: false,
                     revoked: false,
                     reactions: Vec::new(),
+                    mentions,
                 },
             });
         }
@@ -2089,6 +2194,7 @@ struct PollDraft {
 struct Content {
     poll: Option<PollDraft>,
     text: String,
+    mentions: Vec<String>,
     media: Media,
     link: Option<LinkPreview>,
     quote: Option<(Option<String>, Option<String>, String)>,
@@ -2350,6 +2456,7 @@ fn parse(message: &wa::Message) -> Parsed {
     Parsed::Content(Content {
         poll,
         text,
+        mentions: message.context_info().map(|context| context.mentioned_jid.clone()).unwrap_or_default(),
         media,
         link,
         quote,

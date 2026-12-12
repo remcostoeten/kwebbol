@@ -10,8 +10,9 @@ use rusqlite::Connection;
 use crate::db::{self, StoredMessage};
 use crate::call::CallUpdate;
 use crate::formatting::plain;
+use crate::mentions::wire_text;
 use crate::model::{
-    Attachment, Call, CallPhase, Chat, ChatId, Delivery, FileInfo, Filter, HistorySync, Media,
+    Attachment, Call, CallPhase, Chat, ChatId, Delivery, FileInfo, Filter, HistorySync, Media, Member, Mention,
     Message, MessageId, Quote, Reaction, Sender, StatusPost, Transfer, VoiceNote, WireId, local_time, now,
 };
 use crate::settings::{self, Settings};
@@ -145,6 +146,7 @@ pub struct Store {
     positions: HashMap<ChatId, usize>,
     contacts: Vec<(String, String, i64)>,
     contacts_revision: u64,
+    members: HashMap<ChatId, Vec<Member>>,
     current: Option<ChatId>,
     thread_revision: u64,
     content_revision: u64,
@@ -223,6 +225,7 @@ impl Store {
             positions: HashMap::new(),
             contacts: Vec::new(),
             contacts_revision: 0,
+            members: HashMap::new(),
             current: None,
             thread_revision: 0,
             content_revision: 0,
@@ -1199,7 +1202,25 @@ impl Store {
         }
         self.mark_read(&id);
         self.bridge.send(Command::Watch { chat: id.to_string() });
+        if self.chat(&id).is_some_and(|chat| chat.group) && !self.members.contains_key(&id) {
+            self.bridge.send(Command::FetchMembers { chat: id.to_string() });
+        }
         self.changed(cx);
+    }
+
+    /**
+     * @name members
+     * @description The other members of the open group, to mention them. Empty until WhatsApp has sent them.
+     *
+     * @example
+     * let members = store.members();
+     */
+    pub fn members(&self) -> &[Member] {
+        self.current
+            .as_ref()
+            .and_then(|id| self.members.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub fn archived_count(&self) -> usize {
@@ -1649,7 +1670,13 @@ impl Store {
         self.changed(cx);
     }
 
-    pub fn send(&mut self, text: SharedString, reply: Option<MessageId>, cx: &mut Context<Self>) -> bool {
+    pub fn send(
+        &mut self,
+        text: SharedString,
+        reply: Option<MessageId>,
+        mentions: Vec<Member>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let text: SharedString = text.trim().to_string().into();
         let Some(chat_id) = self.current.clone() else {
             return false;
@@ -1663,6 +1690,11 @@ impl Store {
             return false;
         };
         let (quote_target, local_quote) = quoted(chat, reply);
+        let mentioned = wire_text(&text, &mentions).1;
+        let mentions: Vec<Member> = mentions
+            .into_iter()
+            .filter(|member| mentioned.contains(&member.jid.to_string()))
+            .collect();
         chat.messages.push(Message {
             id: local,
             wire_id: None,
@@ -1678,6 +1710,13 @@ impl Store {
             edited: false,
             revoked: false,
             reactions: Vec::new(),
+            mentions: mentions
+                .iter()
+                .map(|member| Mention {
+                    name: member.name.clone(),
+                    me: false,
+                })
+                .collect(),
         });
         self.thread_revision = self.thread_revision.wrapping_add(1);
         self.drafts.remove(&chat_id);
@@ -1686,6 +1725,7 @@ impl Store {
             text: text.to_string(),
             local,
             quote: quote_target,
+            mentions,
         });
         self.changed(cx);
         true
@@ -1735,6 +1775,7 @@ impl Store {
             edited: false,
             revoked: false,
             reactions: Vec::new(),
+            mentions: Vec::new(),
         });
         self.thread_revision = self.thread_revision.wrapping_add(1);
         self.bridge.send(Command::SendFile {
@@ -1818,6 +1859,7 @@ impl Store {
                 edited: false,
                 revoked: false,
                 reactions: Vec::new(),
+                mentions: Vec::new(),
             });
             self.bridge.send(Command::Forward {
                 chat: target.to_string(),
@@ -1857,6 +1899,7 @@ impl Store {
                 text: found.text.to_string(),
                 local: message,
                 quote: None,
+                mentions: Vec::new(),
             },
             (media, Some(path)) => Command::SendFile {
                 chat: chat_id.to_string(),
@@ -1990,6 +2033,7 @@ impl Store {
             | Inbound::Thread(_)
             | Inbound::Error(_)
             | Inbound::Call(_)
+            | Inbound::Members { .. }
             | Inbound::StatusPosted(_) => Touched::NEITHER,
             Inbound::Receipt { chat, .. }
             | Inbound::Typing { chat, .. }
@@ -2034,7 +2078,11 @@ impl Store {
                     chat.avatar = Some(path.into());
                 }
             }
+            Inbound::Members { chat, members } => {
+                self.members.insert(chat.into(), members);
+            }
             Inbound::LoggedOut => {
+                self.members.clear();
                 self.linked = false;
                 self.qr = None;
                 self.chats.clear();

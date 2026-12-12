@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use whatsapp_rust::wacore::poll::compute_option_hash;
 
+use crate::mentions::{decode_mentions, encode_mentions};
 use crate::model::{
     Attachment, Chat, Delivery, FileInfo, LinkPreview, Media, Message, PollInfo, PollOption, Quote,
     Reaction, Sender, Transfer, VoiceNote, initials, local_time, phone_label, thumbnail, tint_for,
@@ -71,7 +72,7 @@ CREATE TABLE IF NOT EXISTS poll_votes (
 );
 ";
 
-const MIGRATIONS: [&str; 19] = [
+const MIGRATIONS: [&str; 20] = [
     "ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE chats ADD COLUMN avatar TEXT",
     "ALTER TABLE chats ADD COLUMN avatar_checked INTEGER NOT NULL DEFAULT 0",
@@ -91,6 +92,7 @@ const MIGRATIONS: [&str; 19] = [
     "ALTER TABLE messages ADD COLUMN expires INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE chats ADD COLUMN timer INTEGER NOT NULL DEFAULT 0",
     "CREATE INDEX IF NOT EXISTS messages_by_expiry ON messages (expires) WHERE expires > 0",
+    "ALTER TABLE messages ADD COLUMN mentions TEXT NOT NULL DEFAULT ''",
 ];
 
 const SCHEMA_VERSION: i32 = schema_version();
@@ -544,11 +546,12 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
         let mut insert = tx.prepare_cached(
             "INSERT INTO messages (chat, wire_id, sender, sender_name, from_me, ts, text, media, media_meta,
                 quote_id, quote_sender, quote_text, link_title, link_desc, link_domain, delivery,
-                dl_path, dl_key, dl_sha, dl_enc, dl_len, dl_kind, mime, width, height, thumb, local_path, expires)
+                dl_path, dl_key, dl_sha, dl_enc, dl_len, dl_kind, mime, width, height, thumb, local_path, expires, mentions)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
              ON CONFLICT(chat, wire_id) DO UPDATE SET
                 text = CASE WHEN messages.edited = 1 OR messages.revoked = 1 THEN messages.text ELSE excluded.text END,
+                mentions = CASE WHEN messages.edited = 1 OR messages.revoked = 1 THEN messages.mentions ELSE excluded.mentions END,
                 delivery = MAX(messages.delivery, excluded.delivery),
                 dl_path = COALESCE(messages.dl_path, excluded.dl_path),
                 dl_key = COALESCE(messages.dl_key, excluded.dl_key),
@@ -607,6 +610,7 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
                 stored.thumb.clone(),
                 attachment.and_then(|a| a.path.as_ref().map(|p| p.to_string())),
                 stored.expires,
+                encode_mentions(&message.mentions),
             ])?;
         }
     }
@@ -717,7 +721,7 @@ const MESSAGE_COLUMNS: &str =
     "m.wire_id, m.sender, COALESCE(NULLIF(n.name, ''), NULLIF(m.sender_name, ''), ''),
     m.from_me, m.ts, m.text, m.media, m.media_meta, m.quote_id, m.quote_sender, m.quote_text,
     m.link_title, m.link_desc, m.link_domain, m.delivery,
-    m.width, m.height, m.thumb, m.local_path, m.edited, m.revoked, m.dl_path IS NOT NULL";
+    m.width, m.height, m.thumb, m.local_path, m.edited, m.revoked, m.dl_path IS NOT NULL, m.mentions";
 
 fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     message_from_row_at(row, 0)
@@ -746,6 +750,7 @@ fn message_from_row_at(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resu
     let edited: bool = row.get(offset + 19)?;
     let revoked: bool = row.get(offset + 20)?;
     let downloadable: bool = row.get(offset + 21)?;
+    let mentions: String = row.get(offset + 22)?;
 
     let sender = if from_me {
         Sender::Me
@@ -791,6 +796,7 @@ fn message_from_row_at(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resu
         edited,
         revoked,
         reactions: Vec::new(),
+        mentions: decode_mentions(&mentions),
     })
 }
 
