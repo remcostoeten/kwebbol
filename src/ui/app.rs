@@ -957,9 +957,9 @@ impl Render for Messenger {
         }))
         .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
         .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
-        .on_action(cx.listener(|this, _: &Attach, _, cx| {
+        .on_action(cx.listener(|this, _: &Attach, window, cx| {
             this.page = None;
-            this.conversation.update(cx, |c, cx| c.pick_file(cx));
+            this.conversation.update(cx, |c, cx| c.pick_file(window, cx));
         }))
         .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
             this.page = None;
