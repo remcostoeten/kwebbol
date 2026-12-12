@@ -143,6 +143,7 @@ pub struct Conversation {
     menu: Option<Menu>,
     menu_closed: Option<(Menu, Instant)>,
     picker: Option<(Entity<EmojiPicker>, Subscription)>,
+    reacting: Option<MessageId>,
     flash: Option<MessageId>,
     find_open: bool,
     matches: Vec<String>,
@@ -264,6 +265,7 @@ impl Conversation {
             menu: None,
             menu_closed: None,
             picker: None,
+            reacting: None,
             flash: None,
             find_open: false,
             matches: Vec::new(),
@@ -373,6 +375,7 @@ impl Conversation {
             return false;
         };
         self.picker = None;
+        self.reacting = None;
         self.menu_closed = Some((menu, Instant::now()));
         cx.notify();
         true
@@ -839,10 +842,34 @@ impl Conversation {
             self.focus_composer(window, cx);
             return;
         }
+        self.open_picker(None, window, cx);
+    }
+
+    fn react_with_any(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_id.is_none() || self.recorder.is_some() {
+            return;
+        }
+        self.react_menu = None;
+        self.menu = Some(Menu::Emoji);
+        self.menu_closed = None;
+        self.open_picker(Some(id), window, cx);
+        cx.notify();
+    }
+
+    fn open_picker(&mut self, reacting: Option<MessageId>, window: &mut Window, cx: &mut Context<Self>) {
         let recent = self.store.read(cx).settings().recent_emoji.clone();
         let picker = cx.new(|cx| EmojiPicker::new(recent, window, cx));
         let events = cx.subscribe_in(&picker, window, |this, picker, event, window, cx| match event {
-            PickerEvent::Picked(glyph) => this.insert_emoji(*glyph, window, cx),
+            PickerEvent::Picked(glyph) => match this.reacting {
+                Some(id) => {
+                    let glyph = *glyph;
+                    this.remember_emoji(glyph, cx);
+                    this.store.update(cx, |store, cx| store.react(id, glyph, cx));
+                    this.close_menu(cx);
+                    this.focus_composer(window, cx);
+                }
+                None => this.insert_emoji(*glyph, window, cx),
+            },
             PickerEvent::Closed => {
                 let focused = picker.read(cx).is_focused(window, cx);
                 this.close_menu(cx);
@@ -852,6 +879,7 @@ impl Conversation {
             }
         });
         self.picker = Some((picker, events));
+        self.reacting = reacting;
     }
 
     fn set_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
@@ -2221,7 +2249,21 @@ impl Conversation {
                         }))
                         .font_family(EMOJI_FONT)
                         .child(emoji)
-                })),
+                }))
+                .when(self.recorder.is_none(), |el| {
+                    el.child(
+                        pressable(div().id(SharedString::from(format!("pick-more-{id}"))), Role::Button, "More emoji")
+                            .size(px(32.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(themed_rgb(MENU_HOVER)))
+                            .on_click(cx.listener(move |this, _, window, cx| this.react_with_any(id, window, cx)))
+                            .child(icon("plus", 18., SECONDARY)),
+                    )
+                }),
         )
         .with_priority(2)
     }
@@ -2771,7 +2813,7 @@ impl Conversation {
                                 .flex()
                                 .gap(px(4.))
                                 .child(
-                                    icon_button("emoji", "emoji", 19., self.menu == Some(Menu::Emoji))
+                                    icon_button("emoji", "emoji", 19., self.menu == Some(Menu::Emoji) && self.reacting.is_none())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_emoji(window, cx)
                                         })),
