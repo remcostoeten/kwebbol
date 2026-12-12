@@ -35,6 +35,20 @@ pub struct QuoteTarget {
     pub text: String,
 }
 
+#[derive(Clone)]
+pub struct VideoPreview {
+    pub width: u32,
+    pub height: u32,
+    pub frame: Vec<u8>,
+}
+
+struct SentFile {
+    id: String,
+    media: Media,
+    keys: MediaKeys,
+    video: Option<VideoPreview>,
+}
+
 pub enum Command {
     Send {
         chat: String,
@@ -133,6 +147,12 @@ pub enum Inbound {
     Syncing(Option<u32>),
     Synced,
     Messages(Vec<StoredMessage>),
+    FileSent {
+        chat: String,
+        local: MessageId,
+        media: Media,
+        video: Option<VideoPreview>,
+    },
     SendResult {
         chat: String,
         local: MessageId,
@@ -375,7 +395,7 @@ async fn serve_commands(
                 if let Some(id) = &wire_id {
                     let mut message = outgoing(id, sent_at, text.into(), Media::None, None);
                     message.quote = local_quote;
-                    if let Err(error) = record_sent(&state, &chat, message, None, sent_at) {
+                    if let Err(error) = record_sent(&state, &chat, message, None, None, sent_at) {
                         inbound.send(Inbound::Error(format!("Message sent but could not be saved locally: {error}"))).await.ok();
                     }
                 }
@@ -389,20 +409,30 @@ async fn serve_commands(
                 let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
                 let context = quote.as_ref().map(|quote| quote_context(quote, &me));
                 let sent = send_file(&client, &chat, &path, voice, &caption, context).await;
-                let wire_id = sent.as_ref().map(|(id, _, _)| id.clone());
-                if let Some((id, media, keys)) = sent {
+                let wire_id = sent.as_ref().map(|file| file.id.clone());
+                if let Some(SentFile { id, media, keys, video }) = sent {
                     let attachment = Attachment {
-                        width: 0,
-                        height: 0,
+                        width: video.as_ref().map_or(0, |video| video.width),
+                        height: video.as_ref().map_or(0, |video| video.height),
                         thumb: None,
                         path: Some(path.clone().into()),
                         transfer: Transfer::Idle,
                     };
-                    let mut message = outgoing(&id, sent_at, caption.into(), media, Some(attachment));
+                    let mut message = outgoing(&id, sent_at, caption.into(), media.clone(), Some(attachment));
                     message.quote = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
-                    if let Err(error) = record_sent(&state, &chat, message, Some(keys), sent_at) {
+                    let thumb = video.as_ref().map(|video| video.frame.clone());
+                    if let Err(error) = record_sent(&state, &chat, message, Some(keys), thumb, sent_at) {
                         inbound.send(Inbound::Error(format!("File sent but could not be saved locally: {error}"))).await.ok();
                     }
+                    inbound
+                        .send(Inbound::FileSent {
+                            chat: chat.clone(),
+                            local,
+                            media,
+                            video,
+                        })
+                        .await
+                        .ok();
                 }
                 inbound
                     .send(Inbound::SendResult { chat, local, wire_id, sent_at })
@@ -744,13 +774,20 @@ fn outgoing(
     }
 }
 
-fn record_sent(state: &Shared, chat: &str, message: Message, keys: Option<MediaKeys>, sent_at: i64) -> Result<(), String> {
+fn record_sent(
+    state: &Shared,
+    chat: &str,
+    message: Message,
+    keys: Option<MediaKeys>,
+    thumb: Option<Vec<u8>>,
+    sent_at: i64,
+) -> Result<(), String> {
     let stored = StoredMessage {
         chat: chat.to_string(),
         sender_name: String::new(),
         message,
         keys,
-        thumb: None,
+        thumb,
     };
     let mut state = state.lock().map_err(|_| "local storage lock unavailable".to_string())?;
     db::save_messages(&mut state.db, &[stored]).map_err(|error| error.to_string())?;
@@ -857,7 +894,7 @@ async fn send_file(
     voice: Option<VoiceNote>,
     caption: &str,
     context: Option<wa::ContextInfo>,
-) -> Option<(String, Media, MediaKeys)> {
+) -> Option<SentFile> {
     let jid = chat.parse::<Jid>().ok()?;
     let file = Path::new(path).to_path_buf();
     let key = crate::security::data_key().ok()?;
@@ -866,12 +903,29 @@ async fn send_file(
         .await
         .ok()?
         .ok()?;
-    let mime = mime_for(&file);
+    let is_gif = crate::video::is_gif(&file);
+    let (data, video) = if voice.is_none() && crate::video::is_video(&file) {
+        let input = file.clone();
+        tokio::task::spawn_blocking(move || match crate::video::prepare(&input, &data, &media_dir()) {
+            Ok(mut video) => (video.converted.take().unwrap_or(data), Some(video)),
+            Err(error) => {
+                eprintln!("sending a video as a file: {error}");
+                (data, None)
+            }
+        })
+        .await
+        .ok()?
+    } else {
+        (data, None)
+    };
+    let mime = if video.is_some() { "video/mp4" } else { mime_for(&file) };
     let is_photo = voice.is_none() && crate::files::is_photo(&file);
     let (media_type, kind) = if voice.is_some() {
         (MediaType::Audio, "audio")
     } else if is_photo {
         (MediaType::Image, "image")
+    } else if video.is_some() {
+        (MediaType::Video, "video")
     } else {
         (MediaType::Document, "document")
     };
@@ -893,8 +947,8 @@ async fn send_file(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "File".to_string());
-    let media = match kind {
-        "audio" => {
+    let media = match (kind, &video) {
+        ("audio", _) => {
             let mut audio = wa::message::AudioMessage::default();
             audio.url = Some(upload.url.clone());
             audio.direct_path = Some(upload.direct_path.clone());
@@ -913,7 +967,28 @@ async fn send_file(
             message.audio_message = MessageField::some(audio);
             Media::Voice(note)
         }
-        "image" => {
+        ("video", Some(shown)) => {
+            let mut video = wa::message::VideoMessage::default();
+            video.url = Some(upload.url.clone());
+            video.direct_path = Some(upload.direct_path.clone());
+            video.media_key = Some(upload.media_key.to_vec());
+            video.file_sha256 = Some(upload.file_sha256.to_vec());
+            video.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            video.file_length = Some(upload.file_length);
+            video.media_key_timestamp = Some(upload.media_key_timestamp);
+            video.streaming_sidecar = upload.streaming_sidecar.clone();
+            video.mimetype = Some(mime.to_string());
+            video.caption = caption;
+            video.context_info = context;
+            video.jpeg_thumbnail = photo_preview(&shown.frame).map(|(thumb, _, _)| thumb);
+            video.width = Some(shown.width);
+            video.height = Some(shown.height);
+            video.seconds = Some(shown.seconds);
+            video.gif_playback = Some(is_gif);
+            message.video_message = MessageField::some(video);
+            Media::Video { seconds: shown.seconds }
+        }
+        ("image", _) => {
             let mut image = wa::message::ImageMessage::default();
             image.url = Some(upload.url.clone());
             image.direct_path = Some(upload.direct_path.clone());
@@ -968,7 +1043,16 @@ async fn send_file(
         kind: kind.to_string(),
         mime: mime.to_string(),
     };
-    Some((sent.message_id.to_string(), media, keys))
+    Some(SentFile {
+        id: sent.message_id.to_string(),
+        media,
+        keys,
+        video: video.map(|video| VideoPreview {
+            width: video.width,
+            height: video.height,
+            frame: video.frame,
+        }),
+    })
 }
 
 /**
