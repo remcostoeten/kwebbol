@@ -3,6 +3,8 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate, Timelike};
@@ -33,7 +35,7 @@ use crate::ui::emoji::{EMOJI_FONT, EmojiPicker, PickerEvent};
 use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, tick};
 use crate::ui::recorder::{Recorder, RecorderEvent};
 use crate::ui::sidebar::chat_picture;
-use crate::voice::bars;
+use crate::voice::{bars, next_speed, playback_filter, speed_label};
 
 const COLUMN: f32 = 900.;
 const NAME_MATCHES: usize = 8;
@@ -56,6 +58,7 @@ const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "�
 const PHOTO_MAX_W: f32 = 300.;
 const PHOTO_MAX_H: f32 = 320.;
 const BUBBLE_BARS: usize = 40;
+const SKIP_SECONDS: f32 = 5.;
 const BUBBLE_BAR_LOW: f32 = 4.;
 const BUBBLE_BAR_GROWTH: f32 = 20.;
 const LIGHTBOX_INK: u32 = 0xf2f2f2;
@@ -73,8 +76,20 @@ struct Completion {
 
 struct Playing {
     id: MessageId,
-    child: Child,
-    started: Instant,
+    audio: Arc<[u8]>,
+    child: Option<Child>,
+    offset: f32,
+    since: Option<Instant>,
+}
+
+impl Playing {
+    fn running(&self) -> bool {
+        self.since.is_some()
+    }
+
+    fn position(&self, speed: f32) -> f32 {
+        self.offset + self.since.map_or(0., |since| since.elapsed().as_secs_f32() * speed)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -153,6 +168,8 @@ pub struct Conversation {
     kept_recorders: HashMap<ChatId, OpenRecorder>,
     playing: Option<Playing>,
     play_turn: u64,
+    play_from: Option<(MessageId, f32)>,
+    voice_speed: f32,
     ticker: Option<Task<()>>,
     focus: FocusHandle,
     react_menu: Option<MessageId>,
@@ -273,6 +290,8 @@ impl Conversation {
             kept_recorders: HashMap::new(),
             playing: None,
             play_turn: 0,
+            play_from: None,
+            voice_speed: 1.,
             ticker: None,
             focus: cx.focus_handle(),
             react_menu: None,
@@ -421,13 +440,13 @@ impl Conversation {
                     .timer(Duration::from_millis(200))
                     .await;
                 let keep = this.update(cx, |this, cx| {
-                    if let Some(playing) = this.playing.as_mut()
-                        && !matches!(playing.child.try_wait(), Ok(None))
+                    if let Some(child) = this.playing.as_mut().and_then(|playing| playing.child.as_mut())
+                        && !matches!(child.try_wait(), Ok(None))
                     {
                         this.playing = None;
                     }
                     cx.notify();
-                    this.playing.is_some()
+                    this.playing.as_ref().is_some_and(Playing::running)
                 });
                 if !keep.unwrap_or(false) {
                     this.update(cx, |this, _| this.ticker = None).ok();
@@ -440,22 +459,34 @@ impl Conversation {
     fn start_playback(&mut self, id: MessageId, path: SharedString, cx: &mut Context<Self>) {
         self.stop_playback(cx);
         let turn = self.play_turn;
+        let from = self
+            .play_from
+            .take()
+            .filter(|(wanted, _)| *wanted == id)
+            .map_or(0., |(_, from)| from);
+        let speed = self.voice_speed;
         cx.spawn(async move |this, cx| {
-            let started = cx.background_executor().spawn(async move { play(&path) }).await;
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    let audio = decrypt_voice(&path)?;
+                    let child = play(audio.clone(), from, speed)?;
+                    Ok::<_, String>((audio, child))
+                })
+                .await;
             this.update(cx, |this, cx| match started {
-                Ok(child) if this.play_turn == turn => {
+                Ok((audio, child)) if this.play_turn == turn => {
                     this.playing = Some(Playing {
                         id,
-                        child,
-                        started: Instant::now(),
+                        audio,
+                        child: Some(child),
+                        offset: from,
+                        since: Some(Instant::now()),
                     });
                     this.ensure_ticker(cx);
                     cx.notify();
                 }
-                Ok(mut child) => {
-                    child.kill().ok();
-                    child.wait().ok();
-                }
+                Ok((_, child)) => end_child(Some(child)),
                 Err(problem) => this.store.update(cx, |store, cx| store.report_error(problem, cx)),
             })
             .ok();
@@ -463,19 +494,69 @@ impl Conversation {
         .detach();
     }
 
+    fn restart_playback(&mut self, from: f32, cx: &mut Context<Self>) {
+        self.play_turn = self.play_turn.wrapping_add(1);
+        let turn = self.play_turn;
+        let speed = self.voice_speed;
+        let Some(playing) = self.playing.as_mut() else {
+            return;
+        };
+        end_child(playing.child.take());
+        playing.offset = from;
+        playing.since = Some(Instant::now());
+        let audio = playing.audio.clone();
+        self.ensure_ticker(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn(async move { play(audio, from, speed) })
+                .await;
+            this.update(cx, |this, cx| match started {
+                Ok(child) if this.play_turn == turn => {
+                    if let Some(playing) = this.playing.as_mut() {
+                        playing.child = Some(child);
+                    }
+                }
+                Ok(child) => end_child(Some(child)),
+                Err(problem) => {
+                    if this.play_turn == turn {
+                        this.playing = None;
+                        cx.notify();
+                    }
+                    this.store.update(cx, |store, cx| store.report_error(problem, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn pause_playback(&mut self, cx: &mut Context<Self>) {
+        self.play_turn = self.play_turn.wrapping_add(1);
+        let speed = self.voice_speed;
+        if let Some(playing) = self.playing.as_mut() {
+            playing.offset = playing.position(speed);
+            playing.since = None;
+            end_child(playing.child.take());
+            cx.notify();
+        }
+    }
+
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.play_turn = self.play_turn.wrapping_add(1);
-        if let Some(mut playing) = self.playing.take() {
-            playing.child.kill().ok();
-            playing.child.wait().ok();
+        if let Some(playing) = self.playing.take() {
+            end_child(playing.child);
             cx.notify();
         }
     }
 
     fn toggle_playback(&mut self, id: MessageId, cx: &mut Context<Self>) {
-        if self.playing.as_ref().is_some_and(|p| p.id == id) {
-            self.stop_playback(cx);
-            return;
+        let current = self.playing.as_ref().filter(|p| p.id == id).map(|p| (p.running(), p.offset));
+        match current {
+            Some((true, _)) => return self.pause_playback(cx),
+            Some((false, from)) => return self.restart_playback(from, cx),
+            None => {}
         }
         self.store
             .update(cx, |store, cx| store.download(id, AfterDownload::Play, cx));
@@ -483,6 +564,45 @@ impl Conversation {
             self.start_playback(id, path, cx);
         }
         cx.notify();
+    }
+
+    fn seek_voice(&mut self, id: MessageId, to: f32, cx: &mut Context<Self>) {
+        let to = to.max(0.);
+        let running = self.playing.as_ref().filter(|p| p.id == id).map(Playing::running);
+        match running {
+            Some(true) => self.restart_playback(to, cx),
+            Some(false) => {
+                if let Some(playing) = self.playing.as_mut() {
+                    playing.offset = to;
+                }
+                cx.notify();
+            }
+            None => {
+                self.play_from = Some((id, to));
+                self.toggle_playback(id, cx);
+            }
+        }
+    }
+
+    fn skip_voice(&mut self, id: MessageId, by: f32, length: f32, cx: &mut Context<Self>) {
+        let speed = self.voice_speed;
+        let Some(at) = self.playing.as_ref().filter(|p| p.id == id).map(|p| p.position(speed)) else {
+            return;
+        };
+        self.seek_voice(id, (at + by).min(length), cx);
+    }
+
+    fn change_voice_speed(&mut self, cx: &mut Context<Self>) {
+        let at = self
+            .playing
+            .as_ref()
+            .filter(|p| p.running())
+            .map(|p| p.position(self.voice_speed));
+        self.voice_speed = next_speed(self.voice_speed);
+        match at {
+            Some(at) => self.restart_playback(at, cx),
+            None => cx.notify(),
+        }
     }
 
     pub fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2394,9 +2514,10 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let playing = self.playing.as_ref().filter(|p| p.id == id);
-        let at = playing.map(|p| p.started.elapsed().as_secs_f32()).unwrap_or(0.);
+        let running = playing.is_some_and(Playing::running);
         let seconds = note.seconds;
         let total = seconds.max(1) as f32;
+        let at = playing.map_or(0., |p| p.position(self.voice_speed)).min(total);
         let bars = waveform(&note.waveform);
         let lit = ((at / total).min(1.) * bars.len() as f32) as usize;
         let label: SharedString = if !status.is_empty() {
@@ -2406,12 +2527,18 @@ impl Conversation {
         } else {
             duration(seconds).into()
         };
+        let speed = speed_label(self.voice_speed);
+        let next = speed_label(next_speed(self.voice_speed));
+        let wave_bounds = Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let measured = wave_bounds.clone();
+        let entity = cx.entity().downgrade();
+        let entity_back = entity.clone();
         div()
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(10.))
             .pl(px(6.))
-            .pr(px(14.))
+            .pr(px(10.))
             .py(px(6.))
             .rounded(px(22.))
             .bg(themed_rgb(nest))
@@ -2419,7 +2546,13 @@ impl Conversation {
                 pressable(
                     div().id(SharedString::from(format!("play-{id}"))),
                     Role::Button,
-                    if playing.is_some() { "Stop voice note" } else { "Play voice note" },
+                    if running {
+                        "Pause voice note"
+                    } else if playing.is_some() {
+                        "Continue voice note"
+                    } else {
+                        "Play voice note"
+                    },
                 )
                     .size(px(32.))
                     .flex_none()
@@ -2432,14 +2565,67 @@ impl Conversation {
                     .hover(|style| style.bg(themed_rgb(ACCENT_ACTIVE)))
                     .focus_visible(|style| style.bg(themed_rgb(ACCENT_ACTIVE)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_playback(id, cx)))
-                    .child(icon(if playing.is_some() { "pause" } else { "play" }, 15., ON_ACCENT)),
+                    .child(icon(if running { "pause" } else { "play" }, 15., ON_ACCENT)),
             )
             .child(
-                div()
+                pressable(
+                    div().id(SharedString::from(format!("wave-{id}"))),
+                    Role::Slider,
+                    "Voice note position",
+                )
+                    .aria_value(format!("{} of {}", duration(at as u32), duration(seconds)))
+                    .aria_numeric_value(at as f64)
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(seconds as f64)
+                    .aria_numeric_value_step(SKIP_SECONDS as f64)
+                    .relative()
                     .flex()
                     .items_center()
                     .gap(px(2.))
                     .h(px(28.))
+                    .px(px(2.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        let x = match event {
+                            ClickEvent::Mouse(event) => event.up.position.x,
+                            ClickEvent::Touch(event) => event.position.x,
+                            ClickEvent::Keyboard(_) => return,
+                        };
+                        let bounds = measured.get();
+                        let width = f32::from(bounds.size.width);
+                        if width <= 0. {
+                            return;
+                        }
+                        let fraction = (f32::from(x - bounds.left()) / width).clamp(0., 1.);
+                        this.seek_voice(id, fraction * seconds as f32, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        let by = match event.keystroke.key.as_str() {
+                            "left" => -SKIP_SECONDS,
+                            "right" => SKIP_SECONDS,
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        this.skip_voice(id, by, seconds as f32, cx);
+                    }))
+                    .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
+                        entity
+                            .update(cx, |this, cx| this.skip_voice(id, SKIP_SECONDS, seconds as f32, cx))
+                            .ok();
+                    })
+                    .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
+                        entity_back
+                            .update(cx, |this, cx| this.skip_voice(id, -SKIP_SECONDS, seconds as f32, cx))
+                            .ok();
+                    })
+                    .child(
+                        canvas(move |bounds, _, _| wave_bounds.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
                     .children(bars.into_iter().enumerate().map(|(ix, height)| {
                         div()
                             .w(px(3.))
@@ -2454,6 +2640,28 @@ impl Conversation {
                     .text_size(text_px(12.))
                     .text_color(themed_rgb(SECONDARY))
                     .child(label),
+            )
+            .child(
+                pressable(
+                    div().id(SharedString::from(format!("speed-{id}"))),
+                    Role::Button,
+                    format!("Playback speed {speed}, change to {next}"),
+                )
+                    .flex_none()
+                    .min_w(px(36.))
+                    .h(px(22.))
+                    .px(px(6.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(text_px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(themed_rgb(SECONDARY))
+                    .hover(|style| style.bg(themed_rgb(ICON_HOVER)).text_color(themed_rgb(STRONG)))
+                    .on_click(cx.listener(|this, _, _, cx| this.change_voice_speed(cx)))
+                    .child(speed),
             )
     }
 
@@ -2896,12 +3104,24 @@ fn waveform(sent: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn play(path: &str) -> Result<Child, String> {
-    let bytes = crate::security::data_key()
+fn decrypt_voice(path: &str) -> Result<Arc<[u8]>, String> {
+    crate::security::data_key()
         .and_then(|key| crate::security::read_media_file(Path::new(path), &key))
-        .map_err(|_| "Could not read this voice note".to_string())?;
+        .map(Arc::from)
+        .map_err(|_| "Could not read this voice note".to_string())
+}
+
+fn end_child(child: Option<Child>) {
+    if let Some(mut child) = child {
+        child.kill().ok();
+        child.wait().ok();
+    }
+}
+
+fn play(bytes: Arc<[u8]>, from: f32, speed: f32) -> Result<Child, String> {
+    let filter = playback_filter(from, speed);
     let mut child = Command::new("ffplay")
-        .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-i", "pipe:0"])
+        .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-af", filter.as_str(), "-i", "pipe:0"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

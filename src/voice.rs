@@ -14,6 +14,7 @@ const LONGEST_SECONDS: f32 = 30. * 60.;
 const QUIET_DECIBELS: f32 = -48.;
 const LOUD_DECIBELS: f32 = -12.;
 const SILENT_BAR: f32 = 0.1;
+pub const PLAYBACK_SPEEDS: [f32; 3] = [1., 1.5, 2.];
 
 pub struct VoiceInput {
     _stream: Stream,
@@ -178,6 +179,44 @@ pub fn bars(levels: &[f32], count: usize) -> Vec<f32> {
         return fitted;
     }
     fitted.into_iter().map(|bar| bar / loudest).collect()
+}
+
+/**
+ * @name next_speed
+ * @description The playback speed that follows the given one, going round from 2x back to 1x.
+ *
+ * @example
+ * assert_eq!(next_speed(1.5), 2.);
+ */
+pub fn next_speed(speed: f32) -> f32 {
+    let at = PLAYBACK_SPEEDS.iter().position(|known| *known == speed).unwrap_or(0);
+    PLAYBACK_SPEEDS[(at + 1) % PLAYBACK_SPEEDS.len()]
+}
+
+/**
+ * @name speed_label
+ * @description How a playback speed is written on its button, such as 1.5x.
+ *
+ * @example
+ * assert_eq!(speed_label(2.), "2x");
+ */
+pub fn speed_label(speed: f32) -> String {
+    format!("{speed}x")
+}
+
+/**
+ * @name playback_filter
+ * @description The ffmpeg audio filter that starts a voice note at the given second and plays it faster without raising the pitch.
+ *
+ * @example
+ * let filter = playback_filter(4., 1.5);
+ */
+pub fn playback_filter(from: f32, speed: f32) -> String {
+    let tempo = format!("atempo={speed}");
+    if from <= 0. {
+        return tempo;
+    }
+    format!("atrim=start={from:.2},asetpts=PTS-STARTPTS,{tempo}")
 }
 
 /**
