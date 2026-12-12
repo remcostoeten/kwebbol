@@ -16,11 +16,6 @@ pub fn former(folder: &Path) -> PathBuf {
     folder.with_file_name(FORMER_FOLDER)
 }
 
-pub(crate) fn cache_folder() -> PathBuf {
-    let media = crate::wa::media_dir();
-    media.parent().map(Path::to_path_buf).unwrap_or(media)
-}
-
 /**
  * @name move_settings
  * @description Takes over the settings from before the app was renamed, when there are none yet.
@@ -51,7 +46,7 @@ pub(crate) fn move_messages() -> Result<(), String> {
         return Ok(());
     }
     let key = crate::security::stored_key()?;
-    move_app_folders(&data, &cache_folder(), key.as_ref())
+    move_app_folders(&data, &crate::folders::cache_folder(), key.as_ref())
         .map_err(|error| match error.kind() {
             io::ErrorKind::ResourceBusy => {
                 "Kwebbel, the app under its old name, is still open. Quit it from the tray first.".to_string()

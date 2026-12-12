@@ -5,6 +5,12 @@ use gpui_kit::{Image, ImageFormat, SharedString};
 
 use crate::wa;
 
+const PROGRAM_EXTENSIONS: [&str; 34] = [
+    "app", "appref-ms", "bat", "chm", "cmd", "com", "command", "cpl", "exe", "hta", "jar", "js", "jse", "lnk", "msc",
+    "msi", "msix", "msp", "pif", "pkg", "ps1", "reg", "scf", "scr", "scpt", "terminal", "tool", "url", "vbe", "vbs",
+    "workflow", "wsf", "wsh", "webloc",
+];
+
 #[derive(Clone, Debug)]
 pub struct PendingFile {
     pub path: PathBuf,
@@ -113,4 +119,32 @@ fn extension(format: ImageFormat) -> Option<&'static str> {
         ImageFormat::Gif => Some("gif"),
         _ => None,
     }
+}
+
+/**
+ * @name safe_name
+ * @description Makes a received file name usable on every system, without characters that could point to another folder.
+ *
+ * @example
+ * assert_eq!(safe_name("../offer: final.pdf"), ".._offer_ final.pdf");
+ */
+pub fn safe_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|letter| if letter.is_control() || r#"/\:*?"<>|"#.contains(letter) { '_' } else { letter })
+        .collect();
+    safe.trim_end_matches(['.', ' ']).to_string()
+}
+
+/**
+ * @name runs_code
+ * @description Whether opening this file would start a program on Windows or macOS.
+ *
+ * @example
+ * assert!(runs_code(Path::new("invoice.pdf.exe")));
+ */
+pub fn runs_code(path: &Path) -> bool {
+    path.extension()
+        .map(|extension| extension.to_string_lossy().trim_end_matches(['.', ' ']).to_lowercase())
+        .is_some_and(|extension| PROGRAM_EXTENSIONS.contains(&extension.as_str()))
 }

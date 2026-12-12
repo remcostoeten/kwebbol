@@ -1,7 +1,12 @@
-use async_channel::Sender;
-use ksni::blocking::TrayMethods;
-use ksni::menu::{CheckmarkItem, StandardItem};
-use ksni::{Category, Icon, MenuItem, Status, ToolTip};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{Tray, announce, start};
+
+#[cfg(not(target_os = "linux"))]
+mod desktop;
+#[cfg(not(target_os = "linux"))]
+pub use desktop::{Tray, announce, start};
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -18,12 +23,21 @@ pub struct Snapshot {
     pub notifications: bool,
 }
 
-struct Item {
-    snapshot: Snapshot,
-    send: Sender<Action>,
+pub struct Announcement {
+    pub title: String,
+    pub body: String,
+    pub chat: String,
+    pub ringing: bool,
 }
 
-const SIZES: [u32; 4] = [22, 32, 44, 64];
+fn unread_label(unread: usize) -> String {
+    match unread {
+        0 => "No unread chats".to_string(),
+        1 => "1 unread chat".to_string(),
+        n => format!("{n} unread chats"),
+    }
+}
+
 const SMOOTHING: u32 = 4;
 
 fn pixmap(size: u32, alert: bool) -> Vec<u8> {
@@ -46,7 +60,7 @@ fn pixmap(size: u32, alert: bool) -> Vec<u8> {
             }
             let alpha = covered / (SMOOTHING * SMOOTHING) as f32 * 255.;
             let [r, g, b] = color.map(|total| (total / f32::max(covered, 1.)) as u8);
-            data.extend_from_slice(&[alpha as u8, r, g, b]);
+            data.extend_from_slice(&[r, g, b, alpha as u8]);
         }
     }
     data
@@ -72,155 +86,4 @@ fn icon_color(x: f32, y: f32, alert: bool) -> Option<[f32; 3]> {
     }
     let shade = ((x + y) / 1.6).min(1.);
     Some([185. - shade * 71., 244. - shade * 25., 208. - shade * 47.])
-}
-
-impl ksni::Tray for Item {
-    fn id(&self) -> String {
-        "kwebbol".into()
-    }
-
-    fn title(&self) -> String {
-        "Kwebbol".into()
-    }
-
-    fn category(&self) -> Category {
-        Category::Communications
-    }
-
-    fn status(&self) -> Status {
-        if self.snapshot.unread > 0 {
-            Status::NeedsAttention
-        } else {
-            Status::Active
-        }
-    }
-
-    fn icon_pixmap(&self) -> Vec<Icon> {
-        icons(false)
-    }
-
-    fn attention_icon_pixmap(&self) -> Vec<Icon> {
-        icons(true)
-    }
-
-    fn tool_tip(&self) -> ToolTip {
-        let description = match self.snapshot.unread {
-            0 => "No unread chats".to_string(),
-            1 => "1 unread chat".to_string(),
-            n => format!("{n} unread chats"),
-        };
-        ToolTip {
-            title: "Kwebbol".into(),
-            description,
-            ..Default::default()
-        }
-    }
-
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.send.try_send(Action::Show).ok();
-    }
-
-    fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
-            StandardItem {
-                label: "Open Kwebbol".into(),
-                activate: Box::new(|tray: &mut Item| {
-                    tray.send.try_send(Action::Show).ok();
-                }),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            CheckmarkItem {
-                label: "Notifications".into(),
-                checked: self.snapshot.notifications,
-                activate: Box::new(|tray: &mut Item| {
-                    tray.send.try_send(Action::ToggleNotifications).ok();
-                }),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            StandardItem {
-                label: "Quit Kwebbol".into(),
-                activate: Box::new(|tray: &mut Item| {
-                    tray.send.try_send(Action::Quit).ok();
-                }),
-                ..Default::default()
-            }
-            .into(),
-        ]
-    }
-}
-
-fn icons(alert: bool) -> Vec<Icon> {
-    SIZES
-        .iter()
-        .map(|&size| Icon {
-            width: size as i32,
-            height: size as i32,
-            data: pixmap(size, alert),
-        })
-        .collect()
-}
-
-pub struct Tray {
-    handle: ksni::blocking::Handle<Item>,
-}
-
-impl Tray {
-    pub fn update(&self, snapshot: Snapshot) {
-        let handle = self.handle.clone();
-        crate::worker::run_later(move || {
-            handle.update(move |tray: &mut Item| tray.snapshot = snapshot);
-        });
-    }
-}
-
-/**
- * @name start
- * @description Shows the tray icon; its menu actions arrive on the given channel. Returns None when no tray host is running.
- *
- * @example
- * let tray = start(Snapshot::default(), sender);
- */
-pub fn start(snapshot: Snapshot, send: Sender<Action>) -> Option<Tray> {
-    match (Item { snapshot, send }).spawn() {
-        Ok(handle) => Some(Tray { handle }),
-        Err(error) => {
-            eprintln!("no tray icon: {error}");
-            None
-        }
-    }
-}
-
-/**
- * @name notify
- * @description Shows a desktop notification over D-Bus; clicking it sends OpenChat for the chat.
- *
- * @example
- * notify("Lotte".into(), "Donderdag?".into(), "31612345678@s.whatsapp.net".into(), None, sender);
- */
-pub fn notify(title: String, body: String, chat: String, sound: Option<&'static str>, send: Sender<Action>) {
-    std::thread::spawn(move || {
-        let mut notification = notify_rust::Notification::new();
-        notification
-            .appname("Kwebbol")
-            .summary(&title)
-            .body(&body)
-            .icon("internet-chat")
-            .action("default", "Open");
-        if let Some(sound) = sound {
-            notification.sound_name(sound);
-        }
-        let shown = notification.show();
-        match shown {
-            Ok(handle) => handle.wait_for_action(|action| {
-                if action == "default" {
-                    send.send_blocking(Action::OpenChat(chat)).ok();
-                }
-            }),
-            Err(error) => eprintln!("could not show a notification: {error}"),
-        }
-    });
 }

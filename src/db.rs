@@ -164,17 +164,13 @@ pub struct Expired {
 
 /**
  * @name data_dir
- * @description The folder holding the session and message databases, under XDG_DATA_HOME.
+ * @description The folder holding the session and message databases.
  *
  * @example
  * let path = data_dir().join("messages.db");
  */
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("kwebbol")
+    crate::folders::data_folder()
 }
 
 /**

@@ -20,7 +20,23 @@ Kwebbol connects to WhatsApp, keeps a local message database, and displays chats
 - Post a text status to the contacts you pick.
 - Keep the window available from the system tray.
 
+## Install
+
+Each [release](https://github.com/remcostoeten/kwebbol/releases) has a download for Linux, Windows and macOS. Sending voice notes, videos and GIFs, playing voice notes and testing the camera need [FFmpeg](https://ffmpeg.org) on your computer.
+
+- **Linux** (64-bit Intel or AMD): unpack the `.tar.gz` into `~/.local`.
+- **Windows** (64-bit): unpack the `.zip` and start `Kwebbol.exe`. Windows warns about an unknown publisher the first time. Choose **More info**, then **Run anyway**.
+- **macOS 12 or newer** (Apple chip): open the `.dmg` and drag Kwebbol to **Applications**. The app is not signed by Apple. If macOS refuses to open it, go to **System Settings**, **Privacy & Security** and choose **Open Anyway**.
+
+```bash
+tar -xzf kwebbol-*-linux-x64.tar.gz --strip-components=1 -C ~/.local # Install on Linux
+winget install ffmpeg # FFmpeg on Windows
+brew install ffmpeg # FFmpeg on macOS
+```
+
 ## Usage
+
+On a Mac, use `Cmd` wherever this page says `Ctrl`.
 
 Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. Kwebbol syncs chats after linking.
 
@@ -50,14 +66,16 @@ When close-to-tray is enabled, closing the window hides it in the tray. Choose *
 
 ## Privacy
 
-On Unix, Kwebbol stores its WhatsApp session and message database in `$XDG_DATA_HOME/kwebbol` or `~/.local/share/kwebbol`. Downloaded media is cached in `$XDG_CACHE_HOME/kwebbol/media` or `~/.cache/kwebbol/media`. Kwebbol sets the app directories to mode `0700` and the database and cached media files to `0600`. The app connects to WhatsApp to link, sync, call and send messages. Up to `0.1.0-alpha.7` the app was called Kwebbel. The first start under the new name moves the old `kwebbel` folders.
+On Linux, Kwebbol stores its WhatsApp session and message database in `$XDG_DATA_HOME/kwebbol` or `~/.local/share/kwebbol`. Downloaded media is cached in `$XDG_CACHE_HOME/kwebbol/media` or `~/.cache/kwebbol/media`. On macOS these are `~/Library/Application Support/kwebbol` and `~/Library/Caches/kwebbol`, on Windows `%LOCALAPPDATA%\kwebbol`. On Linux and macOS, Kwebbol sets the app directories to mode `0700` and the database and cached media files to `0600`. The app connects to WhatsApp to link, sync, call and send messages. Up to `0.1.0-alpha.7` the app was called Kwebbel. The first start under the new name moves the old `kwebbel` folders.
 
-Both databases are encrypted with SQLCipher and cached media with XChaCha20-Poly1305. The key is created on first use and kept in the system keyring, so Kwebbol needs a running keyring such as GNOME Keyring or KWallet. Without that key the local messages cannot be read. Data from an older version is encrypted on the first start, after the older version has been closed. A file you open in another app is decrypted to the temporary folder and removed the next time Kwebbol starts.
+Both databases are encrypted with SQLCipher and cached media with XChaCha20-Poly1305. The key is created on first use and kept in the system keyring. On Linux, Kwebbol needs a running keyring such as GNOME Keyring or KWallet. Windows uses Credential Manager and macOS uses Keychain. Without that key the local messages cannot be read. Data from an older version is encrypted on the first start, after the older version has been closed. A file you open in another app is decrypted to the temporary folder and removed the next time Kwebbol starts.
 
 ## Development
 
-Kwebbol uses Rust edition 2024 and requires a Rust toolchain that supports it. Building also needs CMake, Perl and the development files of ALSA and D-Bus. Voice notes need `ffmpeg` and `ffplay` at runtime, sending videos and GIFs needs `ffmpeg` and `ffprobe`, and the camera test needs `ffmpeg`.
+Kwebbol uses Rust edition 2024 and requires a Rust toolchain that supports it. Building also needs CMake and Perl, and on Linux the development files of ALSA and D-Bus. Voice notes need `ffmpeg` and `ffplay` at runtime, sending videos and GIFs needs `ffmpeg` and `ffprobe`, and the camera test needs `ffmpeg`.
 Versions follow Semantic Versioning. Alpha releases use the `0.x.y-alpha.n` form; the Cargo package version is the source of truth. Each version has an entry in [CHANGELOG.md](CHANGELOG.md), which the app shows.
+
+Pushing a tag such as `v0.1.0-alpha.8` builds Kwebbol for the three systems and publishes the release.
 
 ```bash
 cargo run --release # Build and launch Kwebbol

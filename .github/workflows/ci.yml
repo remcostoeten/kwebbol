@@ -16,6 +16,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('vendor/**') }}
+          cache-workspace-crates: true
+      # Cargo rebuilds vendored crates when their files look newer than the cache.
+      - name: Keep the cached vendored crates
+        run: find vendor -type f -exec touch -t 200001010000 {} +
       - name: Install native dependencies
         run: |
           sudo apt-get update

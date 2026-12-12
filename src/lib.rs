@@ -7,14 +7,15 @@ pub mod db;
 pub mod devices;
 pub mod emoji;
 pub mod files;
+mod folders;
 pub mod formatting;
 pub mod images;
 pub mod links;
 pub mod mentions;
 pub mod model;
 mod palette;
+mod programs;
 pub mod renamed;
-#[cfg(target_os = "linux")]
 pub mod running;
 pub mod security;
 pub mod settings;
@@ -33,6 +34,8 @@ use gpui_kit::*;
 
 use crate::ui::app::Messenger;
 
+const APP_ID: &str = "com.remcostoeten.kwebbol";
+
 /**
  * @name run
  * @description Starts Kwebbol, or prints the version when asked to with --version.
@@ -45,19 +48,32 @@ pub fn run() {
         println!("Kwebbol {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    #[cfg(target_os = "linux")]
     if !autostart::launched_at_login() && running::hand_over(&running::socket_path(), &running::Launch::current()) {
         return;
     }
     let app = application().with_assets(assets::Assets);
+    #[cfg(target_os = "macos")]
+    app.on_reopen(ui::app::show_windows);
     store::preload();
     app.run(|cx| {
         init(cx);
+        cx.set_quit_mode(QuitMode::LastWindowClosed);
+        #[cfg(not(target_os = "linux"))]
+        cx.set_app_identity(APP_ID, "Kwebbol");
+        #[cfg(target_os = "windows")]
+        cx.on_app_quit(|_| {
+            running::stop_listening(&running::socket_path());
+            async {}
+        })
+        .detach();
         renamed::move_settings();
         let settings = settings::load();
+        #[cfg(target_os = "linux")]
         autostart::replace_former_entry(settings.start_minimized);
         palette::apply_theme(settings.theme, cx);
         ui::app::bind_shortcuts(&settings, cx);
+        #[cfg(target_os = "macos")]
+        ui::app::fill_menu_bar(cx);
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         let icon = Arc::new(
             image::load_from_memory(include_bytes!("../assets/kwebbol.png"))

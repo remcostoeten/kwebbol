@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,8 +7,8 @@ use image::{Frame, RgbaImage};
 
 use crate::call_audio::CALL_RATE;
 use crate::devices::{
-    CAMERA_FOLDER, CameraTest, DeviceInfo, Listening, MicrophoneTest, Microphones, PICTURE_HEIGHT,
-    PICTURE_WIDTH, cameras, listen, microphones,
+    CameraTest, DeviceInfo, Listening, MicrophoneTest, Microphones, PICTURE_HEIGHT, PICTURE_WIDTH, connected_cameras,
+    listen, microphones,
 };
 use crate::palette::px;
 use crate::palette::*;
@@ -57,12 +56,16 @@ pub struct DevicesPanel {
 impl DevicesPanel {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
-            let found = cx
+            let (microphones, cameras) = cx
                 .background_executor()
-                .spawn(async { (microphones(), cameras(Path::new(CAMERA_FOLDER))) })
+                .spawn(async { (microphones(), connected_cameras()) })
                 .await;
             this.update(cx, |this, cx| {
-                (this.microphones, this.cameras) = found;
+                this.microphones = microphones;
+                match cameras {
+                    Ok(cameras) => this.cameras = cameras,
+                    Err(problem) => this.camera_problem = Some(problem.into()),
+                }
                 this.camera = this.cameras.first().map(|camera| camera.id.clone());
                 cx.notify();
             })
@@ -376,7 +379,7 @@ impl DevicesPanel {
                     )
                 }),
             )
-            .when(none, |el| el.child(div().px(px(12.)).child(note("No camera is connected."))))
+            .when(none && self.camera_problem.is_none(), |el| el.child(div().px(px(12.)).child(note("No camera is connected."))))
             .when(!none, |el| el.child(choice_list("cameras", "Camera").children(choices)))
             .when(testing, |el| {
                 let frame = div()

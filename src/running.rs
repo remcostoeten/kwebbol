@@ -1,9 +1,14 @@
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(windows)]
+use std::net::{SocketAddr, TcpListener as Listener, TcpStream as Stream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 const ANSWER_WITHIN: Duration = Duration::from_millis(500);
+#[cfg(windows)]
+const CONNECT_WITHIN: Duration = Duration::from_millis(200);
 const LONGEST_LINE: u64 = 4096;
 const ACCEPTED: &[u8] = b"shown";
 
@@ -36,13 +41,48 @@ impl Launch {
 
 /**
  * @name socket_path
- * @description Where the running Kwebbol listens for a second launch, next to its messages.
+ * @description Where the running Kwebbol listens for a second launch, next to its messages. On Windows this file holds the local port.
  *
  * @example
  * let path = socket_path();
  */
 pub fn socket_path() -> PathBuf {
     crate::db::data_dir().join("running.sock")
+}
+
+#[cfg(unix)]
+fn connect(socket: &Path) -> io::Result<Stream> {
+    Stream::connect(socket)
+}
+
+#[cfg(unix)]
+fn bind(socket: &Path) -> io::Result<Listener> {
+    Listener::bind(socket)
+}
+
+#[cfg(windows)]
+fn connect(socket: &Path) -> io::Result<Stream> {
+    let port: u16 = std::fs::read_to_string(socket)?.trim().parse().map_err(io::Error::other)?;
+    Stream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), CONNECT_WITHIN)
+}
+
+#[cfg(windows)]
+fn bind(socket: &Path) -> io::Result<Listener> {
+    let listener = Listener::bind(("127.0.0.1", 0))?;
+    std::fs::write(socket, listener.local_addr()?.port().to_string())?;
+    Ok(listener)
+}
+
+/**
+ * @name stop_listening
+ * @description Forgets the local port on quitting, so the next start does not wait for it.
+ *
+ * @example
+ * stop_listening(&socket_path());
+ */
+#[cfg(windows)]
+pub fn stop_listening(socket: &Path) {
+    std::fs::remove_file(socket).ok();
 }
 
 /**
@@ -54,7 +94,7 @@ pub fn socket_path() -> PathBuf {
  */
 pub fn hand_over(socket: &Path, launch: &Launch) -> bool {
     let ask = || {
-        let mut stream = UnixStream::connect(socket).ok()?;
+        let mut stream = connect(socket).ok()?;
         stream.set_read_timeout(Some(ANSWER_WITHIN)).ok()?;
         stream.set_write_timeout(Some(ANSWER_WITHIN)).ok()?;
         writeln!(stream, "{}\n{}", launch.program, launch.activation_token).ok()?;
@@ -73,14 +113,14 @@ pub fn hand_over(socket: &Path, launch: &Launch) -> bool {
  * listen(&socket_path(), Launch::current().program, |token| println!("{token}"));
  */
 pub fn listen(socket: &Path, program: String, launched: impl Fn(String) + Send + 'static) {
-    if UnixStream::connect(socket).is_ok() {
+    if connect(socket).is_ok() {
         return;
     }
     std::fs::remove_file(socket).ok();
     if let Some(folder) = socket.parent() {
         std::fs::create_dir_all(folder).ok();
     }
-    let listener = match UnixListener::bind(socket) {
+    let listener = match bind(socket) {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("a second launch will open its own window: {error}");
@@ -96,7 +136,7 @@ pub fn listen(socket: &Path, program: String, launched: impl Fn(String) + Send +
     });
 }
 
-fn answer(mut stream: UnixStream, program: &str) -> Option<String> {
+fn answer(mut stream: Stream, program: &str) -> Option<String> {
     stream.set_read_timeout(Some(ANSWER_WITHIN)).ok()?;
     let mut lines = BufReader::new(stream.try_clone().ok()?.take(LONGEST_LINE)).lines();
     let asked = lines.next()?.ok()?;

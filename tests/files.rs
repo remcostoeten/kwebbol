@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::{Image, ImageFormat};
-use kwebbol::files::{PendingFile, can_paste, is_photo};
+use kwebbol::files::{PendingFile, can_paste, is_photo, runs_code, safe_name};
 use kwebbol::security::read_media_file;
 
 static NEXT_FOLDER: AtomicU64 = AtomicU64::new(0);
@@ -81,4 +81,20 @@ fn only_image_formats_that_can_be_sent_are_pasted() {
     assert!(can_paste(ImageFormat::Png));
     assert!(can_paste(ImageFormat::Gif));
     assert!(!can_paste(ImageFormat::Svg));
+}
+
+#[test]
+fn received_names_cannot_point_to_another_folder() {
+    assert_eq!(safe_name("Offer 12: final?.pdf"), "Offer 12_ final_.pdf");
+    assert_eq!(safe_name(r"..\..\Startup\tool.bat"), ".._.._Startup_tool.bat");
+    assert_eq!(safe_name("notes.txt. "), "notes.txt");
+    assert_eq!(safe_name("Zomer café 🌞.jpg"), "Zomer café 🌞.jpg");
+}
+
+#[test]
+fn programs_are_told_apart_from_documents() {
+    assert!(runs_code(Path::new("invoice.pdf.EXE")));
+    assert!(runs_code(Path::new("setup.command")));
+    assert!(!runs_code(Path::new("invoice.pdf")));
+    assert!(!runs_code(Path::new("README")));
 }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ use crate::model::{
 use crate::palette::px;
 use crate::palette::*;
 use crate::mentions::{mention_query, mention_ranges, search_members};
+use crate::programs::program;
 use crate::smileys::{Draft, Replacement};
 use crate::store::{AfterDownload, FileDetails, Store};
 use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustration};
@@ -3319,7 +3320,7 @@ fn end_child(child: Option<Child>) {
 
 fn play(bytes: Arc<[u8]>, from: f32, speed: f32) -> Result<Child, String> {
     let filter = playback_filter(from, speed);
-    let mut child = Command::new("ffplay")
+    let mut child = program("ffplay")
         .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-af", filter.as_str(), "-i", "pipe:0"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -3336,10 +3337,7 @@ fn play(bytes: Arc<[u8]>, from: f32, speed: f32) -> Result<Child, String> {
 
 fn copy_to_downloads(path: &str) -> std::io::Result<()> {
     let source = Path::new(path);
-    let dir = std::env::var_os("XDG_DOWNLOAD_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads")))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = crate::folders::downloads_folder();
     std::fs::create_dir_all(&dir)?;
     let destination = dir.join(source.file_name().unwrap_or_default());
     let key = crate::security::data_key()?;

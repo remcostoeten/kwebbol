@@ -1,11 +1,12 @@
 use std::io::{ErrorKind, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use async_channel::Receiver;
 use cpal::Stream;
 
 use crate::call_audio::open_microphone;
 use crate::model::VoiceNote;
+use crate::programs::program;
 
 pub const VOICE_RATE: u32 = 24_000;
 const SENT_BARS: usize = 64;
@@ -228,7 +229,7 @@ pub fn playback_filter(from: f32, speed: f32) -> String {
  */
 pub fn encode(samples: &[i16]) -> Result<Vec<u8>, String> {
     let rate = VOICE_RATE.to_string();
-    let mut child = Command::new("ffmpeg")
+    let mut child = program("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", &rate, "-ac", "1", "-i", "pipe:0"])
         .args(["-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1"])
         .stdin(Stdio::piped())

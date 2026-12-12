@@ -46,7 +46,8 @@ pub fn start(microphone: &str, report: impl Fn(String) + Clone + Send + 'static)
 }
 
 pub(crate) fn sound_host() -> cpal::Host {
-    if std::env::var_os("PULSE_COOKIE").is_none()
+    if cfg!(target_os = "linux")
+        && std::env::var_os("PULSE_COOKIE").is_none()
         && let Some(home) = std::env::var_os("HOME")
         && let Err(error) = ensure_sound_cookie(Path::new(&home))
     {
@@ -128,12 +129,16 @@ pub(crate) fn open_speaker(
 }
 
 pub(crate) fn lists_by_name(device: &cpal::Device) -> bool {
+    cfg!(not(target_os = "linux")) || uses_sound_server(device)
+}
+
+fn uses_sound_server(device: &cpal::Device) -> bool {
     device.id().is_ok_and(|id| id.host().to_string() == SOUND_SERVER)
 }
 
 fn stream_config(device: &cpal::Device, supported: SupportedStreamConfig) -> StreamConfig {
     let mut config: StreamConfig = supported.into();
-    if lists_by_name(device) {
+    if uses_sound_server(device) {
         config.buffer_size = BufferSize::Fixed(config.sample_rate / CALLBACKS_PER_SECOND);
     }
     config

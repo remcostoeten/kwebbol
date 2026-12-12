@@ -11,7 +11,13 @@ use crate::palette::px;
 use crate::palette::*;
 use crate::ui::parts::icon;
 
-pub const EMOJI_FONT: &str = "Noto Color Emoji";
+pub const EMOJI_FONT: &str = if cfg!(target_os = "macos") {
+    "Apple Color Emoji"
+} else if cfg!(target_os = "windows") {
+    "Segoe UI Emoji"
+} else {
+    "Noto Color Emoji"
+};
 const CELL: f32 = 36.;
 const VISIBLE_ROWS: f32 = 8.;
 const PADDING: f32 = 8.;

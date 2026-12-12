@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use cpal::Stream;
 use cpal::traits::{DeviceTrait, HostTrait};
 
 use crate::call_audio::{CALL_RATE, frame_samples, lists_by_name, open_microphone, open_speaker, sound_host};
+use crate::programs::program;
 
 pub const PICTURE_WIDTH: u32 = 640;
 pub const PICTURE_HEIGHT: u32 = 360;
@@ -153,8 +154,84 @@ pub fn listen(recording: &[i16], rate: u32, report: impl Fn(String) + Send + 'st
 }
 
 /**
+ * @name connected_cameras
+ * @description Lists the cameras of this computer without turning them on. Windows and macOS need ffmpeg for it.
+ *
+ * @example
+ * for camera in connected_cameras()? { println!("{}", camera.name); }
+ */
+pub fn connected_cameras() -> Result<Vec<DeviceInfo>, String> {
+    let question: &[&str] = if cfg!(target_os = "macos") {
+        &["-f", "avfoundation", "-list_devices", "true", "-i", ""]
+    } else if cfg!(target_os = "windows") {
+        &["-f", "dshow", "-list_devices", "true", "-i", "dummy"]
+    } else {
+        return Ok(cameras(Path::new(CAMERA_FOLDER)));
+    };
+    let answer = program("ffmpeg")
+        .arg("-hide_banner")
+        .args(question)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(camera_start_problem)?;
+    Ok(listed_cameras(&String::from_utf8_lossy(&answer.stderr)))
+}
+
+/**
+ * @name listed_cameras
+ * @description Reads the cameras from the device list that ffmpeg prints on Windows and macOS. Microphones and screens are left out.
+ *
+ * @example
+ * let cameras = listed_cameras("[dshow @ 0] \"Integrated Camera\" (video)");
+ */
+pub fn listed_cameras(answer: &str) -> Vec<DeviceInfo> {
+    let mut among_videos = false;
+    let mut found = Vec::new();
+    for line in answer.lines() {
+        let Some((_, text)) = line.split_once("] ") else {
+            continue;
+        };
+        if let Some(name) = text.trim().strip_suffix(" (video)") {
+            let name = name.trim_matches('"').to_string();
+            found.push(DeviceInfo { id: name.clone(), name });
+        } else if text.contains("video devices:") {
+            among_videos = true;
+        } else if text.contains("audio devices:") {
+            among_videos = false;
+        } else if among_videos
+            && let Some((number, name)) = text.trim_start_matches('[').split_once("] ")
+            && number.parse::<u32>().is_ok()
+            && !name.starts_with("Capture screen")
+        {
+            found.push(DeviceInfo {
+                id: number.to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
+    found
+}
+
+fn camera_start_problem(error: std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::NotFound => "Using the camera needs ffmpeg. Install it and try again.".to_string(),
+        _ => format!("Could not start the camera: {error}"),
+    }
+}
+
+fn camera_input(camera: &str) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        ["-f", "avfoundation", "-framerate", "30", "-i"].map(String::from).into_iter().chain([format!("{camera}:none")]).collect()
+    } else if cfg!(target_os = "windows") {
+        ["-f", "dshow", "-i"].map(String::from).into_iter().chain([format!("video={camera}")]).collect()
+    } else {
+        ["-f", "v4l2", "-i", camera].map(String::from).to_vec()
+    }
+}
+
+/**
  * @name cameras
- * @description Lists the connected cameras without turning them on.
+ * @description Lists the cameras in a Linux device folder without turning them on.
  *
  * @example
  * for camera in cameras(Path::new(CAMERA_FOLDER)) { println!("{}", camera.name); }
@@ -211,17 +288,15 @@ impl CameraTest {
         let fit = format!(
             "hflip,fps=20,scale={PICTURE_WIDTH}:{PICTURE_HEIGHT}:force_original_aspect_ratio=decrease,pad={PICTURE_WIDTH}:{PICTURE_HEIGHT}:(ow-iw)/2:(oh-ih)/2"
         );
-        let mut child = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-f", "v4l2", "-i", camera])
+        let mut child = program("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(camera_input(camera))
             .args(["-vf", &fit, "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => "Testing the camera needs ffmpeg. Install it and try again.".to_string(),
-                _ => format!("Could not start the camera: {error}"),
-            })?;
+            .map_err(camera_start_problem)?;
         let mut video = child.stdout.take().ok_or("Could not read from the camera")?;
         let messages = child.stderr.take().ok_or("Could not read from the camera")?;
         let complaint = Arc::new(Mutex::new(String::new()));
@@ -281,6 +356,8 @@ impl Drop for CameraTest {
 pub fn camera_problem(complaint: &str) -> String {
     let known = [
         ("busy", "Another app is using this camera. Close it there and try again."),
+        ("already in use", "Another app is using this camera. Close it there and try again."),
+        ("not authorized", "Kwebbol is not allowed to use this camera."),
         ("Permission denied", "Kwebbol is not allowed to use this camera."),
         ("No such", "This camera is not connected anymore."),
         ("Not a video capture device", "This camera is not sending video. Start the app that belongs to it first."),

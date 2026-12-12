@@ -1,8 +1,10 @@
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::Deserialize;
+
+use crate::programs::program;
 
 const PLAYABLE_CODEC: &str = "h264";
 
@@ -86,7 +88,7 @@ pub fn prepare(path: &Path, data: &[u8], folder: &Path) -> Result<PreparedVideo,
 }
 
 fn describe(path: &Path) -> Result<PreparedVideo, String> {
-    let details = Command::new("ffprobe")
+    let details = program("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-of", "json"])
         .args(["-show_entries", "stream=codec_name,width,height:format=duration"])
         .arg(path)
@@ -139,7 +141,7 @@ fn upright(shape: &Shape, frame: &[u8]) -> (u32, u32) {
 }
 
 fn first_frame(path: &Path) -> Result<Vec<u8>, String> {
-    let output = Command::new("ffmpeg")
+    let output = program("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-vf", "scale='min(320,iw)':-2"])
@@ -153,7 +155,7 @@ fn first_frame(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn convert_gif(data: &[u8], output: &Path) -> Result<(), String> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = program("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-f", "gif", "-i", "pipe:0"])
         .args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p"])
         .args(["-c:v", "libx264", "-preset", "veryfast", "-an", "-movflags", "+faststart", "-y"])

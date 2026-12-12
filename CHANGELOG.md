@@ -3,6 +3,7 @@
 ## 0.1.0-alpha.8 - 2026-12-12
 
 - Kwebbel is now called Kwebbol. Your chats, settings and downloads move along at the first start.
+- Kwebbol also runs on Windows and on Macs with an Apple chip.
 - See your files before you send them, with a caption. Choose several at once, drop them on the chat or paste them.
 - MP4 and GIF files play in the chat of the other person.
 - Type a smiley such as :-) or a name such as :laugh for an emoji. Ctrl+E opens a searchable list of all of them.

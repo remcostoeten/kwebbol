@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux-x64
+            runner: ubuntu-22.04
+            program: target/release/kwebbol
+          - system: macos-arm64
+            runner: macos-15
+            program: target/release/kwebbol
+          - system: windows-x64
+            runner: windows-2025
+            program: target/release/kwebbol.exe
+            flags: -C target-feature=+crt-static
+            perl: C:/Strawberry/perl/bin/perl.exe
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+      SYSTEM: ${{ matrix.system }}
+      PROGRAM: ${{ matrix.program }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      OPENSSL_SRC_PERL: ${{ matrix.perl || 'perl' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: ${{ hashFiles('vendor/**') }}
+          cache-workspace-crates: true
+      # Cargo rebuilds vendored crates when their files look newer than the cache.
+      - name: Keep the cached vendored crates
+        shell: bash
+        run: find vendor -type f -exec touch -t 200001010000 {} +
+      - name: Install native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            libasound2-dev \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxcursor-dev \
+            pkg-config
+      - name: Build
+        run: cargo build --locked --release
+      - name: Check the version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "$("$PROGRAM" --version | tr -d '\r')" = "Kwebbol $version"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Package
+        run: bash packaging/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.system }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        run: |
+          awk '/^## /{ if (found) exit; found = 1; next } found' CHANGELOG.md > notes.md
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          options=()
+          case "$GITHUB_REF_NAME" in *-*) options+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${options[@]}" --verify-tag --title "Kwebbol ${GITHUB_REF_NAME#v}" --notes-file notes.md dist/*
