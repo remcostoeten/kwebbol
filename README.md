@@ -40,6 +40,8 @@ To call someone, open the chat and choose the phone button. Incoming calls appea
 
 To send a voice note, choose the microphone next to the message field or press `Ctrl+Shift+R`. You can pause, listen back, continue, delete or send. `Escape` pauses the recording. A paused recording stays in its chat until you send it, delete it or quit Kwebbel.
 
+To send files, use the plus next to the message field, press `Ctrl+O`, drop them on the chat or paste them. They wait above the message field until you send. Text you type goes along with the first file.
+
 To add an emoji, type a smiley such as `:-)`, type `:` and part of its name, or press `Ctrl+E` to search all of them. `Tab` or `Enter` inserts the selected name. Smileys can be left as text under **Convert smileys** in Settings.
 
 To post a status, choose the status button next to **New chat**, write the text and pick who can see it. Kwebbel does not show statuses from other people.
