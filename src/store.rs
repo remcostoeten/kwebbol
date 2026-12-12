@@ -172,6 +172,7 @@ pub struct Store {
     newer_exhausted: HashSet<ChatId>,
     window_active: bool,
     read_held: bool,
+    pending_receipts: HashMap<ChatId, usize>,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -249,6 +250,7 @@ impl Store {
             newer_exhausted: Default::default(),
             window_active: true,
             read_held: false,
+            pending_receipts: HashMap::new(),
         };
         store.open_database(cx);
         store
@@ -885,6 +887,9 @@ impl Store {
             chat.messages = messages;
             chat.loaded = true;
         }
+        if let Some(count) = self.pending_receipts.remove(id.as_str()) {
+            self.send_receipts(&id, count);
+        }
         self.newer_exhausted.remove(id.as_str());
         if self.current.as_deref() != Some(id.as_str()) {
             return;
@@ -1487,25 +1492,13 @@ impl Store {
             return false;
         }
         let unread = chat.unread as usize;
-        let items: Vec<(String, Option<String>)> = chat
-            .messages
-            .iter()
-            .rev()
-            .filter(|m| !m.sender.is_me())
-            .take(unread)
-            .filter_map(|m| {
-                let wire = m.wire_id.as_ref()?.to_string();
-                let sender = chat.group.then(|| m.sender_jid.as_ref().map(|s| s.to_string())).flatten();
-                Some((wire, sender))
-            })
-            .collect();
+        let loaded = chat.loaded;
         chat.unread = 0;
         let flags = (chat.pinned, chat.muted);
-        if !items.is_empty() {
-            self.bridge.send(Command::MarkRead {
-                chat: id.to_string(),
-                items,
-            });
+        if loaded {
+            self.send_receipts(id, unread);
+        } else {
+            *self.pending_receipts.entry(id.into()).or_default() += unread;
         }
         if let Some(db) = self.db.clone() {
             let id = id.to_string();
@@ -1515,6 +1508,30 @@ impl Store {
             });
         }
         true
+    }
+
+    fn send_receipts(&self, id: &str, count: usize) {
+        let Some(chat) = self.chat(id) else {
+            return;
+        };
+        let items: Vec<(String, Option<String>)> = chat
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| !m.sender.is_me())
+            .take(count)
+            .filter_map(|m| {
+                let wire = m.wire_id.as_ref()?.to_string();
+                let sender = chat.group.then(|| m.sender_jid.as_ref().map(|s| s.to_string())).flatten();
+                Some((wire, sender))
+            })
+            .collect();
+        if count > 0 {
+            self.bridge.send(Command::MarkRead {
+                chat: id.to_string(),
+                items,
+            });
+        }
     }
 
     fn persist_flags(&mut self, id: &str, cx: &mut Context<Self>) {
