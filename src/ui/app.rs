@@ -358,6 +358,11 @@ impl Messenger {
             SidebarEvent::Open(id) => {
                 self.open_chat(id.clone(), window, cx);
             }
+            SidebarEvent::OpenMessage(id, wire_id) => {
+                self.open_chat(id.clone(), window, cx);
+                self.conversation
+                    .update(cx, |conversation, cx| conversation.show_message(wire_id.clone(), cx));
+            }
             SidebarEvent::NewChat => self.open_new_chat(window, cx),
             SidebarEvent::NewStatus => self.open_status(window, cx),
             SidebarEvent::Settings => self.toggle_settings(window, cx),

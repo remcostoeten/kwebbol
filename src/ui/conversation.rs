@@ -146,6 +146,7 @@ pub struct Conversation {
     match_ix: usize,
     search_generation: u64,
     pending_scroll_wire: Option<String>,
+    flash_wire: Option<WireId>,
     recorder: Option<OpenRecorder>,
     kept_recorders: HashMap<ChatId, OpenRecorder>,
     playing: Option<Playing>,
@@ -263,6 +264,7 @@ impl Conversation {
             match_ix: 0,
             search_generation: 0,
             pending_scroll_wire: None,
+            flash_wire: None,
             recorder: None,
             kept_recorders: HashMap::new(),
             playing: None,
@@ -730,10 +732,20 @@ impl Conversation {
             })?;
             rows.iter().position(|row| matches!(row, ThreadRow::Turn { start, end, .. } if (*start..*end).contains(&position)))
         });
+        let flash = self.flash_wire.as_ref().and_then(|wire_id| {
+            chat.messages
+                .iter()
+                .find(|message| message.wire_id.as_ref() == Some(wire_id))
+                .map(|message| message.id)
+        });
         self.show_rows(rows);
         if let Some(row) = target_row {
             self.list.scroll_to_reveal_item(row);
             self.pending_scroll_wire = None;
+        }
+        if let Some(id) = flash {
+            self.flash_wire = None;
+            self.flash_message(id, cx);
         }
     }
 
@@ -1008,6 +1020,28 @@ impl Conversation {
             return;
         };
         self.list.scroll_to_reveal_item(row);
+        self.flash_message(id, cx);
+    }
+
+    /**
+     * @name show_message
+     * @description Scrolls the open chat to a message, loading the history around it when it is not shown yet.
+     *
+     * @example
+     * conversation.show_message(wire_id, cx);
+     */
+    pub fn show_message(&mut self, wire_id: String, cx: &mut Context<Self>) {
+        let target: WireId = wire_id.clone().into();
+        if self.row_of_wire(&wire_id, cx).is_some() {
+            self.jump_to(target, cx);
+            return;
+        }
+        self.flash_wire = Some(target);
+        self.pending_scroll_wire = Some(wire_id.clone());
+        self.store.update(cx, |store, cx| store.seek_message(wire_id, cx));
+    }
+
+    fn flash_message(&mut self, id: MessageId, cx: &mut Context<Self>) {
         self.flash = Some(id);
         cx.notify();
         cx.spawn(async move |this, cx| {

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use chrono::{Datelike, NaiveDate};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -5,7 +7,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::images::{Fit, picture};
-use crate::model::{Chat, ChatId, Filter, Timestamp, today};
+use crate::db::FoundMessage;
+use crate::model::{Chat, ChatId, Filter, Timestamp, local_time, today};
 use crate::palette::px;
 use crate::palette::*;
 use crate::store::{Link, Store};
@@ -18,9 +21,15 @@ const LABEL_HEIGHT: f32 = 35.;
 const WIDE_FROM: f32 = 330.;
 const RAIL_GAP: f32 = 13.;
 const RAIL_ROW: f32 = 56.;
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+const MESSAGE_RESULTS: i64 = 50;
+const MESSAGE_QUERY_MIN: usize = 2;
+const SNIPPET_LEAD: usize = 24;
+const SNIPPET_LENGTH: usize = 200;
 
 pub enum SidebarEvent {
     Open(ChatId),
+    OpenMessage(ChatId, String),
     NewChat,
     NewStatus,
     Settings,
@@ -31,6 +40,15 @@ pub enum SidebarEvent {
 enum Row {
     Label(&'static str),
     Chat(ChatId),
+    Found(usize),
+}
+
+struct Found {
+    chat: ChatId,
+    wire_id: String,
+    sender: SharedString,
+    sent_at: Timestamp,
+    snippet: SharedString,
 }
 
 pub struct Sidebar {
@@ -39,6 +57,8 @@ pub struct Sidebar {
     focus: FocusHandle,
     filter: Filter,
     rows: Vec<Row>,
+    found: Vec<Found>,
+    search_generation: u64,
     cursor: Option<usize>,
     list: ListState,
     rail: bool,
@@ -63,6 +83,7 @@ impl Sidebar {
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
                     this.cursor = None;
+                    this.search_messages(cx);
                     this.rebuild(cx);
                     this.list.scroll_to(ListOffset::default());
                     cx.notify();
@@ -77,6 +98,8 @@ impl Sidebar {
             focus: cx.focus_handle(),
             filter: Filter::All,
             rows: Vec::new(),
+            found: Vec::new(),
+            search_generation: 0,
             cursor: None,
             list: ListState::new(0, ListAlignment::Top, px(240.)),
             rail: false,
@@ -114,6 +137,7 @@ impl Sidebar {
         self.search
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.cursor = None;
+        self.search_messages(cx);
         self.rebuild(cx);
         cx.notify();
     }
@@ -123,7 +147,7 @@ impl Sidebar {
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(ix, row)| matches!(row, Row::Chat(_)).then_some(ix))
+            .filter_map(|(ix, row)| matches!(row, Row::Chat(_) | Row::Found(_)).then_some(ix))
             .collect();
         if chats.is_empty() {
             return;
@@ -150,11 +174,78 @@ impl Sidebar {
         let target = self
             .cursor
             .and_then(|ix| self.rows.get(ix).cloned())
-            .or_else(|| self.rows.iter().find(|row| matches!(row, Row::Chat(_))).cloned());
-        if let Some(Row::Chat(id)) = target {
-            self.cursor = None;
-            cx.emit(SidebarEvent::Open(id));
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|row| matches!(row, Row::Chat(_) | Row::Found(_)))
+                    .cloned()
+            });
+        match target {
+            Some(Row::Chat(id)) => {
+                self.cursor = None;
+                cx.emit(SidebarEvent::Open(id));
+            }
+            Some(Row::Found(ix)) => self.open_found(ix, cx),
+            _ => {}
         }
+    }
+
+    fn open_found(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(found) = self.found.get(ix) else {
+            return;
+        };
+        let event = SidebarEvent::OpenMessage(found.chat.clone(), found.wire_id.clone());
+        self.cursor = None;
+        cx.emit(event);
+    }
+
+    fn search_messages(&mut self, cx: &mut Context<Self>) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
+        let query = self.search.read(cx).value().trim().to_string();
+        if query.chars().count() < MESSAGE_QUERY_MIN {
+            self.found.clear();
+            return;
+        }
+        let path = self.store.read(cx).database_path().to_path_buf();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let current = this
+                .update(cx, |this, _| this.search_generation == generation)
+                .unwrap_or(false);
+            if !current {
+                return;
+            }
+            let search_query = query.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::db::read(&path, |db| {
+                        crate::db::search_all_messages(db, &search_query, MESSAGE_RESULTS)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.search_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(found) => {
+                        let store = this.store.read(cx);
+                        this.found = found
+                            .into_iter()
+                            .filter(|found| store.chat(&found.chat).is_some())
+                            .map(|found| Found::new(found, &query))
+                            .collect();
+                    }
+                    Err(error) => eprintln!("could not search all chats: {error}"),
+                }
+                this.rebuild(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -173,6 +264,10 @@ impl Sidebar {
                 rows.push(Row::Label(if chat.pinned { "Pinned" } else { "Recent" }));
             }
             rows.push(Row::Chat(chat.id.clone()));
+        }
+        if !collapsed && !self.found.is_empty() {
+            rows.push(Row::Label("Messages"));
+            rows.extend((0..self.found.len()).map(Row::Found));
         }
         if rows != self.rows {
             let top = self.list.logical_scroll_top();
@@ -231,6 +326,15 @@ impl Sidebar {
                     return rail_row(&chat, current, self.cursor == Some(ix), window, cx).into_any_element();
                 }
                 chat_row(&chat, current, self.cursor == Some(ix), draft, window, cx).into_any_element()
+            }
+            Some(Row::Found(at)) => {
+                let Some(found) = self.found.get(at) else {
+                    return div().into_any_element();
+                };
+                let Some(chat) = self.store.read(cx).chat(&found.chat).map(Chat::without_messages) else {
+                    return div().into_any_element();
+                };
+                found_row(at, found, &chat, self.cursor == Some(ix), window, cx).into_any_element()
             }
             None => div().into_any_element(),
         }
@@ -443,7 +547,7 @@ impl Render for Sidebar {
             .child(if empty {
                 let state = if has_query {
                     EmptyState::new("sidebar-no-results", "No chats found")
-                        .description("No chat name matches your search.")
+                        .description("No chat or message matches your search.")
                         .illustration(Illustration::Search)
                         .action(
                             EmptyStateAction::new("sidebar-clear", "Clear search")
@@ -678,6 +782,112 @@ fn rail_row(chat: &Chat, current: bool, cursor: bool, window: &Window, cx: &mut 
                 .child(chat.unread.to_string()),
         )
     })
+}
+
+impl Found {
+    fn new(found: FoundMessage, query: &str) -> Self {
+        Self {
+            chat: found.chat.into(),
+            wire_id: found.wire_id,
+            sender: found.sender.label(),
+            sent_at: local_time(found.ts),
+            snippet: snippet(&found.text, query),
+        }
+    }
+}
+
+fn snippet(text: &str, query: &str) -> SharedString {
+    let flat = text.replace(['\n', '\r'], " ");
+    let lower = flat.to_lowercase();
+    let start = (lower.len() == flat.len())
+        .then(|| lower.find(&query.to_lowercase()))
+        .flatten()
+        .filter(|&start| flat.is_char_boundary(start))
+        .unwrap_or(0);
+    let before = flat[..start].chars().count();
+    let skip = before.saturating_sub(SNIPPET_LEAD);
+    let shown: String = flat.chars().skip(skip).take(SNIPPET_LENGTH).collect();
+    if skip > 0 {
+        format!("…{shown}").into()
+    } else {
+        shown.into()
+    }
+}
+
+fn found_row(
+    at: usize,
+    found: &Found,
+    chat: &Chat,
+    cursor: bool,
+    window: &Window,
+    cx: &mut Context<Sidebar>,
+) -> impl IntoElement {
+    let time = found_time(found.sent_at);
+    pressable(
+        div().id(SharedString::from(format!("found-{at}"))),
+        Role::Button,
+        format!("Open message from {} in {}, {time}", found.sender, chat.name),
+    )
+    .aria_description(found.snippet.clone())
+    .h(px(ROW_HEIGHT))
+    .w_full()
+    .px(px(10.))
+    .rounded(px(9.))
+    .flex()
+    .items_center()
+    .gap(px(12.))
+    .cursor_pointer()
+    .when(cursor, |el| el.bg(themed_rgb(FOCUS)))
+    .when(!cursor, |el| el.hover(|style| style.bg(themed_rgb(HOVER))))
+    .on_click(cx.listener(move |this, _, _, cx| this.open_found(at, cx)))
+    .child(chat_picture(chat, 38., window, cx))
+    .child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .child(
+                div()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(text_px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(themed_rgb(PRIMARY))
+                            .child(chat.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(text_px(11.5))
+                            .text_color(themed_rgb(tertiary()))
+                            .child(time),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .text_size(text_px(13.))
+                    .text_color(themed_rgb(tertiary()))
+                    .child(div().truncate().child(format!("{}: {}", found.sender, found.snippet))),
+            ),
+    )
+}
+
+fn found_time(at: Timestamp) -> SharedString {
+    if at.year() == today().year() {
+        list_time(at)
+    } else {
+        format!("{} {}", day_month(at.date()), at.year()).into()
+    }
 }
 
 fn preview(chat: &Chat, draft: Option<SharedString>, unread: bool) -> Div {
