@@ -125,6 +125,8 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
 impl Messenger {
     pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|cx| Store::new(settings, cx));
+        let active = window.is_window_active();
+        store.update(cx, |store, cx| store.set_window_active(active, cx));
         let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
         let conversation = cx.new(|cx| Conversation::new(store.clone(), window, cx));
         let call_bar = cx.new(|cx| CallBar::new(store.clone(), cx));
@@ -168,6 +170,10 @@ impl Messenger {
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.subscribe_in(&store, window, Self::on_store),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this, window, cx| {
+                let active = window.is_window_active();
+                this.store.update(cx, |store, cx| store.set_window_active(active, cx));
+            }),
             cx.observe(&store, |this, store, cx| {
                 let code = store.read(cx).qr().cloned();
                 if this.qr.as_ref().map(|(c, _)| c) != code.as_ref() {
