@@ -46,7 +46,7 @@ To add an emoji, type a smiley such as `:-)`, type `:` and part of its name, or 
 
 To post a status, choose the status button next to **New chat**, write the text and pick who can see it. Kwebbel does not show statuses from other people.
 
-When close-to-tray is enabled, closing the window hides it in the tray. Choose **Quit** from the tray menu to exit. **Start minimized at login** starts Kwebbel in the tray when you log in. Opening it yourself always shows the window.
+When close-to-tray is enabled, closing the window hides it in the tray. Choose **Quit** from the tray menu to exit. **Start minimized at login** starts Kwebbel in the tray when you log in. Opening it yourself always shows the window. If the same build is already running, its window is shown instead of starting a second one.
 
 ## Privacy
 
@@ -62,6 +62,7 @@ Versions follow Semantic Versioning. Alpha releases use the `0.x.y-alpha.n` form
 ```bash
 cargo run --release # Build and launch Kwebbel
 cargo build --release # Build the optimized application
+cargo build --profile dist # Build with link-time optimization, slower to compile
 cargo test # Run the storage, encryption, settings and call audio tests
 ```
 

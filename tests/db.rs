@@ -260,3 +260,26 @@ fn voice_notes_keep_their_waveform() {
         .collect();
     assert_eq!(loaded, notes);
 }
+
+#[test]
+fn reopening_keeps_rows_and_adds_columns_that_an_older_version_lacks() {
+    let mut database = TemporaryDatabase::new();
+    let path = database.root.join("kwebbel/messages.db");
+    database
+        .connection()
+        .execute_batch(
+            "INSERT INTO chats (jid, last_ts) VALUES ('chat@s.whatsapp.net', 1);
+             ALTER TABLE chats DROP COLUMN archived;
+             PRAGMA user_version = 0;",
+        )
+        .expect("database looks like an older version");
+    drop(database.connection.take());
+
+    for _ in 0..2 {
+        let reopened = db::open(&path).expect("database reopens");
+        let archived: bool = reopened
+            .query_row("SELECT archived FROM chats", [], |row| row.get(0))
+            .expect("column is back and the chat is kept");
+        assert!(!archived);
+    }
+}

@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
@@ -248,7 +246,31 @@ pub struct Chat {
 
 impl Chat {
     pub fn last(&self) -> Option<&Message> {
-        self.messages.last().or(self.preview.as_ref())
+        match (self.messages.last(), self.preview.as_ref()) {
+            (Some(loaded), Some(preview)) if preview.sent_at > loaded.sent_at => Some(preview),
+            (loaded, preview) => loaded.or(preview),
+        }
+    }
+
+    /**
+     * @name without_messages
+     * @description A copy to draw the chat with. Only its newest message comes along.
+     *
+     * @example
+     * let shown = chat.without_messages();
+     */
+    pub fn without_messages(&self) -> Chat {
+        Chat {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            initials: self.initials.clone(),
+            status: self.status.clone(),
+            avatar: self.avatar.clone(),
+            presence: self.presence.clone(),
+            preview: self.last().cloned(),
+            messages: Vec::new(),
+            ..*self
+        }
     }
 
     pub fn last_at(&self) -> Option<Timestamp> {
@@ -463,27 +485,4 @@ pub fn phone_label(jid: &str) -> String {
  */
 pub fn thumbnail(bytes: &[u8]) -> Option<Arc<Image>> {
     (!bytes.is_empty()).then(|| Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes.to_vec())))
-}
-
-pub(crate) fn cached_image(path: &Path) -> Option<Arc<Image>> {
-    static IMAGES: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Image>>>> = OnceLock::new();
-    let images = IMAGES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(image) = images.lock().ok()?.get(path).cloned() {
-        return Some(image);
-    }
-    let key = crate::security::data_key().ok()?;
-    let bytes = crate::security::read_media_file(path, &key).ok()?;
-    let format = match image::guess_format(&bytes).ok()? {
-        image::ImageFormat::Jpeg => ImageFormat::Jpeg,
-        image::ImageFormat::Png => ImageFormat::Png,
-        image::ImageFormat::WebP => ImageFormat::Webp,
-        _ => return None,
-    };
-    let image = Arc::new(Image::from_bytes(format, bytes));
-    let mut images = images.lock().ok()?;
-    if images.len() >= 96 {
-        images.clear();
-    }
-    images.insert(path.to_path_buf(), image.clone());
-    Some(image)
 }

@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use gpui_kit::SharedString;
@@ -15,9 +16,14 @@ use crate::model::{
     unix_seconds,
 };
 
-const SCHEMA: &str = "
+const CONNECTION_SETUP: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+";
+const READER_SETUP: &str = "PRAGMA cache_size = -8000; PRAGMA temp_store = MEMORY;";
+const SPARE_READERS: usize = 4;
+
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chats (
     jid TEXT PRIMARY KEY,
@@ -84,7 +90,29 @@ const MIGRATIONS: [&str; 16] = [
     "ALTER TABLE messages ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
 ];
 
+const SCHEMA_VERSION: i32 = schema_version();
+
+const fn schema_version() -> i32 {
+    let mut hash = fingerprint(0x811c_9dc5, SCHEMA.as_bytes());
+    let mut ix = 0;
+    while ix < MIGRATIONS.len() {
+        hash = fingerprint(hash, MIGRATIONS[ix].as_bytes());
+        ix += 1;
+    }
+    (hash >> 1) as i32
+}
+
+const fn fingerprint(mut hash: u32, text: &[u8]) -> u32 {
+    let mut ix = 0;
+    while ix < text.len() {
+        hash = (hash ^ text[ix] as u32).wrapping_mul(0x0100_0193);
+        ix += 1;
+    }
+    hash
+}
+
 pub const THREAD_LIMIT: i64 = 400;
+pub const FIRST_PAGE: i64 = 150;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NameRank {
@@ -147,33 +175,32 @@ pub fn data_dir() -> PathBuf {
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     prepare_private_path(path)?;
     let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch(SCHEMA)?;
-    for migration in MIGRATIONS {
-        if let Err(error) = db.execute(migration, [])
-            && !error.to_string().contains("duplicate column")
-        {
-            return Err(error);
-        }
-    }
-    secure_sidecars(path)?;
+    prepare(&db, path)?;
     Ok(db)
 }
 
 pub fn open_secure(path: &Path, key: &[u8; 32]) -> rusqlite::Result<Connection> {
-    crate::security::protect_database(path, key).map_err(sqlite_open_error)?;
-    let db = crate::security::keyed_connection(path, key)?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch(SCHEMA)?;
-    for migration in MIGRATIONS {
-        if let Err(error) = db.execute(migration, [])
-            && !error.to_string().contains("duplicate column")
-        {
-            return Err(error);
-        }
-    }
-    secure_sidecars(path)?;
+    let db = crate::security::open_protected(path, key).map_err(sqlite_open_error)?;
+    prepare(&db, path)?;
     Ok(db)
+}
+
+fn prepare(db: &Connection, path: &Path) -> rusqlite::Result<()> {
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(CONNECTION_SETUP)?;
+    let version: i32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != SCHEMA_VERSION {
+        db.execute_batch(SCHEMA)?;
+        for migration in MIGRATIONS {
+            if let Err(error) = db.execute(migration, [])
+                && !error.to_string().contains("duplicate column")
+            {
+                return Err(error);
+            }
+        }
+        db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    secure_sidecars(path)
 }
 
 /**
@@ -192,7 +219,35 @@ pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     db.execute_batch(&format!("PRAGMA key = \"{}\";", crate::security::sqlcipher_key(&key)))?;
     db.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))?;
     db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(READER_SETUP)?;
     Ok(db)
+}
+
+/**
+ * @name read
+ * @description Runs a background read on a connection that stays open for the next one.
+ *
+ * @example
+ * let chats = read(&path, |db| load_chats(db))?;
+ */
+pub fn read<T>(path: &Path, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
+    static READERS: Mutex<Vec<(PathBuf, Connection)>> = Mutex::new(Vec::new());
+    let readers = || READERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let spare = {
+        let mut readers = readers();
+        let found = readers.iter().position(|(opened, _)| opened == path);
+        found.map(|ix| readers.swap_remove(ix).1)
+    };
+    let db = match spare {
+        Some(db) => db,
+        None => open_reader(path).map_err(|error| error.to_string())?,
+    };
+    let result = query(&db).map_err(|error| error.to_string())?;
+    let mut readers = readers();
+    if readers.len() < SPARE_READERS {
+        readers.push((path.to_path_buf(), db));
+    }
+    Ok(result)
 }
 
 fn prepare_private_path(path: &Path) -> rusqlite::Result<()> {
@@ -604,7 +659,7 @@ fn message_from_row_at(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resu
  * let chats = load_chats(&db)?;
  */
 pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
-    let mut chats_query = db.prepare(&format!(
+    let mut chats_query = db.prepare_cached(&format!(
         "SELECT c.jid, COALESCE(NULLIF(c.name, ''), chat_names.name, ''), c.is_group, c.pinned,
                 c.muted, c.unread, c.archived, c.avatar, {MESSAGE_COLUMNS}
              FROM chats c
@@ -857,7 +912,7 @@ pub fn search_messages(db: &Connection, jid: &str, query: &str) -> rusqlite::Res
  */
 pub fn load_contacts(db: &Connection) -> rusqlite::Result<Vec<(String, String, i64)>> {
     let mut statement =
-        db.prepare("SELECT jid, name, rank FROM names WHERE jid LIKE '%@s.whatsapp.net'")?;
+        db.prepare_cached("SELECT jid, name, rank FROM names WHERE jid LIKE '%@s.whatsapp.net'")?;
     let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     rows.collect()
 }

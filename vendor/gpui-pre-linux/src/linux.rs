@@ -52,3 +52,16 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
 pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
 }
+
+static ACTIVATION_TOKEN: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// Gives the next window activation the token of a launcher that started the app again, so the
+/// compositor lets the window take the focus.
+pub fn set_activation_token(token: String) {
+    *ACTIVATION_TOKEN.lock() = (!token.is_empty()).then_some(token);
+}
+
+#[cfg(feature = "wayland")]
+pub(crate) fn take_activation_token() -> Option<String> {
+    ACTIVATION_TOKEN.lock().take()
+}

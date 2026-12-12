@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, Timelike};
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
@@ -16,14 +16,15 @@ use gpui_kit::component::tooltip::Tooltip;
 
 use crate::emoji::{self, Emoji};
 use crate::files::{PendingFile, can_paste};
+use crate::images::{Fit, picture};
 use crate::model::{
-    Attachment, ChatId, Delivery, Media, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
+    Attachment, Chat, ChatId, Delivery, Media, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
     duration, today,
 };
 use crate::palette::px;
 use crate::palette::*;
 use crate::smileys::{Draft, Replacement};
-use crate::store::{AfterDownload, FileDetails, Store, open_path};
+use crate::store::{AfterDownload, FileDetails, Store};
 use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustration};
 
 use crate::assets::icon_path;
@@ -31,12 +32,14 @@ use crate::ui::app::{NewChat, Search};
 use crate::ui::emoji::{EMOJI_FONT, EmojiPicker, PickerEvent};
 use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, tick};
 use crate::ui::recorder::{Recorder, RecorderEvent};
+use crate::ui::sidebar::chat_picture;
 use crate::voice::bars;
 
 const COLUMN: f32 = 900.;
 const NAME_MATCHES: usize = 8;
 const MENU_REOPEN_GUARD: Duration = Duration::from_millis(200);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const LOAD_OLDER_WITHIN: usize = 10;
 const FLASH_FOR: Duration = Duration::from_millis(900);
 const BUBBLE_IN: u32 = 0x191919;
 const BUBBLE_OUT: u32 = 0x282828;
@@ -80,8 +83,42 @@ enum Menu {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ThreadRow {
     Day(NaiveDate),
-    Turn { start: usize, end: usize },
+    Turn { start: usize, end: usize, first: MessageId },
     Typing,
+}
+
+impl ThreadRow {
+    fn is_same_item(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Turn { first, .. }, Self::Turn { first: other, .. }) => first == other,
+            _ => self == other,
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Self::Turn { start, end, .. } => end - start,
+            _ => 1,
+        }
+    }
+}
+
+struct ThreadPane {
+    conversation: WeakEntity<Conversation>,
+    _subscription: Subscription,
+}
+
+impl Render for ThreadPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let thread = self.conversation.update(cx, |conversation, cx| {
+            list(
+                conversation.list.clone(),
+                cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)),
+            )
+            .size_full()
+        });
+        div().size_full().children(thread.ok())
+    }
 }
 
 pub struct Conversation {
@@ -96,7 +133,9 @@ pub struct Conversation {
     chat_id: Option<ChatId>,
     rows: Vec<ThreadRow>,
     thread_revision: u64,
+    content_revision: u64,
     list: ListState,
+    pane: Entity<ThreadPane>,
     menu: Option<Menu>,
     menu_closed: Option<(Menu, Instant)>,
     picker: Option<(Entity<EmojiPicker>, Subscription)>,
@@ -109,6 +148,7 @@ pub struct Conversation {
     recorder: Option<OpenRecorder>,
     kept_recorders: HashMap<ChatId, OpenRecorder>,
     playing: Option<Playing>,
+    play_turn: u64,
     ticker: Option<Task<()>>,
     focus: FocusHandle,
     react_menu: Option<MessageId>,
@@ -154,9 +194,13 @@ impl Conversation {
                     this.thread_revision = revision;
                 }
                 if let Some((id, path)) = store.update(cx, |store, _| store.take_play_request()) {
-                    this.start_playback(id, &path, cx);
+                    this.start_playback(id, path, cx);
                 }
-                cx.notify();
+                let revision = store.read(cx).content_revision();
+                if this.content_revision != revision {
+                    this.content_revision = revision;
+                    cx.notify();
+                }
             }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
@@ -164,11 +208,11 @@ impl Conversation {
                     InputEvent::Change => {
                         this.on_edit(window, cx);
                         this.on_typing(cx);
-                        cx.notify()
+                        this.redraw_composer(cx);
                     }
                     InputEvent::Blur => {
                         if this.completion.take().is_some() {
-                            cx.notify();
+                            this.redraw_composer(cx);
                         }
                     }
                     InputEvent::PressEnter { shift: false, .. }
@@ -188,6 +232,11 @@ impl Conversation {
                 _ => {}
             }),
         ];
+        let this = cx.entity();
+        let pane = cx.new(|cx| ThreadPane {
+            conversation: this.downgrade(),
+            _subscription: cx.observe(&this, |_, _, cx| cx.notify()),
+        });
         let mut conversation = Self {
             store,
             composer,
@@ -200,6 +249,8 @@ impl Conversation {
             chat_id,
             rows: Vec::new(),
             thread_revision,
+            content_revision: 0,
+            pane,
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
             menu: None,
             menu_closed: None,
@@ -213,6 +264,7 @@ impl Conversation {
             recorder: None,
             kept_recorders: HashMap::new(),
             playing: None,
+            play_turn: 0,
             ticker: None,
             focus: cx.focus_handle(),
             react_menu: None,
@@ -227,11 +279,11 @@ impl Conversation {
         let weak = cx.entity().downgrade();
         conversation.list.set_scroll_handler(move |event, _, cx| {
             if event.is_scrolled {
-                let at_top = event.visible_range.start == 0;
+                let near_top = event.visible_range.start < LOAD_OLDER_WITHIN;
                 let visible_end = event.visible_range.end;
                 weak.update(cx, |this, cx| {
                     let at_bottom = visible_end >= this.rows.len();
-                    if at_top {
+                    if near_top {
                         this.store.update(cx, |store, cx| store.load_older(cx));
                     }
                     if at_bottom {
@@ -243,6 +295,10 @@ impl Conversation {
         });
         conversation.rebuild(cx);
         conversation
+    }
+
+    fn redraw_composer(&self, cx: &mut Context<Self>) {
+        self.composer.update(cx, |_, cx| cx.notify());
     }
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -371,44 +427,34 @@ impl Conversation {
         }));
     }
 
-    fn start_playback(&mut self, id: MessageId, path: &str, cx: &mut Context<Self>) {
+    fn start_playback(&mut self, id: MessageId, path: SharedString, cx: &mut Context<Self>) {
         self.stop_playback(cx);
-        let bytes = crate::security::data_key()
-            .and_then(|key| crate::security::read_media_file(PathBuf::from(path).as_path(), &key));
-        let Ok(bytes) = bytes else {
-            self.store.update(cx, |store, cx| store.report_error("Could not read this voice note", cx));
-            return;
-        };
-        let child = Some(bytes).and_then(|bytes| {
-            let mut child = Command::new("ffplay")
-                .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-i", "pipe:0"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let mut stdin = child.stdin.take()?;
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            });
-            Some(child)
-        });
-        if let Some(child) = child {
-            self.playing = Some(Playing {
-                id,
-                child,
-                started: Instant::now(),
-            });
-            self.ensure_ticker(cx);
-        } else {
-            self.store.update(cx, |store, cx| {
-                store.report_error("Voice notes need ffplay, install ffmpeg to hear them", cx)
-            });
-        }
-        cx.notify();
+        let turn = self.play_turn;
+        cx.spawn(async move |this, cx| {
+            let started = cx.background_executor().spawn(async move { play(&path) }).await;
+            this.update(cx, |this, cx| match started {
+                Ok(child) if this.play_turn == turn => {
+                    this.playing = Some(Playing {
+                        id,
+                        child,
+                        started: Instant::now(),
+                    });
+                    this.ensure_ticker(cx);
+                    cx.notify();
+                }
+                Ok(mut child) => {
+                    child.kill().ok();
+                    child.wait().ok();
+                }
+                Err(problem) => this.store.update(cx, |store, cx| store.report_error(problem, cx)),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.play_turn = self.play_turn.wrapping_add(1);
         if let Some(mut playing) = self.playing.take() {
             playing.child.kill().ok();
             playing.child.wait().ok();
@@ -422,9 +468,9 @@ impl Conversation {
             return;
         }
         self.store
-            .update(cx, |store, _| store.download(id, AfterDownload::Play));
+            .update(cx, |store, cx| store.download(id, AfterDownload::Play, cx));
         if let Some((id, path)) = self.store.update(cx, |store, _| store.take_play_request()) {
-            self.start_playback(id, &path, cx);
+            self.start_playback(id, path, cx);
         }
         cx.notify();
     }
@@ -638,10 +684,8 @@ impl Conversation {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let Some(chat) = store.current() else {
-            if !self.rows.is_empty() {
-                self.rows.clear();
-                self.list.reset(0);
-            }
+            self.rows.clear();
+            self.list.reset(0);
             self.pending_scroll_wire = None;
             return;
         };
@@ -655,19 +699,23 @@ impl Conversation {
                 day = Some(date);
                 rows.push(ThreadRow::Day(date));
             }
-            let minute = first.sent_at.format("%H:%M").to_string();
+            let minute = (first.sent_at.hour(), first.sent_at.minute());
             let start = ix;
             while ix < chat.messages.len() {
                 let next = &chat.messages[ix];
                 if next.sender != first.sender
                     || next.sent_at.date() != date
-                    || next.sent_at.format("%H:%M").to_string() != minute
+                    || (next.sent_at.hour(), next.sent_at.minute()) != minute
                 {
                     break;
                 }
                 ix += 1;
             }
-            rows.push(ThreadRow::Turn { start, end: ix });
+            rows.push(ThreadRow::Turn {
+                start,
+                end: ix,
+                first: first.id,
+            });
         }
         if chat.typing {
             rows.push(ThreadRow::Typing);
@@ -676,27 +724,43 @@ impl Conversation {
             let position = chat.messages.iter().position(|message| {
                 message.wire_id.as_ref().is_some_and(|wire| wire.as_ref() == wire_id)
             })?;
-            rows.iter().position(|row| matches!(row, ThreadRow::Turn { start, end } if (*start..*end).contains(&position)))
+            rows.iter().position(|row| matches!(row, ThreadRow::Turn { start, end, .. } if (*start..*end).contains(&position)))
         });
-        if rows != self.rows {
-            let prepended = !self.rows.is_empty()
-                && rows.len() > self.rows.len()
-                && rows.last() == self.rows.last()
-                && rows.first() != self.rows.first();
-            let top = self.list.logical_scroll_top();
-            let added = rows.len().saturating_sub(self.rows.len());
-            self.rows = rows;
-            self.list.reset(self.rows.len());
-            if prepended {
-                self.list.scroll_to(ListOffset {
-                    item_ix: top.item_ix + added,
-                    offset_in_item: top.offset_in_item,
-                });
-            }
-        }
+        self.show_rows(rows);
         if let Some(row) = target_row {
             self.list.scroll_to_reveal_item(row);
             self.pending_scroll_wire = None;
+        }
+    }
+
+    fn show_rows(&mut self, rows: Vec<ThreadRow>) {
+        let old = std::mem::replace(&mut self.rows, rows);
+        let rows = &self.rows;
+        if old.is_empty() || rows.is_empty() {
+            self.list.reset(rows.len());
+            return;
+        }
+        let same = |(old, new): &(&ThreadRow, &ThreadRow)| old.is_same_item(new);
+        let before = old.iter().zip(rows).take_while(same).count();
+        let after = old[before..]
+            .iter()
+            .rev()
+            .zip(rows[before..].iter().rev())
+            .take_while(same)
+            .count();
+        for ix in 0..before {
+            if old[ix].length() != rows[ix].length() {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        for back in 1..=after {
+            if old[old.len() - back].length() != rows[rows.len() - back].length() {
+                self.list.remeasure_items(old.len() - back..old.len() - back + 1);
+            }
+        }
+        let (removed, added) = (old.len() - before - after, rows.len() - before - after);
+        if removed > 0 || added > 0 {
+            self.list.splice(before..before + removed, added);
         }
     }
 
@@ -828,7 +892,7 @@ impl Conversation {
         let cursor = self.composer.read(cx).cursor();
         if cursor <= completion.range.start || cursor > completion.range.end {
             self.completion = None;
-            cx.notify();
+            self.redraw_composer(cx);
         }
     }
 
@@ -839,7 +903,7 @@ impl Conversation {
         let count = completion.matches.len();
         completion.selected = (completion.selected + if down { 1 } else { count - 1 }) % count;
         cx.stop_propagation();
-        cx.notify();
+        self.redraw_composer(cx);
     }
 
     fn pick_name(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -863,7 +927,7 @@ impl Conversation {
         if let Some(completion) = self.completion.take() {
             self.dismissed_name = Some(completion.range.start);
             cx.stop_propagation();
-            cx.notify();
+            self.redraw_composer(cx);
         }
     }
 
@@ -959,7 +1023,7 @@ impl Conversation {
         let chat = self.store.read(cx).current()?;
         let position = chat.messages.iter().position(|message| message.id == id)?;
         self.rows.iter().position(|row| {
-            matches!(row, ThreadRow::Turn { start, end } if (*start..*end).contains(&position))
+            matches!(row, ThreadRow::Turn { start, end, .. } if (*start..*end).contains(&position))
         })
     }
 
@@ -969,7 +1033,7 @@ impl Conversation {
             message.wire_id.as_ref().is_some_and(|wire| wire.as_ref() == wire_id)
         })?;
         self.rows.iter().position(|row| {
-            matches!(row, ThreadRow::Turn { start, end } if (*start..*end).contains(&position))
+            matches!(row, ThreadRow::Turn { start, end, .. } if (*start..*end).contains(&position))
         })
     }
 
@@ -1010,9 +1074,7 @@ impl Conversation {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let db = crate::db::open_reader(&path).map_err(|error| error.to_string())?;
-                    crate::db::search_messages(&db, &chat, &search_query)
-                        .map_err(|error| error.to_string())
+                    crate::db::read(&path, |db| crate::db::search_messages(db, &chat, &search_query))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -1066,14 +1128,14 @@ impl Conversation {
         self.focus_composer(window, cx);
     }
 
-    fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let row = match self.rows.get(ix).copied() {
             Some(ThreadRow::Day(date)) => column()
                 .pt(px(if ix == 0 { 20. } else { 14. }))
                 .pb(px(10.))
                 .child(day_separator(date))
                 .into_any_element(),
-            Some(ThreadRow::Turn { start, end }) => {
+            Some(ThreadRow::Turn { start, end, .. }) => {
                 let store = self.store.read(cx);
                 let Some(chat) = store.current() else {
                     return div().into_any_element();
@@ -1084,7 +1146,7 @@ impl Conversation {
                 let last = ix + 1 == self.rows.len();
                 column()
                     .pb(px(if last { 18. } else { 8. }))
-                    .child(self.render_turn(messages, group, cx))
+                    .child(self.render_turn(messages, group, window, cx))
                     .into_any_element()
             }
             Some(ThreadRow::Typing) => column()
@@ -1106,7 +1168,7 @@ impl Conversation {
         div().w_full().child(row).into_any_element()
     }
 
-    fn render_turn(&self, messages: Vec<Message>, group: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_turn(&self, messages: Vec<Message>, group: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(first) = messages.first() else {
             return div().into_any_element();
         };
@@ -1126,7 +1188,7 @@ impl Conversation {
                 out,
                 show_name: with_avatar && ix == 0,
             };
-            bubbles.push(self.render_message(message, position, cx).into_any_element());
+            bubbles.push(self.render_message(message, position, window, cx).into_any_element());
         }
         div()
             .flex()
@@ -1155,7 +1217,7 @@ impl Conversation {
             .into_any_element()
     }
 
-    fn render_message(&self, message: Message, position: Position, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_message(&self, message: Message, position: Position, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let out = position.out;
         let id = message.id;
         let fill = if out { BUBBLE_OUT } else { BUBBLE_IN };
@@ -1249,7 +1311,7 @@ impl Conversation {
             });
         }
         if !matches!(message.media, Media::None) && !message.revoked {
-            body = body.child(self.render_media(&message, nest, cx));
+            body = body.child(self.render_media(&message, nest, window, cx));
         }
         if let Some(link) = message.link.clone() {
             body = body.child(
@@ -1654,7 +1716,7 @@ impl Conversation {
         self.lightbox = Some(id);
         self.saved = None;
         self.store
-            .update(cx, |store, _| store.download(id, AfterDownload::Show));
+            .update(cx, |store, cx| store.download(id, AfterDownload::Show, cx));
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1680,38 +1742,23 @@ impl Conversation {
         }
     }
 
-    fn save_to_downloads(&mut self, path: &str, cx: &mut Context<Self>) {
-        let source = PathBuf::from(path);
-        let dir = std::env::var_os("XDG_DOWNLOAD_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&dir).ok();
-        let name = source.file_name().map(|n| n.to_owned()).unwrap_or_default();
-        let destination = dir.join(name);
-        let saved = crate::security::data_key()
-            .and_then(|key| crate::security::read_media_file(&source, &key))
-            .and_then(|bytes| {
-                let mut options = std::fs::OpenOptions::new();
-                options.create(true).truncate(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
+    fn save_to_downloads(&mut self, path: SharedString, cx: &mut Context<Self>) {
+        let shown = self.lightbox;
+        cx.spawn(async move |this, cx| {
+            let saved = cx.background_executor().spawn(async move { copy_to_downloads(&path) }).await;
+            this.update(cx, |this, cx| {
+                if saved.is_ok() {
+                    this.saved = shown;
+                    cx.notify();
+                } else {
+                    this.store.update(cx, |store, cx| {
+                        store.report_error("Could not save this media to Downloads", cx)
+                    });
                 }
-                let mut file = options.open(destination)?;
-                file.write_all(&bytes)?;
-                file.sync_all()
             })
-            .is_ok();
-        if saved {
-            self.saved = self.lightbox;
-            cx.notify();
-        } else {
-            self.store.update(cx, |store, cx| {
-                store.report_error("Could not save this media to Downloads", cx)
-            });
-        }
+            .ok();
+        })
+        .detach();
     }
 
     fn render_lightbox(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1726,6 +1773,11 @@ impl Conversation {
         let loading = attachment.as_ref().is_some_and(|a| a.transfer == Transfer::Loading);
         let failed = attachment.as_ref().is_some_and(|a| a.transfer == Transfer::Failed);
         let video = matches!(message.media, Media::Video { .. });
+        let chat_name = chat.name.clone();
+        let photo = path
+            .as_ref()
+            .filter(|_| !video)
+            .and_then(|path| picture(path, Fit::Full, window, cx));
         let frame = gpui_kit::component::window_paddings(window);
         let viewport = window.viewport_size() - size(frame.left + frame.right, frame.top + frame.bottom);
         let natural = attachment
@@ -1733,9 +1785,10 @@ impl Conversation {
             .filter(|a| a.width > 0 && a.height > 0)
             .map(|a| (a.width as f32, a.height as f32))
             .or_else(|| {
-                path.as_ref()
-                    .and_then(|p| image::image_dimensions(p.as_ref()).ok())
-                    .map(|(w, h)| (w as f32, h as f32))
+                photo.as_ref().map(|photo| {
+                    let size = photo.size(0);
+                    (size.width.0 as f32, size.height.0 as f32)
+                })
             })
             .unwrap_or((4., 3.));
         let room_w = (f32::from(viewport.width) / zoom() - 168.).max(100.);
@@ -1747,17 +1800,15 @@ impl Conversation {
             message.sender.label(),
             message.sent_at.format("%-d %B %Y, %H:%M")
         );
-        let picture: AnyElement = match (&path, &thumb, video) {
-            (Some(path), _, false) => crate::model::cached_image(PathBuf::from(path.to_string()).as_path())
-                .map(|image| img(image).w(px(fit_w)).h(px(fit_h)).into_any_element())
-                .or_else(|| thumb.clone().map(|thumb| img(thumb).w(px(fit_w)).h(px(fit_h)).into_any_element()))
-                .unwrap_or_else(|| div().into_any_element()),
-            (_, Some(thumb), _) => img(thumb.clone())
+        let decoding = path.is_some() && !video && photo.is_none();
+        let shown: AnyElement = match (photo, thumb) {
+            (Some(photo), _) => img(photo).w(px(fit_w)).h(px(fit_h)).into_any_element(),
+            (None, Some(thumb)) => img(thumb)
                 .w(px(fit_w))
                 .h(px(fit_h))
-                .opacity(if video { 1. } else { 0.6 })
+                .opacity(if video || decoding { 1. } else { 0.6 })
                 .into_any_element(),
-            _ => div().into_any_element(),
+            (None, None) => div().into_any_element(),
         };
         let note: Option<&str> = if failed {
             Some("This photo could not be downloaded")
@@ -1819,7 +1870,7 @@ impl Conversation {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(chat.name.clone()))
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(chat_name))
                             .child(div().truncate().text_size(text_px(12.5)).text_color(rgb(LIGHTBOX_QUIET)).child(subtitle)),
                     )
                     .child(
@@ -1834,9 +1885,7 @@ impl Conversation {
                             bar_button("lightbox-open", if video { "Play in your video player".into() } else { "Open".into() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if let Err(error) = open_path(&target) {
-                                        this.store.update(cx, |store, cx| store.report_error(error, cx));
-                                    }
+                                    this.store.update(cx, |store, cx| store.open_outside(target.clone(), cx));
                                 })),
                         )
                     })
@@ -1845,7 +1894,7 @@ impl Conversation {
                             bar_button("lightbox-fetch", "Download and play".into()).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.store.update(cx, |store, _| store.download(id, AfterDownload::Open));
+                                    this.store.update(cx, |store, cx| store.download(id, AfterDownload::Open, cx));
                                     cx.notify();
                                 },
                             )),
@@ -1860,7 +1909,7 @@ impl Conversation {
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.save_to_downloads(&target, cx);
+                                this.save_to_downloads(target.clone(), cx);
                             })),
                         )
                     })
@@ -1886,7 +1935,7 @@ impl Conversation {
                             .h(px(fit_h))
                             .relative()
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(picture)
+                            .child(shown)
                             .when(video, |el| {
                                 el.child(
                                     div()
@@ -1908,7 +1957,7 @@ impl Conversation {
                                                 .hover(|style| style.bg(rgba(0x000000dd)))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.store.update(cx, |store, _| store.download(id, AfterDownload::Open));
+                                                    this.store.update(cx, |store, cx| store.download(id, AfterDownload::Open, cx));
                                                     cx.notify();
                                                 }))
                                                 .child(svg().path(icon_path("play")).size(px(30.)).text_color(rgb(LIGHTBOX_INK))),
@@ -2027,7 +2076,7 @@ impl Conversation {
         .with_priority(2)
     }
 
-    fn render_media(&self, message: &Message, nest: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_media(&self, message: &Message, nest: u32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let id = message.id;
         let attachment = message.attachment.clone();
         let transfer = attachment.as_ref().map(|a| a.transfer).unwrap_or(Transfer::Idle);
@@ -2047,21 +2096,18 @@ impl Conversation {
                 let (w, h) = photo_size(attachment.as_ref(), sticker);
                 let path = attachment.as_ref().and_then(|a| a.path.clone());
                 let thumb = attachment.as_ref().and_then(|a| a.thumb.clone());
-                let picture: AnyElement = match (&path, &thumb, video) {
-                    (Some(path), _, None) => crate::model::cached_image(PathBuf::from(path.to_string()).as_path())
-                        .map(|image| {
-                            img(image)
-                                .size_full()
-                                .object_fit(if sticker { ObjectFit::Contain } else { ObjectFit::Cover })
-                                .into_any_element()
-                        })
-                        .or_else(|| thumb.clone().map(|thumb| img(thumb).size_full().object_fit(ObjectFit::Cover).into_any_element()))
-                        .unwrap_or_else(|| div().into_any_element()),
-                    (_, Some(thumb), _) => img(thumb.clone())
+                let loaded = path
+                    .as_ref()
+                    .filter(|_| video.is_none())
+                    .and_then(|path| picture(path, Fit::Bubble, window, cx));
+                let shown: AnyElement = match (loaded, thumb) {
+                    (Some(photo), _) => img(photo)
                         .size_full()
-                        .object_fit(ObjectFit::Cover)
+                        .object_fit(if sticker { ObjectFit::Contain } else { ObjectFit::Cover })
                         .into_any_element(),
-                    _ => div()
+                    (None, Some(thumb)) => img(thumb).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                    (None, None) if path.is_some() => div().into_any_element(),
+                    (None, None) => div()
                         .size_full()
                         .flex()
                         .items_center()
@@ -2086,7 +2132,7 @@ impl Conversation {
                             this.open_lightbox(id, window, cx);
                         }))
                     })
-                    .child(picture)
+                    .child(shown)
                     .when_some(video, |el, seconds| {
                         el.child(
                             div()
@@ -2141,7 +2187,7 @@ impl Conversation {
                     .when(attachment.is_some(), |el| {
                         pressable(el, Role::Button, format!("Open {}", file.name)).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                             this.store
-                                .update(cx, |store, _| store.download(id, AfterDownload::Open));
+                                .update(cx, |store, cx| store.download(id, AfterDownload::Open, cx));
                             cx.notify();
                         }))
                     })
@@ -2149,7 +2195,8 @@ impl Conversation {
                     .into_any_element()
             }
             Media::Location { lat, lng } => {
-                let url = format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=16/{lat}/{lng}");
+                let url: SharedString =
+                    format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=16/{lat}/{lng}").into();
                 pressable(
                     div().id(SharedString::from(format!("place-{id}"))),
                     Role::Link,
@@ -2157,9 +2204,7 @@ impl Conversation {
                 )
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Err(error) = open_path(&url) {
-                            this.store.update(cx, |store, cx| store.report_error(error, cx));
-                        }
+                        this.store.update(cx, |store, cx| store.open_outside(url.clone(), cx));
                     }))
                     .child(media_card(
                         "place",
@@ -2333,7 +2378,7 @@ impl Conversation {
             )
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let (title, status, live) = match store.current() {
             Some(chat) => {
@@ -2348,19 +2393,8 @@ impl Conversation {
             None => (SharedString::default(), SharedString::default(), false),
         };
         let callable = store.call().is_none() && store.current().is_some_and(|chat| !chat.group);
-        let header_avatar = store.current().map(|chat| match &chat.avatar {
-            Some(path) => crate::model::cached_image(PathBuf::from(path.to_string()).as_path())
-                .map(|image| {
-                    img(image)
-                        .size(px(38.))
-                        .flex_none()
-                        .rounded_full()
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element()
-                })
-                .unwrap_or_else(|| avatar(chat.initials.clone(), chat.tint, 38.).into_any_element()),
-            None => avatar(chat.initials.clone(), chat.tint, 38.).into_any_element(),
-        });
+        let current = store.current().map(Chat::without_messages);
+        let header_avatar = current.map(|chat| chat_picture(&chat, 38., window, cx));
         div()
             .flex_none()
             .border_b_1()
@@ -2674,7 +2708,7 @@ impl Render for Conversation {
                             .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
                                 this.drop_files(dropped, window, cx)
                             }))
-                            .child(self.render_header(cx))
+                            .child(self.render_header(window, cx))
                             .when(self.find_open, |el| el.child(self.render_find(cx)))
                             .child(if empty_thread {
                                 div().flex_1().min_h(px(0.)).child(self.render_empty_thread(cx)).into_any_element()
@@ -2683,11 +2717,9 @@ impl Render for Conversation {
                                     .flex_1()
                                     .min_h(px(0.))
                                     .child(
-                                        list(
-                                            self.list.clone(),
-                                            cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)),
-                                        )
-                                        .size_full(),
+                                        self.pane
+                                            .clone()
+                                            .cached(StyleRefinement::default().size_full()),
                                     )
                                     .into_any_element()
                             })
@@ -2783,6 +2815,47 @@ fn waveform(sent: &[u8]) -> Vec<f32> {
         .into_iter()
         .map(|level| BUBBLE_BAR_LOW + level * BUBBLE_BAR_GROWTH)
         .collect()
+}
+
+fn play(path: &str) -> Result<Child, String> {
+    let bytes = crate::security::data_key()
+        .and_then(|key| crate::security::read_media_file(Path::new(path), &key))
+        .map_err(|_| "Could not read this voice note".to_string())?;
+    let mut child = Command::new("ffplay")
+        .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-i", "pipe:0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Voice notes need ffplay, install ffmpeg to hear them".to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    Ok(child)
+}
+
+fn copy_to_downloads(path: &str) -> std::io::Result<()> {
+    let source = Path::new(path);
+    let dir = std::env::var_os("XDG_DOWNLOAD_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir)?;
+    let destination = dir.join(source.file_name().unwrap_or_default());
+    let key = crate::security::data_key()?;
+    let bytes = crate::security::read_media_file(source, &key)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(destination)?;
+    file.write_all(&bytes)?;
+    file.sync_all()
 }
 
 fn save_recording(samples: &[i16]) -> Result<PathBuf, String> {

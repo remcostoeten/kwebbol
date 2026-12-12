@@ -184,20 +184,19 @@ pub fn load() -> Settings {
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     settings.zoom = settings.zoom.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
-    crate::palette::set_ui_preferences(settings.large_text, settings.high_contrast, settings.theme, settings.zoom);
+    apply(&settings);
     settings
 }
 
 /**
- * @name save
- * @description Writes the settings file, creating its folder when needed.
+ * @name apply
+ * @description Makes the text size, contrast, theme and zoom of these settings visible, without writing the file.
  *
  * @example
- * save(&settings);
+ * apply(&settings);
  */
-pub fn save(settings: &Settings) -> std::io::Result<()> {
+pub fn apply(settings: &Settings) {
     crate::palette::set_ui_preferences(settings.large_text, settings.high_contrast, settings.theme, settings.zoom);
-    save_to(&settings_path(), settings)
 }
 
 /**

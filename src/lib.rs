@@ -7,8 +7,11 @@ pub mod db;
 pub mod devices;
 pub mod emoji;
 pub mod files;
+pub mod images;
 pub mod model;
 mod palette;
+#[cfg(target_os = "linux")]
+pub mod running;
 pub mod security;
 pub mod settings;
 pub mod smileys;
@@ -18,6 +21,7 @@ mod ui;
 pub mod video;
 pub mod voice;
 mod wa;
+mod worker;
 
 use std::sync::Arc;
 
@@ -37,7 +41,13 @@ pub fn run() {
         println!("Kwebbel {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    application().with_assets(assets::Assets).run(|cx| {
+    #[cfg(target_os = "linux")]
+    if !autostart::launched_at_login() && running::hand_over(&running::socket_path(), &running::Launch::current()) {
+        return;
+    }
+    let app = application().with_assets(assets::Assets);
+    store::preload();
+    app.run(|cx| {
         init(cx);
         let settings = settings::load();
         palette::apply_theme(settings.theme, cx);
@@ -62,7 +72,7 @@ pub fn run() {
             ..Default::default()
         };
         let opened = open_window(options, cx, |window, cx| {
-            cx.new(|cx| Messenger::new(window, cx))
+            cx.new(|cx| Messenger::new(settings, window, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(error) = opened.await {

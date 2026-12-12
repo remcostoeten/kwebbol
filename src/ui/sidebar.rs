@@ -4,6 +4,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::images::{Fit, picture};
 use crate::model::{Chat, ChatId, Filter, Timestamp, today};
 use crate::palette::px;
 use crate::palette::*;
@@ -41,6 +42,7 @@ pub struct Sidebar {
     cursor: Option<usize>,
     list: ListState,
     rail: bool,
+    store_revision: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -50,9 +52,13 @@ impl Sidebar {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         let subscriptions = vec![
-            cx.observe(&store, |this, _, cx| {
-                this.rebuild(cx);
-                cx.notify();
+            cx.observe(&store, |this, store, cx| {
+                let revision = store.read(cx).list_revision();
+                if this.store_revision != revision {
+                    this.store_revision = revision;
+                    this.rebuild(cx);
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
@@ -74,6 +80,7 @@ impl Sidebar {
             cursor: None,
             list: ListState::new(0, ListAlignment::Top, px(240.)),
             rail: false,
+            store_revision: 0,
             _subscriptions: subscriptions,
         };
         sidebar.rebuild(cx);
@@ -153,22 +160,19 @@ impl Sidebar {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let collapsed = store.settings().sidebar_collapsed;
-        let ids = if collapsed {
-            store.visible(Filter::All, "")
+        let chats = if collapsed {
+            store.visible_chats(Filter::All, "")
         } else {
-            store.visible(self.filter, &self.search.read(cx).value())
+            store.visible_chats(self.filter, &self.search.read(cx).value())
         };
-        let (pinned, recent): (Vec<ChatId>, Vec<ChatId>) = ids
-            .into_iter()
-            .partition(|id| store.chat(id).is_some_and(|chat| chat.pinned));
-        let mut rows = Vec::with_capacity(pinned.len() + recent.len() + 2);
-        if !pinned.is_empty() {
-            rows.push(Row::Label("Pinned"));
-            rows.extend(pinned.into_iter().map(Row::Chat));
-        }
-        if !recent.is_empty() {
-            rows.push(Row::Label("Recent"));
-            rows.extend(recent.into_iter().map(Row::Chat));
+        let mut rows = Vec::with_capacity(chats.len() + 2);
+        let mut section = None;
+        for chat in chats {
+            if section != Some(chat.pinned) {
+                section = Some(chat.pinned);
+                rows.push(Row::Label(if chat.pinned { "Pinned" } else { "Recent" }));
+            }
+            rows.push(Row::Chat(chat.id.clone()));
         }
         if rows != self.rows {
             let top = self.list.logical_scroll_top();
@@ -193,7 +197,7 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match self.rows.get(ix).cloned() {
             Some(Row::Label(_)) if self.rail => div()
                 .w_full()
@@ -220,13 +224,13 @@ impl Sidebar {
                 let draft = (!current)
                     .then(|| store.draft(&id).cloned())
                     .flatten();
-                let Some(chat) = store.chat(&id).map(row_snapshot) else {
+                let Some(chat) = store.chat(&id).map(Chat::without_messages) else {
                     return div().into_any_element();
                 };
                 if self.rail {
-                    return rail_row(&chat, current, self.cursor == Some(ix), cx).into_any_element();
+                    return rail_row(&chat, current, self.cursor == Some(ix), window, cx).into_any_element();
                 }
-                chat_row(&chat, current, self.cursor == Some(ix), draft, cx).into_any_element()
+                chat_row(&chat, current, self.cursor == Some(ix), draft, window, cx).into_any_element()
             }
             None => div().into_any_element(),
         }
@@ -299,7 +303,7 @@ impl Sidebar {
                     .w_full()
                     .px(px(8.))
                     .child(
-                        list(self.list.clone(), cx.processor(|this, ix, _, cx| this.render_row(ix, cx)))
+                        list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
                             .size_full(),
                     ),
             )
@@ -479,7 +483,7 @@ impl Render for Sidebar {
                     .pr(px(8.))
                     .pb(px(12.))
                     .child(
-                        list(self.list.clone(), cx.processor(|this, ix, _, cx| this.render_row(ix, cx)))
+                        list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
                             .size_full(),
                     )
                     .into_any_element()
@@ -493,9 +497,11 @@ fn chat_row(
     current: bool,
     cursor: bool,
     draft: Option<SharedString>,
+    window: &Window,
     cx: &mut Context<Sidebar>,
 ) -> impl IntoElement {
     let id = chat.id.clone();
+    let hovered = chat.id.clone();
     let unread = chat.unread > 0;
     let bg = if cursor {
         Some(FOCUS)
@@ -522,13 +528,18 @@ fn chat_row(
         .items_center()
         .gap(px(12.))
         .cursor_pointer()
+        .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+            if *over {
+                this.store.update(cx, |store, cx| store.prefetch(&hovered, cx));
+            }
+        }))
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))));
     let row = match bg {
         Some(color) => row.bg(themed_rgb(color)),
         None => row.hover(|style| style.bg(themed_rgb(HOVER))),
     };
 
-    let picture = chat_picture(chat, 38.);
+    let picture = chat_picture(chat, 38., window, cx);
     row.child(picture).child(
         div()
             .flex_1()
@@ -594,10 +605,17 @@ fn chat_row(
     )
 }
 
-fn chat_picture(chat: &Chat, size: f32) -> AnyElement {
+/**
+ * @name chat_picture
+ * @description The round picture of a chat, or its initials when there is none or it is still loading.
+ *
+ * @example
+ * chat_picture(&chat, 38., window, cx)
+ */
+pub fn chat_picture(chat: &Chat, size: f32, window: &Window, cx: &mut App) -> AnyElement {
     chat.avatar
         .as_ref()
-        .and_then(|path| crate::model::cached_image(std::path::Path::new(path.as_ref())))
+        .and_then(|path| picture(path, Fit::Avatar, window, cx))
         .map(|image| {
             img(image)
                 .size(px(size))
@@ -609,7 +627,7 @@ fn chat_picture(chat: &Chat, size: f32) -> AnyElement {
         .unwrap_or_else(|| avatar(chat.initials.clone(), chat.tint, size).into_any_element())
 }
 
-fn rail_row(chat: &Chat, current: bool, cursor: bool, cx: &mut Context<Sidebar>) -> impl IntoElement {
+fn rail_row(chat: &Chat, current: bool, cursor: bool, window: &Window, cx: &mut Context<Sidebar>) -> impl IntoElement {
     let id = chat.id.clone();
     let name = chat.name.clone();
     let unread = chat.unread > 0;
@@ -638,7 +656,7 @@ fn rail_row(chat: &Chat, current: bool, cursor: bool, cx: &mut Context<Sidebar>)
     .when(fill.is_none(), |el| el.hover(|style| style.bg(themed_rgb(HOVER))))
     .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
     .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))))
-    .child(chat_picture(chat, 42.))
+    .child(chat_picture(chat, 42., window, cx))
     .when(unread, |el| {
         let (bg, fg) = if chat.muted { (QUIET_BADGE, SECONDARY) } else { (ACCENT, ON_ACCENT) };
         el.child(
@@ -660,27 +678,6 @@ fn rail_row(chat: &Chat, current: bool, cursor: bool, cx: &mut Context<Sidebar>)
                 .child(chat.unread.to_string()),
         )
     })
-}
-
-fn row_snapshot(chat: &Chat) -> Chat {
-    Chat {
-        id: chat.id.clone(),
-        name: chat.name.clone(),
-        initials: chat.initials.clone(),
-        tint: chat.tint,
-        group: chat.group,
-        status: chat.status.clone(),
-        pinned: chat.pinned,
-        muted: chat.muted,
-        unread: chat.unread,
-        typing: chat.typing,
-        archived: chat.archived,
-        avatar: chat.avatar.clone(),
-        presence: chat.presence.clone(),
-        preview: chat.last().cloned(),
-        messages: Vec::new(),
-        loaded: false,
-    }
 }
 
 fn preview(chat: &Chat, draft: Option<SharedString>, unread: bool) -> Div {
