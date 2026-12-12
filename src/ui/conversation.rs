@@ -2572,6 +2572,11 @@ impl Conversation {
 
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
+        let timer = store
+            .current()
+            .map(|chat| chat.timer)
+            .filter(|timer| *timer > 0)
+            .map(|timer| format!("Messages disappear after {}", crate::model::timer_label(timer)));
         let (title, status, live) = match store.current() {
             Some(chat) => {
                 let live = chat.typing || chat.presence.as_deref() == Some("online");
@@ -2613,10 +2618,27 @@ impl Conversation {
                             )
                             .child(
                                 div()
-                                    .truncate()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
                                     .text_size(text_px(12.5))
-                                    .text_color(themed_rgb(if live { PRIMARY } else { tertiary() }))
-                                    .child(status),
+                                    .when_some(timer, |el, timer| {
+                                        el.child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(themed_rgb(SECONDARY))
+                                                .child(timer),
+                                        )
+                                        .child(div().flex_none().text_color(themed_rgb(tertiary())).child("·"))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_color(themed_rgb(if live { PRIMARY } else { tertiary() }))
+                                            .child(status),
+                                    ),
                             ),
                     )
                     .when(callable, |el| {

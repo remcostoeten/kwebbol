@@ -262,6 +262,7 @@ pub struct Chat {
     pub preview: Option<Message>,
     pub messages: Vec<Message>,
     pub loaded: bool,
+    pub timer: u32,
 }
 
 impl Chat {
@@ -494,6 +495,24 @@ pub fn phone_label(jid: &str) -> String {
     } else {
         user.to_string()
     }
+}
+
+/**
+ * @name timer_label
+ * @description How long a disappearing message stays, in words.
+ *
+ * @example
+ * assert_eq!(timer_label(604_800), "7 days");
+ */
+pub fn timer_label(seconds: u32) -> String {
+    let (count, unit) = if seconds >= 86_400 && seconds % 86_400 == 0 && seconds != 86_400 {
+        (seconds / 86_400, "day")
+    } else if seconds >= 3_600 && seconds % 3_600 == 0 {
+        (seconds / 3_600, "hour")
+    } else {
+        (seconds.div_ceil(60).max(1), "minute")
+    };
+    if count == 1 { format!("1 {unit}") } else { format!("{count} {unit}s") }
 }
 
 /**
