@@ -15,6 +15,7 @@ pub mod smileys;
 mod store;
 mod tray;
 mod ui;
+pub mod video;
 pub mod voice;
 mod wa;
 

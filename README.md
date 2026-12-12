@@ -40,7 +40,7 @@ To call someone, open the chat and choose the phone button. Incoming calls appea
 
 To send a voice note, choose the microphone next to the message field or press `Ctrl+Shift+R`. You can pause, listen back, continue, delete or send. `Escape` pauses the recording. A paused recording stays in its chat until you send it, delete it or quit Kwebbel.
 
-To send files, use the plus next to the message field, press `Ctrl+O`, drop them on the chat or paste them. They wait above the message field until you send. Text you type goes along with the first file.
+To send files, use the plus next to the message field, press `Ctrl+O`, drop them on the chat or paste them. They wait above the message field until you send. Text you type goes along with the first file. H.264 MP4 videos and GIFs play in the chat of the other person, which needs `ffmpeg` and `ffprobe`. Other videos are sent as files.
 
 To add an emoji, type a smiley such as `:-)`, type `:` and part of its name, or press `Ctrl+E` to search all of them. `Tab` or `Enter` inserts the selected name. Smileys can be left as text under **Convert smileys** in Settings.
 
@@ -56,7 +56,7 @@ Both databases are encrypted with SQLCipher and cached media with XChaCha20-Poly
 
 ## Development
 
-Kwebbel uses Rust edition 2024 and requires a Rust toolchain that supports it. Building also needs CMake, Perl and the development files of ALSA and D-Bus. Voice notes need `ffmpeg` and `ffplay` at runtime, and the camera test needs `ffmpeg`.
+Kwebbel uses Rust edition 2024 and requires a Rust toolchain that supports it. Building also needs CMake, Perl and the development files of ALSA and D-Bus. Voice notes need `ffmpeg` and `ffplay` at runtime, sending videos and GIFs needs `ffmpeg` and `ffprobe`, and the camera test needs `ffmpeg`.
 Versions follow Semantic Versioning. Alpha releases use the `0.x.y-alpha.n` form; the Cargo package version is the source of truth. Each version has an entry in [CHANGELOG.md](CHANGELOG.md), which the app shows.
 
 ```bash
