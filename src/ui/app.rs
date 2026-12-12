@@ -25,7 +25,7 @@ use crate::ui::sidebar::{Sidebar, SidebarEvent};
 use crate::ui::status::{StatusClosed, StatusComposer};
 
 actions!(
-    kwebbel,
+    kwebbol,
     [Quit, Hide, Search, Find, NextChat, PreviousChat, Attach, OpenEmoji, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
 );
 
@@ -902,7 +902,7 @@ impl Messenger {
                                 div()
                                     .text_color(themed_rgb(tertiary()))
                                     .mb(px(6.))
-                                    .child("Kwebbel links as a companion device, like WhatsApp Web. Your phone stays the main device."),
+                                    .child("Kwebbol links as a companion device, like WhatsApp Web. Your phone stays the main device."),
                             )
                             .child(step("1", "Open WhatsApp on your phone."))
                             .child(step("2", "Go to Settings, then Linked devices."))

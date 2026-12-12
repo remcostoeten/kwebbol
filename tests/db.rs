@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kwebbel::db;
-use kwebbel::model::{Delivery, Media, Message, Sender, VoiceNote, local_time};
+use kwebbol::db;
+use kwebbol::model::{Delivery, Media, Message, Sender, VoiceNote, local_time};
 use rusqlite::{Connection, params};
 
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
@@ -16,8 +16,8 @@ impl TemporaryDatabase {
     fn new() -> Self {
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
         let root =
-            std::env::temp_dir().join(format!("kwebbel-db-{}-{sequence}", std::process::id()));
-        let path = root.join("kwebbel/messages.db");
+            std::env::temp_dir().join(format!("kwebbol-db-{}-{sequence}", std::process::id()));
+        let path = root.join("kwebbol/messages.db");
         let connection = db::open(&path).expect("temporary database opens");
         Self {
             root,
@@ -196,7 +196,7 @@ fn database_and_parent_directory_have_private_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let database = TemporaryDatabase::new();
-    let path = database.root.join("kwebbel/messages.db");
+    let path = database.root.join("kwebbol/messages.db");
     let mode = |path: &std::path::Path| {
         std::fs::metadata(path)
             .expect("path exists")
@@ -264,7 +264,7 @@ fn voice_notes_keep_their_waveform() {
 #[test]
 fn reopening_keeps_rows_and_adds_columns_that_an_older_version_lacks() {
     let mut database = TemporaryDatabase::new();
-    let path = database.root.join("kwebbel/messages.db");
+    let path = database.root.join("kwebbol/messages.db");
     database
         .connection()
         .execute_batch(

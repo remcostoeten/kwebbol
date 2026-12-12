@@ -87,8 +87,11 @@ fn start_opening(path: PathBuf) -> Opening {
 }
 
 fn open_messages(path: &Path) -> Result<Opened, String> {
+    crate::renamed::move_messages()?;
     let key = crate::security::data_key().map_err(|error| error.to_string())?;
     let db = db::open_secure(path, &key).map_err(|error| error.to_string())?;
+    let cache = crate::renamed::cache_folder();
+    db::follow_media_folder(&db, &crate::renamed::former(&cache), &cache).map_err(|error| error.to_string())?;
     let chats = db::load_chats(&db).map_err(|error| error.to_string())?;
     let contacts = db::load_contacts(&db).map_err(|error| error.to_string())?;
     let thread = first_chat(&chats).map(|id| {
@@ -2215,7 +2218,7 @@ fn protect_cache() -> std::io::Result<()> {
 }
 
 fn opened_files_dir() -> PathBuf {
-    std::env::temp_dir().join("kwebbel/open")
+    std::env::temp_dir().join("kwebbol/open")
 }
 
 /**
@@ -2223,7 +2226,7 @@ fn opened_files_dir() -> PathBuf {
  * @description Opens a downloaded file or a URL with the desktop's default application.
  *
  * @example
- * open_path("/home/me/.cache/kwebbel/media/scan.pdf")?;
+ * open_path("/home/me/.cache/kwebbol/media/scan.pdf")?;
  */
 pub fn open_path(target: &str) -> Result<(), String> {
     if target.starts_with("https://") || target.starts_with("http://") {

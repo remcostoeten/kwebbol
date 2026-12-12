@@ -281,7 +281,7 @@ impl Drop for CameraTest {
 pub fn camera_problem(complaint: &str) -> String {
     let known = [
         ("busy", "Another app is using this camera. Close it there and try again."),
-        ("Permission denied", "Kwebbel is not allowed to use this camera."),
+        ("Permission denied", "Kwebbol is not allowed to use this camera."),
         ("No such", "This camera is not connected anymore."),
         ("Not a video capture device", "This camera is not sending video. Start the app that belongs to it first."),
     ];

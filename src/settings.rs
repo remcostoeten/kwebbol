@@ -56,7 +56,7 @@ pub struct Shortcut {
 }
 
 pub const SHORTCUTS: [Shortcut; 19] = [
-    Shortcut { name: "quit", label: "Quit Kwebbel", default: "ctrl-q" },
+    Shortcut { name: "quit", label: "Quit Kwebbol", default: "ctrl-q" },
     Shortcut { name: "hide", label: "Close the window to the tray", default: "ctrl-w" },
     Shortcut { name: "search", label: "Search chats", default: "ctrl-k" },
     Shortcut { name: "find", label: "Search in this chat", default: "ctrl-f" },
@@ -168,7 +168,7 @@ pub fn settings_path() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("kwebbel/settings.json")
+        .join("kwebbol/settings.json")
 }
 
 /**
@@ -204,7 +204,7 @@ pub fn apply(settings: &Settings) {
  * @description Atomically writes settings to the given path.
  *
  * @example
- * save_to(Path::new("/tmp/kwebbel-settings.json"), &settings)?;
+ * save_to(Path::new("/tmp/kwebbol-settings.json"), &settings)?;
  */
 pub fn save_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {

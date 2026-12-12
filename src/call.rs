@@ -160,7 +160,7 @@ impl Calls {
             return;
         };
         if !self.client.is_logged_in() {
-            self.fail("Kwebbel is not connected to WhatsApp, try again in a moment".to_string());
+            self.fail("Kwebbol is not connected to WhatsApp, try again in a moment".to_string());
             return;
         }
         let turn = {

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kwebbel::security::{
+use kwebbol::security::{
     decrypt_media, encrypt_media, keyed_connection, migrate_media_cache, protect_database,
     read_media_file,
 };
@@ -15,7 +15,7 @@ struct TemporaryFolder(PathBuf);
 impl TemporaryFolder {
     fn new() -> Self {
         let sequence = NEXT_FOLDER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("kwebbel-security-{}-{sequence}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("kwebbol-security-{}-{sequence}", std::process::id()));
         std::fs::create_dir_all(&root).expect("temporary folder is created");
         Self(root)
     }

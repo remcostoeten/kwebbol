@@ -1,4 +1,4 @@
-use kwebbel::call_audio::{Capture, Playback, ensure_sound_cookie};
+use kwebbol::call_audio::{Capture, Playback, ensure_sound_cookie};
 
 const CALL_FRAME: usize = 960;
 
@@ -48,7 +48,7 @@ fn playback_is_silent_without_audio() {
 
 #[test]
 fn sound_cookie_is_created_once_and_kept() {
-    let home = std::env::temp_dir().join(format!("kwebbel-cookie-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("kwebbol-cookie-{}", std::process::id()));
     let cookie = home.join(".config/pulse/cookie");
     ensure_sound_cookie(&home).expect("cookie is created");
     let first = std::fs::read(&cookie).expect("cookie is readable");

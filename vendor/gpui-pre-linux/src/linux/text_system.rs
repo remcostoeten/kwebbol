@@ -52,7 +52,7 @@ fn font_index_path() -> Option<std::path::PathBuf> {
         .or_else(|| {
             std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache"))
         })?;
-    Some(cache.join("kwebbel/font-index"))
+    Some(cache.join("kwebbol/font-index"))
 }
 
 impl PlatformTextSystem for BackgroundTextSystem {

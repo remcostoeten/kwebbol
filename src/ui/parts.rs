@@ -178,7 +178,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, size: f32, pressed: boo
 
 /**
  * @name empty_colors
- * @description The empty-state palette in Kwebbel's colours, drawn on the given surface.
+ * @description The empty-state palette in Kwebbol's colours, drawn on the given surface.
  *
  * @example
  * EmptyState::new("none", "No chats").colors(empty_colors(SHEET))

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use kwebbel::emoji::{COLUMNS, Direction, Grid, GridRow, all, named, search};
+use kwebbol::emoji::{COLUMNS, Direction, Grid, GridRow, all, named, search};
 
 fn glyphs(query: &str) -> Vec<&'static str> {
     search(query, 8).into_iter().map(|emoji| emoji.glyph).collect()

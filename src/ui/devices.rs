@@ -362,7 +362,7 @@ impl DevicesPanel {
         let none = self.cameras.is_empty();
         div()
             .child(
-                device_row("Camera", "Only for this test. Kwebbel has no video calls yet.").when(!none, |el| {
+                device_row("Camera", "Only for this test. Kwebbol has no video calls yet.").when(!none, |el| {
                     el.child(
                         text_button("camera-test", if testing { "Stop" } else { "Test" }, !testing).on_click(
                             cx.listener(move |this, _, window, cx| {

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use kwebbel::about::{Coverage, FEATURES, features, releases};
+use kwebbol::about::{Coverage, FEATURES, features, releases};
 
 #[test]
 fn newest_release_is_this_version() {

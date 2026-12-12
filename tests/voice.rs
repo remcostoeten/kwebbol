@@ -1,4 +1,4 @@
-use kwebbel::voice::{VOICE_RATE, VoiceRecording, bars, encode, level};
+use kwebbol::voice::{VOICE_RATE, VoiceRecording, bars, encode, level};
 
 const FRAME: usize = VOICE_RATE as usize * 60 / 1000;
 

@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, RgbImage};
-use kwebbel::images::decode;
+use kwebbol::images::decode;
 
 fn photo(width: u32, height: u32) -> Vec<u8> {
     let mut data = Cursor::new(Vec::new());
