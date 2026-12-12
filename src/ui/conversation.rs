@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate};
 use gpui_kit::component::input::{
-    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -15,6 +15,7 @@ use gpui_kit::*;
 use gpui_kit::component::tooltip::Tooltip;
 
 use crate::emoji::{self, Emoji};
+use crate::files::{PendingFile, can_paste};
 use crate::model::{
     Attachment, ChatId, Delivery, Media, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
     duration, today,
@@ -22,7 +23,7 @@ use crate::model::{
 use crate::palette::px;
 use crate::palette::*;
 use crate::smileys::{Draft, Replacement};
-use crate::store::{AfterDownload, Store, open_path};
+use crate::store::{AfterDownload, FileDetails, Store, open_path};
 use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustration};
 
 use crate::assets::icon_path;
@@ -88,6 +89,7 @@ pub struct Conversation {
     composer: Entity<TextareaState>,
     draft: Draft,
     kept_drafts: HashMap<ChatId, Draft>,
+    pending: HashMap<ChatId, Vec<PendingFile>>,
     completion: Option<Completion>,
     dismissed_name: Option<usize>,
     find: Entity<InputState>,
@@ -191,6 +193,7 @@ impl Conversation {
             composer,
             draft: Draft::default(),
             kept_drafts: HashMap::new(),
+            pending: HashMap::new(),
             completion: None,
             dismissed_name: None,
             find,
@@ -467,7 +470,13 @@ impl Conversation {
                 Ok(path) => {
                     this.drop_recorder(&chat, cx);
                     this.store
-                        .update(cx, |store, cx| store.send_file(&chat, &path, Some(note), cx));
+                        .update(cx, |store, cx| {
+                            let details = FileDetails {
+                                voice: Some(note),
+                                ..Default::default()
+                            };
+                            store.send_file(&chat, &path, details, cx)
+                        });
                     if this.chat_id.as_ref() == Some(&chat) {
                         this.list.scroll_to_end();
                     }
@@ -484,31 +493,132 @@ impl Conversation {
         .detach();
     }
 
-    pub fn pick_file(&mut self, cx: &mut Context<Self>) {
+    pub fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = self.chat_id.clone() else {
             return;
         };
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Send".into()),
+            multiple: true,
+            prompt: Some("Choose".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            this.update(cx, |this, cx| {
-                this.store
-                    .update(cx, |store, cx| store.send_file(&chat, &path, None, cx));
-                this.list.scroll_to_end();
+            this.update_in(cx, |this, window, cx| this.add_files(chat, paths, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn add_files(&mut self, chat: ChatId, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let found = cx.background_executor().spawn(async move {
+            match crate::security::data_key() {
+                Ok(key) => paths.iter().map(|path| PendingFile::inspect(path, &key)).collect(),
+                Err(error) => vec![Err(format!("Could not read the files: {error}"))],
+            }
+        });
+        self.hold_files(chat, found, window, cx);
+    }
+
+    fn drop_files(&mut self, dropped: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chat_id.clone() {
+            self.add_files(chat, dropped.paths().to_vec(), window, cx);
+        }
+    }
+
+    fn paste_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(chat), Some(clipboard)) = (self.chat_id.clone(), cx.read_from_clipboard()) else {
+            return;
+        };
+        let mut paths = Vec::new();
+        let mut image = None;
+        let mut has_text = false;
+        for entry in clipboard.into_entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(files) => paths.extend(files.paths().iter().cloned()),
+                ClipboardEntry::Image(found) if can_paste(found.format) => image = Some(found),
+                ClipboardEntry::Image(_) => {}
+                ClipboardEntry::String(_) => has_text = true,
+            }
+        }
+        if !paths.is_empty() {
+            cx.stop_propagation();
+            self.add_files(chat, paths, window, cx);
+            return;
+        }
+        let Some(image) = image.filter(|_| !has_text) else {
+            return;
+        };
+        cx.stop_propagation();
+        let found = cx.background_executor().spawn(async move {
+            let file = crate::security::data_key()
+                .map_err(|error| format!("Could not paste the image: {error}"))
+                .and_then(|key| PendingFile::from_clipboard(&image, &crate::wa::media_dir(), &key));
+            vec![file]
+        });
+        self.hold_files(chat, found, window, cx);
+    }
+
+    fn hold_files(
+        &mut self,
+        chat: ChatId,
+        found: Task<Vec<Result<PendingFile, String>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let found = found.await;
+            this.update_in(cx, |this, window, cx| {
+                for file in found {
+                    match file {
+                        Ok(file) => this.pending.entry(chat.clone()).or_default().push(file),
+                        Err(problem) => this.store.update(cx, |store, cx| store.report_error(problem, cx)),
+                    }
+                }
+                if this.chat_id.as_ref() == Some(&chat) {
+                    this.focus_composer(window, cx);
+                }
+                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn pending_files(&self) -> &[PendingFile] {
+        self.chat_id
+            .as_ref()
+            .and_then(|chat| self.pending.get(chat))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn remove_file(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(files) = self.chat_id.as_ref().and_then(|chat| self.pending.get_mut(chat))
+            && ix < files.len()
+        {
+            files.remove(ix).discard();
+        }
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn send_files(&mut self, files: Vec<PendingFile>, caption: SharedString, reply: Option<MessageId>, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat_id.clone() else {
+            return;
+        };
+        let mut first = Some(FileDetails {
+            voice: None,
+            caption,
+            reply,
+        });
+        self.store.update(cx, |store, cx| {
+            for file in files {
+                store.send_file(&chat, &file.path, first.take().unwrap_or_default(), cx);
+            }
+        });
     }
 
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -766,7 +876,12 @@ impl Conversation {
     }
 
     fn ready(&self, cx: &App) -> bool {
-        self.chat_id.is_some() && !self.composer.read(cx).value().trim().is_empty()
+        let has_text = !self.composer.read(cx).value().trim().is_empty();
+        self.chat_id.is_some() && (has_text || (!self.is_editing() && !self.pending_files().is_empty()))
+    }
+
+    fn is_editing(&self) -> bool {
+        matches!(self.compose, Some(Compose::Edit { .. }))
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -780,17 +895,31 @@ impl Conversation {
         }
         self.store.update(cx, |store, _| store.set_typing(false));
         self.typing_since = None;
-        let sent = match self.compose.take() {
+        let files = match &self.chat_id {
+            Some(chat) if !self.is_editing() => self.pending.remove(chat).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let reply = match self.compose.take() {
             Some(Compose::Edit { id }) => {
                 self.store.update(cx, |store, cx| store.edit(id, text, cx));
-                true
+                self.finish_send(window, cx);
+                return;
             }
-            Some(Compose::Reply { id, .. }) => self.store.update(cx, |store, cx| store.send(text, Some(id), cx)),
-            None => self.store.update(cx, |store, cx| store.send(text, None, cx)),
+            Some(Compose::Reply { id, .. }) => Some(id),
+            None => None,
         };
-        if !sent {
-            return;
+        let sent = if files.is_empty() {
+            self.store.update(cx, |store, cx| store.send(text, reply, cx))
+        } else {
+            self.send_files(files, text, reply, cx);
+            true
+        };
+        if sent {
+            self.finish_send(window, cx);
         }
+    }
+
+    fn finish_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_draft(Draft::default(), window, cx);
         self.list.scroll_to_end();
         self.focus_composer(window, cx);
@@ -1429,6 +1558,72 @@ impl Conversation {
                         this.cancel_compose(window, cx);
                     },
                 )))
+                .into_any_element(),
+        )
+    }
+
+    fn render_pending(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let files = self.pending_files();
+        if files.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("pending-files")
+                .role(Role::List)
+                .aria_label("Files to send")
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .mb(px(6.))
+                .max_h(px(168.))
+                .overflow_y_scroll()
+                .children(files.iter().enumerate().map(|(ix, file)| {
+                    let preview = match &file.thumb {
+                        Some(thumb) => img(thumb.clone()).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                        None => icon("doc", 18., SECONDARY).into_any_element(),
+                    };
+                    div()
+                        .id(("pending-file", ix))
+                        .role(Role::ListItem)
+                        .aria_label(format!("{}, {}", file.name, file.size))
+                        .w(px(230.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(6.))
+                        .rounded(px(8.))
+                        .bg(themed_rgb(BAND))
+                        .child(
+                            div()
+                                .size(px(40.))
+                                .flex_none()
+                                .rounded(px(6.))
+                                .overflow_hidden()
+                                .bg(themed_rgb(FILE_ICON))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(preview),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(div().truncate().text_size(text_px(12.5)).child(file.name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(text_px(11.5))
+                                        .text_color(themed_rgb(tertiary()))
+                                        .child(file.size.clone()),
+                                ),
+                        )
+                        .child(
+                            icon_button(("pending-remove", ix), "close", 14., false)
+                                .aria_label(format!("Remove {}", file.name))
+                                .on_click(cx.listener(move |this, _, window, cx| this.remove_file(ix, window, cx))),
+                        )
+                }))
                 .into_any_element(),
         )
     }
@@ -2321,6 +2516,7 @@ impl Conversation {
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_name(true, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_name(false, cx)))
             .capture_action(cx.listener(|this, _: &Escape, _, cx| this.dismiss_names(cx)))
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| this.paste_files(window, cx)))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| this.pick_name(None, window, cx)))
             .capture_action(cx.listener(|this, action: &Enter, window, cx| {
                 if !action.shift && !action.secondary {
@@ -2367,6 +2563,7 @@ impl Conversation {
             column()
                 .relative()
                 .children(self.render_compose_bar(cx))
+                .children(self.render_pending(cx))
                 .child(
                     div()
                         .relative()
@@ -2382,7 +2579,7 @@ impl Conversation {
                         .children(self.completion.as_ref().map(|completion| name_list(completion, cx)))
                         .child(
                             icon_button("attach", "plus", 19., false)
-                                .on_click(cx.listener(|this, _, _, cx| this.pick_file(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.pick_file(window, cx))),
                         )
                         .child(div().flex_1().min_w(px(0.)).child(field))
                         .child(
@@ -2473,7 +2670,11 @@ impl Render for Conversation {
                     .min_h(px(0.))
                     .when(!has_chat, |el| el.child(self.render_empty(cx)))
                     .when(has_chat, |el| {
-                        el.child(self.render_header(cx))
+                        el.drag_over::<ExternalPaths>(|style, _, _, _| style.bg(themed_rgb(ACTIVE)))
+                            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                                this.drop_files(dropped, window, cx)
+                            }))
+                            .child(self.render_header(cx))
                             .when(self.find_open, |el| el.child(self.render_find(cx)))
                             .child(if empty_thread {
                                 div().flex_1().min_h(px(0.)).child(self.render_empty_thread(cx)).into_any_element()

@@ -47,7 +47,8 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat, hash};
+use http_client::Url;
 use gpui_util::collections::FxHashMap;
 use strum::IntoEnumIterator;
 
@@ -79,7 +80,7 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: b"text/uri-list",
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
@@ -1024,7 +1025,29 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
+    fn get_files(&self) -> Option<ClipboardItem> {
+        let data = self
+            .inner
+            .read(&[self.inner.atoms.URI_LIST], ClipboardKind::Clipboard)
+            .ok()?;
+        let list = String::from_utf8(data.bytes).ok()?;
+        let paths = ExternalPaths(
+            list.lines()
+                .filter_map(|uri| Url::parse(uri).ok()?.to_file_path().ok())
+                .collect(),
+        );
+        (!paths.paths().is_empty()).then(|| ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(paths)],
+        })
+    }
+
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        if matches!(selection, ClipboardKind::Clipboard) {
+            if let Some(files) = self.get_files() {
+                return Ok(files);
+            }
+        }
+
         let image_entries = ImageFormat::iter()
             .map(|format| (self.image_format_atom(format), format))
             .collect::<Vec<_>>();

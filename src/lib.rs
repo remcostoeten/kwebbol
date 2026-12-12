@@ -6,6 +6,7 @@ pub mod call_audio;
 pub mod db;
 pub mod devices;
 pub mod emoji;
+pub mod files;
 pub mod model;
 mod palette;
 pub mod security;

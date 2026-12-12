@@ -71,6 +71,8 @@ pub enum Command {
         chat: String,
         path: String,
         voice: Option<VoiceNote>,
+        caption: String,
+        quote: Option<QuoteTarget>,
         local: MessageId,
     },
     Download {
@@ -360,18 +362,7 @@ async fn serve_commands(
             Command::Send { chat, text, local, quote } => {
                 let sent_at = chrono::Local::now().timestamp();
                 let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
-                let local_quote = quote.as_ref().map(|q| {
-                    let mine = q.participant.as_deref().is_none_or(|p| p == me);
-                    Quote {
-                        target: Some(q.wire_id.clone().into()),
-                        sender: if mine {
-                            Sender::Me
-                        } else {
-                            quote_sender(&state.lock().unwrap_or_else(|p| p.into_inner()), q.participant.as_deref())
-                        },
-                        text: q.text.clone().into(),
-                    }
-                });
+                let local_quote = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
                 let result = match chat.parse::<Jid>() {
                     Ok(jid) => client
                         .send_message(jid, reply_message(&text, quote.as_ref(), &me))
@@ -393,9 +384,11 @@ async fn serve_commands(
                     .await
                     .ok();
             }
-            Command::SendFile { chat, path, voice, local } => {
+            Command::SendFile { chat, path, voice, caption, quote, local } => {
                 let sent_at = chrono::Local::now().timestamp();
-                let sent = send_file(&client, &chat, &path, voice).await;
+                let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
+                let context = quote.as_ref().map(|quote| quote_context(quote, &me));
+                let sent = send_file(&client, &chat, &path, voice, &caption, context).await;
                 let wire_id = sent.as_ref().map(|(id, _, _)| id.clone());
                 if let Some((id, media, keys)) = sent {
                     let attachment = Attachment {
@@ -405,7 +398,8 @@ async fn serve_commands(
                         path: Some(path.clone().into()),
                         transfer: Transfer::Idle,
                     };
-                    let message = outgoing(&id, sent_at, SharedString::default(), media, Some(attachment));
+                    let mut message = outgoing(&id, sent_at, caption.into(), media, Some(attachment));
+                    message.quote = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
                     if let Err(error) = record_sent(&state, &chat, message, Some(keys), sent_at) {
                         inbound.send(Inbound::Error(format!("File sent but could not be saved locally: {error}"))).await.ok();
                     }
@@ -638,16 +632,33 @@ fn reply_message(text: &str, quote: Option<&QuoteTarget>, me: &str) -> wa::Messa
     let Some(quote) = quote else {
         return wa::Message::text(text.to_string());
     };
+    let mut extended = wa::message::ExtendedTextMessage::default();
+    extended.text = Some(text.to_string());
+    extended.context_info = MessageField::some(quote_context(quote, me));
+    let mut message = wa::Message::default();
+    message.extended_text_message = MessageField::some(extended);
+    message
+}
+
+fn quote_context(quote: &QuoteTarget, me: &str) -> wa::ContextInfo {
     let mut context = wa::ContextInfo::default();
     context.stanza_id = Some(quote.wire_id.clone());
     context.participant = Some(quote.participant.clone().unwrap_or_else(|| me.to_string()));
     context.quoted_message = MessageField::some(wa::Message::text(quote.text.clone()));
-    let mut extended = wa::message::ExtendedTextMessage::default();
-    extended.text = Some(text.to_string());
-    extended.context_info = MessageField::some(context);
-    let mut message = wa::Message::default();
-    message.extended_text_message = MessageField::some(extended);
-    message
+    context
+}
+
+fn stored_quote(state: &Shared, quote: &QuoteTarget, me: &str) -> Quote {
+    let mine = quote.participant.as_deref().is_none_or(|participant| participant == me);
+    Quote {
+        target: Some(quote.wire_id.clone().into()),
+        sender: if mine {
+            Sender::Me
+        } else {
+            quote_sender(&state.lock().unwrap_or_else(|p| p.into_inner()), quote.participant.as_deref())
+        },
+        text: quote.text.clone().into(),
+    }
 }
 
 async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSender<Inbound>) {
@@ -827,7 +838,7 @@ async fn vote(client: &Arc<Client>, state: &Shared, chat: &str, poll_id: &str, o
     store_locally(state, |db| db::save_vote(db, chat, poll_id, "me", &hashes))
 }
 
-fn photo_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+pub(crate) fn photo_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let image = image::load_from_memory(data).ok()?;
     let (width, height) = (image.width(), image.height());
     let thumb = image.thumbnail(96, 96);
@@ -844,6 +855,8 @@ async fn send_file(
     chat: &str,
     path: &str,
     voice: Option<VoiceNote>,
+    caption: &str,
+    context: Option<wa::ContextInfo>,
 ) -> Option<(String, Media, MediaKeys)> {
     let jid = chat.parse::<Jid>().ok()?;
     let file = Path::new(path).to_path_buf();
@@ -854,7 +867,7 @@ async fn send_file(
         .ok()?
         .ok()?;
     let mime = mime_for(&file);
-    let is_photo = voice.is_none() && matches!(mime, "image/jpeg" | "image/png" | "image/webp");
+    let is_photo = voice.is_none() && crate::files::is_photo(&file);
     let (media_type, kind) = if voice.is_some() {
         (MediaType::Audio, "audio")
     } else if is_photo {
@@ -873,6 +886,8 @@ async fn send_file(
         .await
         .map_err(|error| eprintln!("upload failed: {error}"))
         .ok()?;
+    let caption = (!caption.is_empty()).then(|| caption.to_string());
+    let context = context.map(MessageField::some).unwrap_or_default();
     let mut message = wa::Message::default();
     let name = file
         .file_name()
@@ -889,6 +904,7 @@ async fn send_file(
             audio.file_length = Some(upload.file_length);
             audio.media_key_timestamp = Some(upload.media_key_timestamp);
             audio.mimetype = Some(mime.to_string());
+            audio.context_info = context;
             audio.ptt = Some(true);
             let note = voice.unwrap_or_default();
             audio.seconds = Some(note.seconds);
@@ -907,6 +923,8 @@ async fn send_file(
             image.file_length = Some(upload.file_length);
             image.media_key_timestamp = Some(upload.media_key_timestamp);
             image.mimetype = Some(mime.to_string());
+            image.caption = caption;
+            image.context_info = context;
             if let Some((thumb, width, height)) = &preview {
                 image.jpeg_thumbnail = Some(thumb.clone());
                 image.width = Some(*width);
@@ -927,6 +945,8 @@ async fn send_file(
             document.mimetype = Some(mime.to_string());
             document.file_name = Some(name.clone());
             document.title = Some(name.clone());
+            document.caption = caption;
+            document.context_info = context;
             message.document_message = MessageField::some(document);
             Media::File(FileInfo {
                 name: name.clone().into(),
@@ -1859,7 +1879,7 @@ fn vcard_number(vcard: &str) -> String {
         .unwrap_or_default()
 }
 
-fn size_label(bytes: Option<u64>) -> String {
+pub(crate) fn size_label(bytes: Option<u64>) -> String {
     match bytes {
         Some(b) if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.),
         Some(b) => format!("{} KB", (b / 1024).max(1)),

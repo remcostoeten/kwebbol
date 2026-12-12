@@ -83,6 +83,13 @@ pub struct Store {
 
 impl EventEmitter<StoreEvent> for Store {}
 
+#[derive(Default)]
+pub struct FileDetails {
+    pub voice: Option<VoiceNote>,
+    pub caption: SharedString,
+    pub reply: Option<MessageId>,
+}
+
 impl Store {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let db_path = db::data_dir().join("messages.db");
@@ -1296,33 +1303,7 @@ impl Store {
         let Some(chat) = self.chat_mut(&chat_id) else {
             return false;
         };
-        let quoted = reply.and_then(|id| chat.messages.iter().find(|m| m.id == id)).and_then(|m| {
-            let text = if m.text.is_empty() {
-                m.media.summary().unwrap_or_default()
-            } else {
-                m.text.clone()
-            };
-            Some((
-                QuoteTarget {
-                    wire_id: m.wire_id.as_ref()?.to_string(),
-                    participant: if m.sender.is_me() {
-                        None
-                    } else {
-                        m.sender_jid.as_ref().map(|j| j.to_string())
-                    },
-                    text: text.to_string(),
-                },
-                Quote {
-                    target: m.wire_id.clone(),
-                    sender: m.sender.clone(),
-                    text,
-                },
-            ))
-        });
-        let (quote_target, local_quote) = match quoted {
-            Some((target, quote)) => (Some(target), Some(quote)),
-            None => (None, None),
-        };
+        let (quote_target, local_quote) = quoted(chat, reply);
         chat.messages.push(Message {
             id: local,
             wire_id: None,
@@ -1351,15 +1332,16 @@ impl Store {
         true
     }
 
-    pub fn send_file(&mut self, chat_id: &ChatId, path: &Path, voice: Option<VoiceNote>, cx: &mut Context<Self>) -> bool {
-        let mime = wa::mime_for(path);
+    pub fn send_file(&mut self, chat_id: &ChatId, path: &Path, details: FileDetails, cx: &mut Context<Self>) -> bool {
+        let FileDetails { voice, caption, reply } = details;
+        let caption: SharedString = caption.trim().to_string().into();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let media = match voice.clone() {
             Some(note) => Media::Voice(note),
-            None if matches!(mime, "image/jpeg" | "image/png" | "image/webp") => Media::Photo,
+            None if crate::files::is_photo(path) => Media::Photo,
             None => Media::File(FileInfo {
                 name: name.into(),
                 meta: SharedString::default(),
@@ -1371,16 +1353,17 @@ impl Store {
         let Some(chat) = self.chat_mut(chat_id) else {
             return false;
         };
+        let (quote_target, local_quote) = quoted(chat, reply);
         chat.messages.push(Message {
             id: local,
             wire_id: None,
             sender: Sender::Me,
             sender_jid: None,
             sent_at: now(),
-            text: SharedString::default(),
+            text: caption.clone(),
             media,
             link: None,
-            quote: None,
+            quote: local_quote,
             delivery: Delivery::Pending,
             attachment: Some(Attachment {
                 width: 0,
@@ -1398,6 +1381,8 @@ impl Store {
             chat: chat_id.to_string(),
             path: path_text,
             voice,
+            caption: caption.to_string(),
+            quote: quote_target,
             local,
         });
         cx.notify();
@@ -1433,6 +1418,8 @@ impl Store {
                     Media::Voice(note) => Some(note.clone()),
                     _ => None,
                 },
+                caption: found.text.to_string(),
+                quote: None,
                 local: message,
             },
             _ => return,
@@ -1949,6 +1936,35 @@ pub fn open_path(target: &str) -> Result<(), String> {
     let mut output = options.open(&file).map_err(unreadable)?;
     output.write_all(&bytes).map_err(unreadable)?;
     open_externally(&file)
+}
+
+fn quoted(chat: &Chat, reply: Option<MessageId>) -> (Option<QuoteTarget>, Option<Quote>) {
+    let Some(message) = reply.and_then(|id| chat.messages.iter().find(|m| m.id == id)) else {
+        return (None, None);
+    };
+    let Some(wire_id) = message.wire_id.as_ref() else {
+        return (None, None);
+    };
+    let text = if message.text.is_empty() {
+        message.media.summary().unwrap_or_default()
+    } else {
+        message.text.clone()
+    };
+    let target = QuoteTarget {
+        wire_id: wire_id.to_string(),
+        participant: if message.sender.is_me() {
+            None
+        } else {
+            message.sender_jid.as_ref().map(|jid| jid.to_string())
+        },
+        text: text.to_string(),
+    };
+    let shown = Quote {
+        target: message.wire_id.clone(),
+        sender: message.sender.clone(),
+        text,
+    };
+    (Some(target), Some(shown))
 }
 
 fn open_externally(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
