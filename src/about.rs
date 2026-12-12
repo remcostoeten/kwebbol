@@ -61,7 +61,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Partly, "Status", "Post text to contacts you pick. You can't see other people's statuses."),
     feature(Coverage::Partly, "Groups", "Read and send messages. You can't create or manage groups."),
     feature(Coverage::Partly, "Videos", "They open in your video player. MP4 and GIF files play in the chat for the other person."),
-    feature(Coverage::Partly, "Voice notes", "Pause and listen back before you send. You can't skip ahead or change the speed."),
+    feature(Coverage::Covered, "Voice notes", "Pause, jump to any point and play at 1.5x or 2x. Pause and listen back before you send."),
     feature(Coverage::Partly, "Stickers, contacts and locations", "View the ones you receive. You can't send them."),
     feature(Coverage::Partly, "Polls", "Vote and see the results. You can't create a poll."),
     feature(Coverage::Partly, "Disappearing messages", "They are removed when their timer ends. Change the timer on your phone."),

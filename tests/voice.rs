@@ -1,4 +1,4 @@
-use kwebbol::voice::{VOICE_RATE, VoiceRecording, bars, encode, level};
+use kwebbol::voice::{PLAYBACK_SPEEDS, VOICE_RATE, VoiceRecording, bars, encode, level, next_speed, playback_filter, speed_label};
 
 const FRAME: usize = VOICE_RATE as usize * 60 / 1000;
 
@@ -50,4 +50,19 @@ fn a_recording_becomes_an_opus_file() {
     let file = encode(&samples).expect("ffmpeg converts the recording");
     assert!(file.starts_with(b"OggS"));
     assert!(file.windows(8).any(|window| window == b"OpusHead"));
+}
+
+#[test]
+fn speeds_go_round_from_one_to_two() {
+    assert_eq!(next_speed(1.), 1.5);
+    assert_eq!(next_speed(1.5), 2.);
+    assert_eq!(next_speed(2.), 1.);
+    assert_eq!(next_speed(3.), 1.5);
+    assert_eq!(PLAYBACK_SPEEDS.map(speed_label), ["1x", "1.5x", "2x"]);
+}
+
+#[test]
+fn playback_skips_ahead_and_keeps_the_pitch() {
+    assert_eq!(playback_filter(0., 1.), "atempo=1");
+    assert_eq!(playback_filter(4., 1.5), "atrim=start=4.00,asetpts=PTS-STARTPTS,atempo=1.5");
 }
