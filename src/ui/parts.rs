@@ -46,7 +46,7 @@ pub fn avatar(initials: SharedString, tint: Tint, size: f32) -> Div {
         .child(initials)
 }
 
-pub fn kbd(label: &'static str) -> Div {
+pub fn kbd(label: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
         .px(px(6.))
@@ -56,7 +56,7 @@ pub fn kbd(label: &'static str) -> Div {
         .text_color(themed_rgb(SECONDARY))
         .text_size(text_px(11.))
         .line_height(text_px(18.))
-        .child(label)
+        .child(label.into())
 }
 
 /**

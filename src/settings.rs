@@ -55,6 +55,8 @@ pub struct Shortcut {
     pub default: &'static str,
 }
 
+pub const MAIN_KEY: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+
 pub const SHORTCUTS: [Shortcut; 19] = [
     Shortcut { name: "quit", label: "Quit Kwebbol", default: "ctrl-q" },
     Shortcut { name: "hide", label: "Close the window to the tray", default: "ctrl-w" },
@@ -82,7 +84,10 @@ impl Settings {
         self.shortcuts
             .get(name)
             .cloned()
-            .or_else(|| SHORTCUTS.iter().find(|s| s.name == name).map(|s| s.default.to_string()))
+            .or_else(|| {
+                let shortcut = SHORTCUTS.iter().find(|shortcut| shortcut.name == name)?;
+                Some(shortcut.default.replace("ctrl", &MAIN_KEY.to_lowercase()))
+            })
             .unwrap_or_default()
     }
 }
@@ -158,17 +163,13 @@ impl Settings {
 
 /**
  * @name settings_path
- * @description The settings file location, under XDG_CONFIG_HOME.
+ * @description The settings file location.
  *
  * @example
  * let path = settings_path();
  */
 pub fn settings_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kwebbol/settings.json")
+    crate::folders::config_folder().join("settings.json")
 }
 
 /**

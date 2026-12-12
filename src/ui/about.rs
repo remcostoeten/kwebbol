@@ -5,6 +5,7 @@ use gpui_kit::*;
 use crate::about::{Coverage, FEATURES, Feature, Release, features, releases};
 use crate::palette::px;
 use crate::palette::*;
+use crate::settings::MAIN_KEY;
 use crate::ui::page::{heading, page, scroll_with_arrows};
 use crate::ui::parts::{icon_button, pressable};
 
@@ -105,7 +106,7 @@ fn release_notes(release: &Release) -> impl IntoElement {
                 .flex()
                 .gap(px(10.))
                 .child(div().flex_none().mt(text_px(8.)).size(px(4.)).rounded_full().bg(themed_rgb(WAVE)))
-                .child(div().flex_1().min_w(px(0.)).text_color(themed_rgb(SECONDARY)).child(*change))
+                .child(div().flex_1().min_w(px(0.)).text_color(themed_rgb(SECONDARY)).child(change.replace("Ctrl", MAIN_KEY)))
         }))
 }
 
@@ -118,7 +119,7 @@ fn feature_row(feature: &Feature) -> impl IntoElement {
                 div()
                     .text_size(text_px(12.5))
                     .text_color(themed_rgb(tertiary()))
-                    .child(feature.note),
+                    .child(feature.note.replace("Ctrl", MAIN_KEY)),
             )
         })
 }

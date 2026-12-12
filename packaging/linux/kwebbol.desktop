@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Kwebbol
+Comment=A desktop client for WhatsApp
+Exec=kwebbol
+Icon=kwebbol
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=kwebbol

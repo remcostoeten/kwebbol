@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Kwebbol</string>
+	<key>CFBundleDisplayName</key>
+	<string>Kwebbol</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.remcostoeten.kwebbol</string>
+	<key>CFBundleExecutable</key>
+	<string>kwebbol</string>
+	<key>CFBundleIconFile</key>
+	<string>kwebbol</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.social-networking</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Kwebbol shows your camera when you test it in Settings.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Kwebbol uses your microphone for calls and voice notes.</string>
+</dict>
+</plist>

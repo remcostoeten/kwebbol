@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use kwebbol::devices::{camera_problem, cameras, loudness};
+use kwebbol::devices::{camera_problem, cameras, listed_cameras, loudness};
 
 fn add_node(folder: &Path, node: &str, index: &str, name: &str) {
     let node = folder.join(node);
@@ -32,6 +32,31 @@ fn cameras_are_listed_once_in_order_with_readable_names() {
 #[test]
 fn a_computer_without_cameras_has_an_empty_list() {
     assert!(cameras(Path::new("/nonexistent/video4linux")).is_empty());
+}
+
+fn names(answer: &str) -> Vec<(String, String)> {
+    listed_cameras(answer).into_iter().map(|camera| (camera.id, camera.name)).collect()
+}
+
+#[test]
+fn windows_cameras_are_read_from_the_device_list() {
+    let answer = r#"[dshow @ 000001f0] "Integrated Camera" (video)
+[dshow @ 000001f0]   Alternative name "@device_pnp_\\?\usb#vid_04f2"
+[dshow @ 000001f0] "Microphone (Realtek Audio)" (audio)
+[dshow @ 000001f0]   Alternative name "@device_cm_{33D9A762}"
+dummy: Immediate exit requested"#;
+    assert_eq!(names(answer), [("Integrated Camera".to_string(), "Integrated Camera".to_string())]);
+}
+
+#[test]
+fn mac_cameras_are_read_from_the_device_list() {
+    let answer = "[AVFoundation indev @ 0x7f8] AVFoundation video devices:
+[AVFoundation indev @ 0x7f8] [0] FaceTime HD Camera
+[AVFoundation indev @ 0x7f8] [1] Capture screen 0
+[AVFoundation indev @ 0x7f8] AVFoundation audio devices:
+[AVFoundation indev @ 0x7f8] [0] MacBook Pro Microphone
+: Input/output error";
+    assert_eq!(names(answer), [("0".to_string(), "FaceTime HD Camera".to_string())]);
 }
 
 #[test]

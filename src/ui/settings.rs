@@ -325,6 +325,12 @@ fn section(id: &'static str, label: &'static str) -> Stateful<Div> {
     heading(id, 2, label).px(px(12.)).pb(px(6.))
 }
 
+const ENTER_SENDS: &str = if cfg!(target_os = "macos") {
+    "Off: Enter adds a line and Cmd Enter sends."
+} else {
+    "Off: Enter adds a line and Ctrl Enter sends."
+};
+
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let wide = window.viewport_size().width >= px(1120.);
@@ -340,7 +346,7 @@ impl Render for SettingsPage {
             ("Close to tray", "Closing the window keeps Kwebbol running in the tray.", settings.close_to_tray, |s| s.close_to_tray = !s.close_to_tray),
             ("Start minimized at login", "Start Kwebbol in the tray when you log in. Opening it yourself shows the window.", settings.start_minimized, |s| s.start_minimized = !s.start_minimized),
             ("Download photos automatically", "Fetch photos and stickers in the open chat.", settings.auto_download_photos, |s| s.auto_download_photos = !s.auto_download_photos),
-            ("Enter sends", "Off: Enter adds a line and Ctrl Enter sends.", settings.enter_sends, |s| s.enter_sends = !s.enter_sends),
+            ("Enter sends", ENTER_SENDS, settings.enter_sends, |s| s.enter_sends = !s.enter_sends),
             ("Convert smileys", "Turn smileys such as :-) into emoji.", settings.convert_smileys, |s| s.convert_smileys = !s.convert_smileys),
         ];
         let choices = div()
@@ -407,6 +413,7 @@ fn keystroke_label(keys: &str) -> String {
             "ctrl" => "Ctrl".to_string(),
             "shift" => "Shift".to_string(),
             "alt" => "Alt".to_string(),
+            "cmd" if cfg!(target_os = "macos") => "Cmd".to_string(),
             "super" | "cmd" => "Super".to_string(),
             "up" => "↑".to_string(),
             "down" => "↓".to_string(),

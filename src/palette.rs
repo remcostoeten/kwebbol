@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::Tint;
 
+pub const UI_FONT: &str = if cfg!(target_os = "macos") {
+    ".SystemUIFont"
+} else if cfg!(target_os = "windows") {
+    "Segoe UI"
+} else {
+    "Inter"
+};
+
 pub const CANVAS: u32 = 0x080808;
 pub const SHEET: u32 = 0x0e0e0e;
 pub const HOVER: u32 = 0x131313;
@@ -158,7 +166,7 @@ pub fn apply_theme(theme_choice: ColorTheme, cx: &mut App) {
     };
     Theme::change(mode, None, cx);
     let theme = Theme::global_mut(cx);
-    theme.font_family = "Inter".into();
+    theme.font_family = UI_FONT.into();
     theme.font_size = text_px(13.5);
     theme.focus_ring = true;
     theme.shadow = false;

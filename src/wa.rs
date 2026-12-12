@@ -1279,17 +1279,13 @@ async fn send_file(
 
 /**
  * @name media_dir
- * @description Where downloaded media is cached, under XDG_CACHE_HOME.
+ * @description Where downloaded media is cached.
  *
  * @example
  * let file = media_dir().join("photo.jpg");
  */
 pub fn media_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kwebbol/media")
+    crate::folders::cache_folder().join("media")
 }
 
 fn ensure_private_cache_dir(path: &Path) -> std::io::Result<()> {
@@ -1404,7 +1400,7 @@ async fn download(
     ensure_private_cache_dir(&dir).ok()?;
     let stem: String = keys.sha.iter().take(10).map(|b| format!("{b:02x}")).collect();
     let file = match name.filter(|n| !n.is_empty()) {
-        Some(name) => dir.join(format!("{stem}-{}", name.replace('/', "_"))),
+        Some(name) => dir.join(format!("{stem}-{}", crate::files::safe_name(name))),
         None => dir.join(format!("{stem}.{}", extension_for(&keys.mime))),
     };
     let key = crate::security::data_key().ok()?;

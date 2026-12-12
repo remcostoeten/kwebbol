@@ -93,7 +93,7 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
     crate::renamed::move_messages()?;
     let key = crate::security::data_key().map_err(|error| error.to_string())?;
     let db = db::open_secure(path, &key).map_err(|error| error.to_string())?;
-    let cache = crate::renamed::cache_folder();
+    let cache = crate::folders::cache_folder();
     db::follow_media_folder(&db, &crate::renamed::former(&cache), &cache).map_err(|error| error.to_string())?;
     if let Err(error) = remove_expired(&db) {
         eprintln!("could not remove disappearing messages: {error}");
@@ -2485,9 +2485,12 @@ fn opened_files_dir() -> PathBuf {
  */
 pub fn open_path(target: &str) -> Result<(), String> {
     if target.starts_with("https://") || target.starts_with("http://") {
-        return open_externally(target);
+        return crate::programs::open_externally(target);
     }
     let path = Path::new(target);
+    if cfg!(not(target_os = "linux")) && crate::files::runs_code(path) {
+        return Err("This file is a program, so Kwebbol does not start it. Save it first if you trust the sender.".to_string());
+    }
     let unreadable = |error: std::io::Error| format!("Could not open this file: {error}");
     let key = crate::security::data_key().map_err(unreadable)?;
     let bytes = crate::security::read_media_file(path, &key).map_err(unreadable)?;
@@ -2511,7 +2514,7 @@ pub fn open_path(target: &str) -> Result<(), String> {
     }
     let mut output = options.open(&file).map_err(unreadable)?;
     output.write_all(&bytes).map_err(unreadable)?;
-    open_externally(&file)
+    crate::programs::open_externally(&file)
 }
 
 fn quoted(chat: &Chat, reply: Option<MessageId>) -> (Option<QuoteTarget>, Option<Quote>) {
@@ -2541,14 +2544,4 @@ fn quoted(chat: &Chat, reply: Option<MessageId>) -> (Option<QuoteTarget>, Option
         text,
     };
     (Some(target), Some(shown))
-}
-
-fn open_externally(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
-        .arg(target)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not start xdg-open: {error}"))
 }

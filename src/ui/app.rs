@@ -15,7 +15,7 @@ use crate::palette::px;
 use crate::palette::*;
 use crate::settings::{SIDEBAR_NARROWEST, SIDEBAR_RAIL, SIDEBAR_WIDEST, Settings, zoom_step};
 use crate::store::{Link, Store, StoreEvent};
-use crate::tray::{Action, Snapshot, Tray};
+use crate::tray::{Action, Announcement, Snapshot, Tray};
 use crate::ui::about::{About, AboutClosed};
 use crate::ui::call::CallBar;
 use crate::ui::conversation::{Conversation, ForwardMessage};
@@ -30,6 +30,12 @@ actions!(
     [Quit, Hide, Search, Find, NextChat, PreviousChat, Attach, OpenEmoji, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
 );
 
+const ZOOM_IN_KEYS: [&str; 3] = if cfg!(target_os = "macos") {
+    ["cmd-+", "cmd-shift-=", "cmd-shift-+"]
+} else {
+    ["ctrl-+", "ctrl-shift-=", "ctrl-shift-+"]
+};
+const ZOOM_OUT_KEYS: [&str; 2] = if cfg!(target_os = "macos") { ["cmd-_", "cmd-shift-_"] } else { ["ctrl-_", "ctrl-shift-_"] };
 const SIDEBAR_STEP: f32 = 24.;
 const SAVE_AFTER: Duration = Duration::from_millis(400);
 
@@ -107,11 +113,12 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
         ("sidebar", Box::new(ToggleSidebar)),
     ];
     let mut bindings = Vec::new();
-    if settings.shortcut("zoom_in") == "ctrl-=" {
-        bindings.extend(["ctrl-+", "ctrl-shift-=", "ctrl-shift-+"].map(|keys| KeyBinding::new(keys, ZoomIn, None)));
+    let defaults = Settings::default();
+    if settings.shortcut("zoom_in") == defaults.shortcut("zoom_in") {
+        bindings.extend(ZOOM_IN_KEYS.map(|keys| KeyBinding::new(keys, ZoomIn, None)));
     }
-    if settings.shortcut("zoom_out") == "ctrl--" {
-        bindings.extend(["ctrl-_", "ctrl-shift-_"].map(|keys| KeyBinding::new(keys, ZoomOut, None)));
+    if settings.shortcut("zoom_out") == defaults.shortcut("zoom_out") {
+        bindings.extend(ZOOM_OUT_KEYS.map(|keys| KeyBinding::new(keys, ZoomOut, None)));
     }
     for (name, action) in actions {
         let keys = settings.shortcut(name);
@@ -122,6 +129,37 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
     }
     cx.bind_keys(bindings);
     cx.on_action(|_: &Quit, cx| cx.quit());
+}
+
+/**
+ * @name fill_menu_bar
+ * @description Adds the app menu that every Mac app has at the top of the screen.
+ *
+ * @example
+ * fill_menu_bar(cx);
+ */
+#[cfg(target_os = "macos")]
+pub fn fill_menu_bar(cx: &App) {
+    cx.set_menus([Menu::new("Kwebbol").items([
+        MenuItem::action("Changes and Features", OpenAbout),
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::action("Quit Kwebbol", Quit),
+    ])]);
+}
+
+/**
+ * @name show_windows
+ * @description Brings the window back when the Dock icon is clicked.
+ *
+ * @example
+ * app.on_reopen(show_windows);
+ */
+#[cfg(target_os = "macos")]
+pub fn show_windows(cx: &mut App) {
+    for window in cx.windows() {
+        window.update(cx, |_, window, _| window.activate_window()).ok();
+    }
 }
 
 impl Messenger {
@@ -139,7 +177,6 @@ impl Messenger {
             unread: store.read(cx).unread_chats(),
             notifications: settings.notifications,
         };
-        #[cfg(target_os = "linux")]
         {
             let actions = actions.clone();
             let program = crate::running::Launch::current().program;
@@ -148,9 +185,10 @@ impl Messenger {
             });
         }
         let hidden = crate::autostart::launched_at_login();
-        let tray = hidden
+        let tray = (hidden || cfg!(not(target_os = "linux")))
             .then(|| crate::tray::start(tray_snapshot.clone(), actions.clone()))
             .flatten();
+        #[cfg(target_os = "linux")]
         if !hidden {
             let (snapshot, actions) = (tray_snapshot.clone(), actions.clone());
             cx.spawn(async move |this, cx| {
@@ -214,7 +252,7 @@ impl Messenger {
             }
             !keep_running
         });
-        if tray.is_some() {
+        if hidden && tray.is_some() {
             window.minimize_window();
         }
         conversation.update(cx, |conversation, cx| conversation.focus_composer(window, cx));
@@ -329,13 +367,13 @@ impl Messenger {
         let notices = match event {
             StoreEvent::Incoming(notices) => notices,
             StoreEvent::Ringing(notice) => {
-                crate::tray::notify(
-                    notice.title.clone(),
-                    notice.body.clone(),
-                    notice.chat.to_string(),
-                    Some("phone-incoming-call"),
-                    self.actions.clone(),
-                );
+                let announcement = Announcement {
+                    title: notice.title.clone(),
+                    body: notice.body.clone(),
+                    chat: notice.chat.to_string(),
+                    ringing: true,
+                };
+                crate::tray::announce(announcement, self.actions.clone(), cx);
                 return;
             }
         };
@@ -349,7 +387,13 @@ impl Messenger {
             } else {
                 "New message".to_string()
             };
-            crate::tray::notify(notice.title.clone(), body, notice.chat.to_string(), None, self.actions.clone());
+            let announcement = Announcement {
+                title: notice.title.clone(),
+                body,
+                chat: notice.chat.to_string(),
+                ringing: false,
+            };
+            crate::tray::announce(announcement, self.actions.clone(), cx);
         }
     }
 
@@ -600,7 +644,7 @@ impl Messenger {
         }
 
         if key == "enter"
-            && modifiers.control
+            && modifiers.secondary(cx)
             && !self.store.read(cx).settings().enter_sends
             && self.conversation.read(cx).composer_focused(window, cx)
         {
@@ -961,7 +1005,7 @@ impl Render for Messenger {
             .flex_col()
             .bg(themed_rgb(CANVAS))
             .text_color(themed_rgb(PRIMARY))
-            .font_family("Inter")
+            .font_family(UI_FONT)
             .text_size(text_px(13.5))
             .line_height(text_px(19.5))
             .capture_key_down(cx.listener(Self::on_key))

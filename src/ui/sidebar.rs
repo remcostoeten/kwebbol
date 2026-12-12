@@ -12,6 +12,7 @@ use crate::db::FoundMessage;
 use crate::model::{Chat, ChatId, Filter, Timestamp, local_time, today};
 use crate::palette::px;
 use crate::palette::*;
+use crate::settings::MAIN_KEY;
 use crate::store::{Link, Store};
 use gpui_empty_states::{EmptyState, EmptyStateAction, Illustration};
 
@@ -528,7 +529,7 @@ impl Render for Sidebar {
                             .min_w(px(0.))
                             .child(Input::new(&self.search).appearance(false).text_size(text_px(13.5))),
                     )
-                    .child(kbd("Ctrl K")),
+                    .child(kbd(format!("{MAIN_KEY} K"))),
             )
             .child(
                 div()
