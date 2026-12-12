@@ -53,6 +53,8 @@ const BUBBLE_TIGHT: f32 = 5.;
 const EDIT_WINDOW_MINUTES: i64 = 15;
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
 const TYPING_IDLE: Duration = Duration::from_secs(5);
+const ACTION_SIZE: f32 = 26.;
+const ACTION_GAP: f32 = 2.;
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 const PHOTO_MAX_W: f32 = 300.;
 const PHOTO_MAX_H: f32 = 320.;
@@ -144,6 +146,9 @@ pub struct Conversation {
     menu_closed: Option<(Menu, Instant)>,
     picker: Option<(Entity<EmojiPicker>, Subscription)>,
     reacting: Option<MessageId>,
+    hovered: Option<MessageId>,
+    focused_message: Option<MessageId>,
+    message_focus: HashMap<MessageId, FocusHandle>,
     flash: Option<MessageId>,
     find_open: bool,
     matches: Vec<String>,
@@ -213,6 +218,7 @@ impl Conversation {
                 }
             }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+            cx.observe_keystrokes(|this, _, window, cx| this.follow_focus(window, cx)),
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
@@ -266,6 +272,9 @@ impl Conversation {
             menu_closed: None,
             picker: None,
             reacting: None,
+            hovered: None,
+            focused_message: None,
+            message_focus: HashMap::new(),
             flash: None,
             find_open: false,
             matches: Vec::new(),
@@ -359,6 +368,9 @@ impl Conversation {
         self.compose = None;
         self.confirm_delete = None;
         self.copied = None;
+        self.hovered = None;
+        self.focused_message = None;
+        self.message_focus.clear();
         self.lightbox = None;
         self.keep_recording(previous, cx);
         self.stop_playback(cx);
@@ -1209,6 +1221,17 @@ impl Conversation {
                 .child(day_separator(date))
                 .into_any_element(),
             Some(ThreadRow::Turn { start, end, .. }) => {
+                let ids: Vec<MessageId> = self
+                    .store
+                    .read(cx)
+                    .current()
+                    .map(|chat| chat.messages.iter().take(end).skip(start).map(|m| m.id).collect())
+                    .unwrap_or_default();
+                for id in ids {
+                    self.message_focus
+                        .entry(id)
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0));
+                }
                 let store = self.store.read(cx);
                 let Some(chat) = store.current() else {
                     return div().into_any_element();
@@ -1484,7 +1507,27 @@ impl Conversation {
         let group = SharedString::from(format!("msg-{id}"));
         let has_actions = !message.revoked && (message.wire_id.is_some() || !message.text.is_empty());
         let picker_open = self.react_menu == Some(id);
-        let actions = has_actions.then(|| self.hover_actions(&message, group.clone(), picker_open, cx).into_any_element());
+        let set = ActionSet::of(&message);
+        let active = picker_open
+            || self.hovered == Some(id)
+            || self.focused_message == Some(id)
+            || self.confirm_delete == Some(id)
+            || self.copied == Some(id);
+        let actions = has_actions.then(|| {
+            if active {
+                self.hover_actions(&message, set, group.clone(), picker_open, cx).into_any_element()
+            } else {
+                div().flex_none().w(px(set.width())).h(px(ACTION_SIZE)).into_any_element()
+            }
+        });
+        let focus = self.message_focus.get(&id).cloned();
+        let summary = if message.revoked {
+            SharedString::from("This message was deleted")
+        } else if message.text.is_empty() {
+            message.media.summary().unwrap_or_default()
+        } else {
+            message.text.clone()
+        };
         let mut line: Vec<AnyElement> = Vec::with_capacity(2);
         line.push(bubble.into_any_element());
         if let Some(actions) = actions {
@@ -1532,7 +1575,22 @@ impl Conversation {
         });
 
         div()
+            .id(SharedString::from(format!("message-{id}")))
             .group(group)
+            .role(Role::ListItem)
+            .aria_label(format!("{}: {summary}", message.sender.label()))
+            .when_some(focus, |el, focus| el.track_focus(&focus))
+            .rounded(px(BUBBLE_TIGHT))
+            .focus_visible(|style| style.bg(themed_rgb(ACTIVE)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered && this.hovered != Some(id) {
+                    this.hovered = Some(id);
+                    this.redraw_thread(cx);
+                } else if !*hovered && this.hovered == Some(id) {
+                    this.hovered = None;
+                    this.redraw_thread(cx);
+                }
+            }))
             .relative()
             .flex()
             .flex_col()
@@ -1609,20 +1667,14 @@ impl Conversation {
     fn hover_actions(
         &self,
         message: &Message,
+        set: ActionSet,
         group: SharedString,
         pinned: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = message.id;
-        let sent = message.wire_id.is_some();
-        let mine = sent && message.sender.is_me();
-        let copyable = !message.text.is_empty();
+        let ActionSet { sent, mine, copyable, forwardable, editable } = set;
         let copied = self.copied == Some(id);
-        let forwardable = message.can_forward();
-        let editable = mine
-            && message.media.icon().is_none()
-            && !message.text.is_empty()
-            && (crate::model::now() - message.sent_at).num_minutes() < EDIT_WINDOW_MINUTES;
         let confirming = self.confirm_delete == Some(id);
         let button = |name: &'static str, glyph: &'static str| {
             let label = match name {
@@ -1636,7 +1688,7 @@ impl Conversation {
             };
             pressable(div().id(SharedString::from(format!("{name}-{id}"))), Role::Button, label)
                 .focus_visible(|style| style.opacity(1.).bg(themed_rgb(FOCUS)))
-                .size(px(26.))
+                .size(px(ACTION_SIZE))
                 .flex_none()
                 .rounded(px(7.))
                 .flex()
@@ -1649,7 +1701,7 @@ impl Conversation {
         div()
             .flex()
             .flex_none()
-            .gap(px(2.))
+            .gap(px(ACTION_GAP))
             .when(!pinned && !confirming && !copied, |el| el.opacity(0.))
             .group_hover(group, |style| style.opacity(1.))
             .when(sent, |el| {
@@ -1705,6 +1757,28 @@ impl Conversation {
                     }))
                 })
             })
+    }
+
+    fn follow_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx).and_then(|focused| {
+            self.message_focus
+                .iter()
+                .find(|(_, handle)| **handle == focused)
+                .map(|(id, _)| *id)
+                .or_else(|| {
+                    self.focused_message.filter(|id| {
+                        self.message_focus.get(id).is_some_and(|handle| handle.contains_focused(window, cx))
+                    })
+                })
+        });
+        if focused != self.focused_message {
+            self.focused_message = focused;
+            self.redraw_thread(cx);
+        }
+    }
+
+    fn redraw_thread(&self, cx: &mut Context<Self>) {
+        self.pane.update(cx, |_, cx| cx.notify());
     }
 
     fn copy_text(&mut self, id: MessageId, text: SharedString, cx: &mut Context<Self>) {
@@ -2951,6 +3025,40 @@ fn day_separator(date: NaiveDate) -> impl IntoElement {
             .text_color(themed_rgb(SECONDARY))
             .child(label),
     )
+}
+
+#[derive(Clone, Copy)]
+struct ActionSet {
+    sent: bool,
+    mine: bool,
+    copyable: bool,
+    forwardable: bool,
+    editable: bool,
+}
+
+impl ActionSet {
+    fn of(message: &Message) -> Self {
+        let sent = message.wire_id.is_some();
+        let mine = sent && message.sender.is_me();
+        Self {
+            sent,
+            mine,
+            copyable: !message.text.is_empty(),
+            forwardable: message.can_forward(),
+            editable: mine
+                && message.media.icon().is_none()
+                && !message.text.is_empty()
+                && (crate::model::now() - message.sent_at).num_minutes() < EDIT_WINDOW_MINUTES,
+        }
+    }
+
+    fn width(self) -> f32 {
+        let count = [self.sent, self.sent, self.copyable, self.forwardable, self.editable, self.mine]
+            .into_iter()
+            .filter(|shown| *shown)
+            .count() as f32;
+        count * ACTION_SIZE + (count - 1.).max(0.) * ACTION_GAP
+    }
 }
 
 struct Position {
