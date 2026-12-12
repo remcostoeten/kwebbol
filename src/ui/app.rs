@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::component::{FocusTrapElement, TitleBar, window_paddings};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 
-use crate::model::Filter;
+use crate::model::{Filter, MessageId};
 use crate::palette::px;
 use crate::palette::*;
 use crate::settings::{SIDEBAR_NARROWEST, SIDEBAR_RAIL, SIDEBAR_WIDEST, Settings, zoom_step};
@@ -18,7 +18,8 @@ use crate::store::{Link, Store, StoreEvent};
 use crate::tray::{Action, Snapshot, Tray};
 use crate::ui::about::{About, AboutClosed};
 use crate::ui::call::CallBar;
-use crate::ui::conversation::Conversation;
+use crate::ui::conversation::{Conversation, ForwardMessage};
+use crate::ui::forward::{ForwardClosed, ForwardSheet};
 use crate::ui::parts::{text_button, window_button};
 use crate::ui::settings::{SettingsEvent, SettingsPage};
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
@@ -60,6 +61,7 @@ pub struct Messenger {
     conversation: Entity<Conversation>,
     call_bar: Entity<CallBar>,
     status: Option<(Entity<StatusComposer>, Subscription)>,
+    forward: Option<(Entity<ForwardSheet>, Subscription)>,
     page: Option<(Page, Subscription)>,
     saving: Option<Task<()>>,
     qr: Option<(SharedString, Arc<Image>)>,
@@ -169,6 +171,9 @@ impl Messenger {
         let subscriptions = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.subscribe_in(&store, window, Self::on_store),
+            cx.subscribe_in(&conversation, window, |this, _, event: &ForwardMessage, window, cx| {
+                this.open_forward(event.0, window, cx);
+            }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
@@ -219,6 +224,7 @@ impl Messenger {
             conversation,
             call_bar,
             status: None,
+            forward: None,
             page: None,
             saving: None,
             qr: None,
@@ -512,6 +518,21 @@ impl Messenger {
         cx.notify();
     }
 
+    fn open_forward(&mut self, message: MessageId, window: &mut Window, cx: &mut Context<Self>) {
+        let sheet = cx.new(|cx| ForwardSheet::new(self.store.clone(), message, window, cx));
+        let closed = cx.subscribe_in(&sheet, window, |this, _, _: &ForwardClosed, window, cx| {
+            this.close_forward(window, cx);
+        });
+        self.forward = Some((sheet, closed));
+        cx.notify();
+    }
+
+    fn close_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forward = None;
+        self.conversation.update(cx, |c, cx| c.focus_composer(window, cx));
+        cx.notify();
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.read(cx).settings().sidebar_collapsed {
             self.change_sidebar(|settings| settings.sidebar_collapsed = false, cx);
@@ -612,6 +633,10 @@ impl Messenger {
         cx.stop_propagation();
         if self.status.is_some() {
             self.close_status(window, cx);
+            return;
+        }
+        if self.forward.is_some() {
+            self.close_forward(window, cx);
             return;
         }
         if self.new_chat.take().is_some() {
@@ -1031,6 +1056,9 @@ impl Render for Messenger {
         .when(self.new_chat.is_some(), |el| el.child(self.render_new_chat(cx)))
         .when_some(self.status.as_ref().map(|(composer, _)| composer.clone()), |el, composer| {
             el.child(deferred(composer).with_priority(3))
+        })
+        .when_some(self.forward.as_ref().map(|(sheet, _)| sheet.clone()), |el, sheet| {
+            el.child(deferred(sheet).with_priority(3))
         })
         .child(self.call_bar.clone())
         .child(

@@ -50,7 +50,21 @@ struct SentFile {
     video: Option<VideoPreview>,
 }
 
+pub struct ForwardFile {
+    pub path: Option<String>,
+    pub name: Option<String>,
+    pub voice: Option<VoiceNote>,
+}
+
 pub enum Command {
+    Forward {
+        chat: String,
+        from: String,
+        wire_id: String,
+        text: String,
+        file: Option<ForwardFile>,
+        local: MessageId,
+    },
     Send {
         chat: String,
         text: String,
@@ -406,39 +420,74 @@ async fn serve_commands(
                     .ok();
             }
             Command::SendFile { chat, path, voice, caption, quote, local } => {
-                let sent_at = chrono::Local::now().timestamp();
                 let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
                 let context = quote.as_ref().map(|quote| quote_context(quote, &me));
-                let sent = send_file(&client, &chat, &path, voice, &caption, context).await;
-                let wire_id = sent.as_ref().map(|file| file.id.clone());
-                if let Some(SentFile { id, media, keys, video }) = sent {
-                    let attachment = Attachment {
-                        width: video.as_ref().map_or(0, |video| video.width),
-                        height: video.as_ref().map_or(0, |video| video.height),
-                        thumb: None,
-                        path: Some(path.clone().into()),
-                        transfer: Transfer::Idle,
+                let stored = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
+                let outgoing_file = OutgoingFile { path, name: None, voice, caption, context, quote: stored };
+                deliver_file(&client, &state, &inbound, chat, outgoing_file, local).await;
+            }
+            Command::Forward { chat, from, wire_id, text, file, local } => {
+                let Some(file) = file else {
+                    let sent_at = chrono::Local::now().timestamp();
+                    let mut extended = wa::message::ExtendedTextMessage::default();
+                    extended.text = Some(text.clone());
+                    extended.context_info = MessageField::some(forwarded_context());
+                    let mut message = wa::Message::default();
+                    message.extended_text_message = MessageField::some(extended);
+                    let result = match chat.parse::<Jid>() {
+                        Ok(jid) => client
+                            .send_message(jid, message)
+                            .await
+                            .map_err(|error| eprintln!("forward failed: {error}"))
+                            .ok(),
+                        Err(_) => None,
                     };
-                    let mut message = outgoing(&id, sent_at, caption.into(), media.clone(), Some(attachment));
-                    message.quote = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
-                    let thumb = video.as_ref().map(|video| video.frame.clone());
-                    if let Err(error) = record_sent(&state, &chat, message, Some(keys), thumb, sent_at) {
-                        inbound.send(Inbound::Error(format!("File sent but could not be saved locally: {error}"))).await.ok();
+                    let sent = result.map(|sent| sent.message_id.to_string());
+                    if let Some(id) = &sent {
+                        let message = outgoing(id, sent_at, text.into(), Media::None, None);
+                        if let Err(error) = record_sent(&state, &chat, message, None, None, sent_at) {
+                            inbound.send(Inbound::Error(format!("Message sent but could not be saved locally: {error}"))).await.ok();
+                        }
                     }
                     inbound
-                        .send(Inbound::FileSent {
-                            chat: chat.clone(),
-                            local,
-                            media,
-                            video,
-                        })
+                        .send(Inbound::SendResult { chat, local, wire_id: sent, sent_at })
+                        .await
+                        .ok();
+                    continue;
+                };
+                let path = match file.path {
+                    Some(path) => Some(path),
+                    None => {
+                        let path = download(&client, &state, &from, &wire_id, file.name.as_deref()).await;
+                        inbound
+                            .send(Inbound::Downloaded { chat: from, wire_id, path: path.clone() })
+                            .await
+                            .ok();
+                        path
+                    }
+                };
+                let Some(path) = path else {
+                    let sent_at = chrono::Local::now().timestamp();
+                    inbound
+                        .send(Inbound::SendResult { chat, local, wire_id: None, sent_at })
+                        .await
+                        .ok();
+                    continue;
+                };
+                let outgoing_file = OutgoingFile {
+                    path: path.clone(),
+                    name: file.name,
+                    voice: file.voice,
+                    caption: text,
+                    context: Some(forwarded_context()),
+                    quote: None,
+                };
+                if let Some(id) = deliver_file(&client, &state, &inbound, chat.clone(), outgoing_file, local).await {
+                    inbound
+                        .send(Inbound::Downloaded { chat, wire_id: id, path: Some(path) })
                         .await
                         .ok();
                 }
-                inbound
-                    .send(Inbound::SendResult { chat, local, wire_id, sent_at })
-                    .await
-                    .ok();
             }
             Command::Download { chat, wire_id, name } => {
                 let client = client.clone();
@@ -657,6 +706,65 @@ async fn post_status(client: &Arc<Client>, text: &str, recipients: &[String]) ->
         .await
         .map(|_| people.len())
         .map_err(|error| error.to_string())
+}
+
+struct OutgoingFile {
+    path: String,
+    name: Option<String>,
+    voice: Option<VoiceNote>,
+    caption: String,
+    context: Option<wa::ContextInfo>,
+    quote: Option<Quote>,
+}
+
+async fn deliver_file(
+    client: &Arc<Client>,
+    state: &Shared,
+    inbound: &ChannelSender<Inbound>,
+    chat: String,
+    file: OutgoingFile,
+    local: MessageId,
+) -> Option<String> {
+    let OutgoingFile { path, name, voice, caption, context, quote } = file;
+    let sent_at = chrono::Local::now().timestamp();
+    let sent = send_file(client, &chat, &path, name.as_deref(), voice, &caption, context).await;
+    let wire_id = sent.as_ref().map(|file| file.id.clone());
+    if let Some(SentFile { id, media, keys, video }) = sent {
+        let attachment = Attachment {
+            width: video.as_ref().map_or(0, |video| video.width),
+            height: video.as_ref().map_or(0, |video| video.height),
+            thumb: None,
+            path: Some(path.clone().into()),
+            transfer: Transfer::Idle,
+        };
+        let mut message = outgoing(&id, sent_at, caption.into(), media.clone(), Some(attachment));
+        message.quote = quote;
+        let thumb = video.as_ref().map(|video| video.frame.clone());
+        if let Err(error) = record_sent(state, &chat, message, Some(keys), thumb, sent_at) {
+            inbound.send(Inbound::Error(format!("File sent but could not be saved locally: {error}"))).await.ok();
+        }
+        inbound
+            .send(Inbound::FileSent {
+                chat: chat.clone(),
+                local,
+                media,
+                video,
+            })
+            .await
+            .ok();
+    }
+    inbound
+        .send(Inbound::SendResult { chat, local, wire_id: wire_id.clone(), sent_at })
+        .await
+        .ok();
+    wire_id
+}
+
+fn forwarded_context() -> wa::ContextInfo {
+    let mut context = wa::ContextInfo::default();
+    context.is_forwarded = Some(true);
+    context.forwarding_score = Some(1);
+    context
 }
 
 fn reply_message(text: &str, quote: Option<&QuoteTarget>, me: &str) -> wa::Message {
@@ -892,6 +1000,7 @@ async fn send_file(
     client: &Arc<Client>,
     chat: &str,
     path: &str,
+    shown_name: Option<&str>,
     voice: Option<VoiceNote>,
     caption: &str,
     context: Option<wa::ContextInfo>,
@@ -944,9 +1053,10 @@ async fn send_file(
     let caption = (!caption.is_empty()).then(|| caption.to_string());
     let context = context.map(MessageField::some).unwrap_or_default();
     let mut message = wa::Message::default();
-    let name = file
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
+    let name = shown_name
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| file.file_name().map(|n| n.to_string_lossy().to_string()))
         .unwrap_or_else(|| "File".to_string());
     let media = match (kind, &video) {
         ("audio", _) => {

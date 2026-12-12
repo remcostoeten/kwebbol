@@ -224,6 +224,26 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
 }
 
+impl Message {
+    /**
+     * @name can_forward
+     * @description Whether a message can be forwarded: it was sent, is not deleted, and holds text, a photo, a video, a file or a voice note.
+     *
+     * @example
+     * let forward = message.can_forward().then(|| forward_button(message.id));
+     */
+    pub fn can_forward(&self) -> bool {
+        if self.wire_id.is_none() || self.revoked {
+            return false;
+        }
+        match self.media {
+            Media::None => !self.text.is_empty(),
+            Media::Photo | Media::Video { .. } | Media::File(_) | Media::Voice(_) => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Chat {
     pub id: ChatId,

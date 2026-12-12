@@ -4,6 +4,7 @@ pub mod call;
 pub mod conversation;
 pub mod devices;
 pub mod emoji;
+pub mod forward;
 pub mod page;
 pub mod parts;
 pub mod recorder;

@@ -63,6 +63,8 @@ const LIGHTBOX_QUIET: u32 = 0xb4b4b4;
 
 type OpenRecorder = (Entity<Recorder>, Subscription);
 
+pub struct ForwardMessage(pub MessageId);
+
 struct Completion {
     range: Range<usize>,
     matches: Vec<&'static Emoji>,
@@ -174,6 +176,8 @@ enum Compose {
         id: MessageId,
     },
 }
+
+impl EventEmitter<ForwardMessage> for Conversation {}
 
 impl Conversation {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -1515,6 +1519,7 @@ impl Conversation {
         let mine = sent && message.sender.is_me();
         let copyable = !message.text.is_empty();
         let copied = self.copied == Some(id);
+        let forwardable = message.can_forward();
         let editable = mine
             && message.media.icon().is_none()
             && !message.text.is_empty()
@@ -1526,6 +1531,7 @@ impl Conversation {
                 "react" => "React",
                 "copy" if copied => "Copied",
                 "copy" => "Copy text",
+                "forward" => "Forward",
                 "edit" => "Edit message",
                 _ => "Delete message",
             };
@@ -1560,6 +1566,11 @@ impl Conversation {
                 let text = message.text.clone();
                 el.child(button("copy", if copied { "one" } else { "copy" }).on_click(cx.listener(move |this, _, _, cx| {
                     this.copy_text(id, text.clone(), cx)
+                })))
+            })
+            .when(forwardable, |el| {
+                el.child(button("forward", "forward").on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(ForwardMessage(id));
                 })))
             })
             .when(editable, |el| {
