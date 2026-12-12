@@ -170,6 +170,8 @@ pub struct Store {
     history_requested: HashSet<ChatId>,
     history_exhausted: HashSet<ChatId>,
     newer_exhausted: HashSet<ChatId>,
+    window_active: bool,
+    read_held: bool,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -245,6 +247,8 @@ impl Store {
             history_requested: Default::default(),
             history_exhausted: Default::default(),
             newer_exhausted: Default::default(),
+            window_active: true,
+            read_held: false,
         };
         store.open_database(cx);
         store
@@ -1449,12 +1453,38 @@ impl Store {
         self.drafts.remove(id).unwrap_or_default()
     }
 
-    fn mark_read(&mut self, id: &str) {
-        let Some(chat) = self.chat_mut(id) else {
+    /**
+     * @name set_window_active
+     * @description Tells the store whether the window has the focus. While it does not, messages in the open chat stay unread; once it does again, they are marked as read.
+     *
+     * @example
+     * store.set_window_active(window.is_window_active(), cx);
+     */
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active == active {
             return;
+        }
+        self.window_active = active;
+        if active
+            && std::mem::take(&mut self.read_held)
+            && let Some(id) = self.current.clone()
+            && self.mark_read(&id)
+        {
+            self.touch(Touched::LIST, cx);
+        }
+    }
+
+    fn mark_read(&mut self, id: &str) -> bool {
+        let window_active = self.window_active;
+        let Some(chat) = self.chat_mut(id) else {
+            return false;
         };
         if chat.unread == 0 {
-            return;
+            return false;
+        }
+        if !window_active {
+            self.read_held = true;
+            return false;
         }
         let unread = chat.unread as usize;
         let items: Vec<(String, Option<String>)> = chat
@@ -1484,6 +1514,7 @@ impl Store {
                 db::set_flags(&db, &id, flags.0, flags.1, 0).ok();
             });
         }
+        true
     }
 
     fn persist_flags(&mut self, id: &str, cx: &mut Context<Self>) {
