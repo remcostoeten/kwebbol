@@ -1,0 +1,1246 @@
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui_kit::SharedString;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+
+use std::collections::HashMap;
+
+use whatsapp_rust::wacore::poll::compute_option_hash;
+
+use crate::model::{
+    Attachment, Chat, Delivery, FileInfo, LinkPreview, Media, Message, PollInfo, PollOption, Quote,
+    Reaction, Sender, Transfer, VoiceNote, initials, local_time, phone_label, thumbnail, tint_for,
+    unix_seconds,
+};
+
+const SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chats (
+    jid TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    is_group INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    muted INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 0,
+    last_ts INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS messages (
+    chat TEXT NOT NULL,
+    wire_id TEXT NOT NULL,
+    sender TEXT NOT NULL DEFAULT '',
+    sender_name TEXT NOT NULL DEFAULT '',
+    from_me INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    media TEXT NOT NULL DEFAULT '',
+    media_meta TEXT NOT NULL DEFAULT '',
+    quote_id TEXT,
+    quote_sender TEXT,
+    quote_text TEXT,
+    link_title TEXT,
+    link_desc TEXT,
+    link_domain TEXT,
+    delivery INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (chat, wire_id)
+);
+CREATE INDEX IF NOT EXISTS messages_by_time ON messages (chat, ts);
+CREATE TABLE IF NOT EXISTS names (jid TEXT PRIMARY KEY, name TEXT NOT NULL, rank INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS aliases (lid TEXT PRIMARY KEY, pn TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reactions (
+    chat TEXT NOT NULL, target TEXT NOT NULL, sender TEXT NOT NULL, emoji TEXT NOT NULL,
+    PRIMARY KEY (chat, target, sender)
+);
+CREATE TABLE IF NOT EXISTS polls (
+    chat TEXT NOT NULL, wire_id TEXT NOT NULL, question TEXT NOT NULL, options TEXT NOT NULL,
+    selectable INTEGER NOT NULL DEFAULT 1, secret BLOB, creator TEXT NOT NULL,
+    PRIMARY KEY (chat, wire_id)
+);
+CREATE TABLE IF NOT EXISTS poll_votes (
+    chat TEXT NOT NULL, poll_id TEXT NOT NULL, voter TEXT NOT NULL, hashes BLOB NOT NULL,
+    PRIMARY KEY (chat, poll_id, voter)
+);
+";
+
+const MIGRATIONS: [&str; 16] = [
+    "ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE chats ADD COLUMN avatar TEXT",
+    "ALTER TABLE chats ADD COLUMN avatar_checked INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE messages ADD COLUMN dl_path TEXT",
+    "ALTER TABLE messages ADD COLUMN dl_key BLOB",
+    "ALTER TABLE messages ADD COLUMN dl_sha BLOB",
+    "ALTER TABLE messages ADD COLUMN dl_enc BLOB",
+    "ALTER TABLE messages ADD COLUMN dl_len INTEGER",
+    "ALTER TABLE messages ADD COLUMN dl_kind TEXT",
+    "ALTER TABLE messages ADD COLUMN mime TEXT",
+    "ALTER TABLE messages ADD COLUMN width INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE messages ADD COLUMN height INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE messages ADD COLUMN thumb BLOB",
+    "ALTER TABLE messages ADD COLUMN local_path TEXT",
+    "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE messages ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+];
+
+pub const THREAD_LIMIT: i64 = 400;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NameRank {
+    PushName = 1,
+    Contact = 2,
+}
+
+pub struct ChatPatch {
+    pub jid: String,
+    pub name: Option<String>,
+    pub group: bool,
+    pub pinned: Option<bool>,
+    pub muted: Option<bool>,
+    pub unread: Option<u32>,
+    pub last_ts: Option<i64>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Clone)]
+pub struct MediaKeys {
+    pub direct_path: String,
+    pub media_key: Vec<u8>,
+    pub sha: Vec<u8>,
+    pub enc: Option<Vec<u8>>,
+    pub len: u64,
+    pub kind: String,
+    pub mime: String,
+}
+
+pub struct StoredMessage {
+    pub chat: String,
+    pub sender_name: String,
+    pub message: Message,
+    pub keys: Option<MediaKeys>,
+    pub thumb: Option<Vec<u8>>,
+}
+
+/**
+ * @name data_dir
+ * @description The folder holding the session and message databases, under XDG_DATA_HOME.
+ *
+ * @example
+ * let path = data_dir().join("messages.db");
+ */
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("kwebbel")
+}
+
+/**
+ * @name open
+ * @description Opens the message database, creating the folder and schema when missing.
+ *
+ * @example
+ * let db = open(&data_dir().join("messages.db"))?;
+ */
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    prepare_private_path(path)?;
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(SCHEMA)?;
+    for migration in MIGRATIONS {
+        if let Err(error) = db.execute(migration, [])
+            && !error.to_string().contains("duplicate column")
+        {
+            return Err(error);
+        }
+    }
+    secure_sidecars(path)?;
+    Ok(db)
+}
+
+pub fn open_secure(path: &Path, key: &[u8; 32]) -> rusqlite::Result<Connection> {
+    crate::security::protect_database(path, key).map_err(sqlite_open_error)?;
+    let db = crate::security::keyed_connection(path, key)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(SCHEMA)?;
+    for migration in MIGRATIONS {
+        if let Err(error) = db.execute(migration, [])
+            && !error.to_string().contains("duplicate column")
+        {
+            return Err(error);
+        }
+    }
+    secure_sidecars(path)?;
+    Ok(db)
+}
+
+/**
+ * @name open_reader
+ * @description Opens an existing message database for background read operations.
+ *
+ * @example
+ * let db = open_reader(&data_dir().join("messages.db"))?;
+ */
+pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let key = crate::security::data_key().map_err(sqlite_open_error)?;
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.execute_batch(&format!("PRAGMA key = \"{}\";", crate::security::sqlcipher_key(&key)))?;
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
+}
+
+fn prepare_private_path(path: &Path) -> rusqlite::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(sqlite_open_error)?;
+        set_private_permissions(parent, true).map_err(sqlite_open_error)?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(sqlite_open_error)?;
+    set_private_permissions(path, false).map_err(sqlite_open_error)
+}
+
+fn secure_sidecars(path: &Path) -> rusqlite::Result<()> {
+    set_private_permissions(path, false).map_err(sqlite_open_error)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        if sidecar.exists() {
+            set_private_permissions(&sidecar, false).map_err(sqlite_open_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn set_private_permissions(path: &Path, directory: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            path,
+            fs::Permissions::from_mode(if directory { 0o700 } else { 0o600 }),
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, directory);
+    }
+    Ok(())
+}
+
+fn sqlite_open_error(error: std::io::Error) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+        Some(error.to_string()),
+    )
+}
+
+pub fn is_linked(db: &Connection) -> bool {
+    meta(db, "linked").as_deref() == Some("1")
+}
+
+pub fn meta(db: &Connection, key: &str) -> Option<String> {
+    db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn set_meta(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn clear_account(db: &Connection) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(
+        "DELETE FROM messages; DELETE FROM chats; DELETE FROM names; DELETE FROM aliases;
+         DELETE FROM reactions; DELETE FROM polls; DELETE FROM poll_votes; DELETE FROM meta;",
+    )?;
+    tx.commit()
+}
+
+pub fn load_aliases(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut statement = db.prepare("SELECT lid, pn FROM aliases")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+pub fn save_alias(db: &Connection, lid: &str, pn: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO aliases (lid, pn) VALUES (?1, ?2) ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn",
+        params![lid, pn],
+    )?;
+    Ok(())
+}
+
+pub fn save_name(db: &Connection, jid: &str, name: &str, rank: NameRank) -> rusqlite::Result<()> {
+    if name.trim().is_empty() {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO names (jid, name, rank) VALUES (?1, ?2, ?3)
+         ON CONFLICT(jid) DO UPDATE SET name = excluded.name, rank = excluded.rank
+         WHERE excluded.rank >= names.rank",
+        params![jid, name.trim(), rank as i64],
+    )?;
+    Ok(())
+}
+
+pub fn save_chat(db: &Connection, patch: &ChatPatch) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO chats (jid, name, is_group, pinned, muted, unread, last_ts, archived)
+         VALUES (?1, COALESCE(?2, ''), ?3, COALESCE(?4, 0), COALESCE(?5, 0), COALESCE(?6, 0), COALESCE(?7, 0), COALESCE(?8, 0))
+         ON CONFLICT(jid) DO UPDATE SET
+            name = CASE WHEN ?2 IS NOT NULL AND ?2 != '' THEN ?2 ELSE chats.name END,
+            is_group = MAX(chats.is_group, excluded.is_group),
+            pinned = COALESCE(?4, chats.pinned),
+            muted = COALESCE(?5, chats.muted),
+            unread = COALESCE(?6, chats.unread),
+            last_ts = MAX(chats.last_ts, COALESCE(?7, 0)),
+            archived = COALESCE(?8, chats.archived)",
+        params![
+            patch.jid,
+            patch.name,
+            patch.group,
+            patch.pinned,
+            patch.muted,
+            patch.unread,
+            patch.last_ts,
+            patch.archived
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn add_unread(db: &Connection, jid: &str, count: u32) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE chats SET unread = unread + ?2 WHERE jid = ?1",
+        params![jid, count],
+    )?;
+    Ok(())
+}
+
+pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO messages (chat, wire_id, sender, sender_name, from_me, ts, text, media, media_meta,
+                quote_id, quote_sender, quote_text, link_title, link_desc, link_domain, delivery,
+                dl_path, dl_key, dl_sha, dl_enc, dl_len, dl_kind, mime, width, height, thumb, local_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+             ON CONFLICT(chat, wire_id) DO UPDATE SET
+                text = CASE WHEN messages.edited = 1 OR messages.revoked = 1 THEN messages.text ELSE excluded.text END,
+                delivery = MAX(messages.delivery, excluded.delivery),
+                dl_path = COALESCE(messages.dl_path, excluded.dl_path),
+                dl_key = COALESCE(messages.dl_key, excluded.dl_key),
+                dl_sha = COALESCE(messages.dl_sha, excluded.dl_sha),
+                dl_enc = COALESCE(messages.dl_enc, excluded.dl_enc),
+                dl_len = COALESCE(messages.dl_len, excluded.dl_len),
+                dl_kind = COALESCE(messages.dl_kind, excluded.dl_kind),
+                mime = COALESCE(messages.mime, excluded.mime),
+                thumb = COALESCE(messages.thumb, excluded.thumb),
+                local_path = COALESCE(messages.local_path, excluded.local_path)",
+        )?;
+        for stored in messages {
+            let message = &stored.message;
+            let Some(wire_id) = message.wire_id.as_ref() else {
+                continue;
+            };
+            let (media, media_meta) = media_columns(&message.media);
+            let quote = message.quote.as_ref();
+            let link = message.link.as_ref();
+            let keys = stored.keys.as_ref();
+            let attachment = message.attachment.as_ref();
+            insert.execute(params![
+                stored.chat,
+                wire_id.as_ref(),
+                message
+                    .sender_jid
+                    .as_ref()
+                    .map(|jid| jid.to_string())
+                    .unwrap_or_default(),
+                stored.sender_name,
+                message.sender.is_me(),
+                unix_seconds(message.sent_at),
+                message.text.as_ref(),
+                media,
+                media_meta,
+                quote.and_then(|q| q.target.as_ref().map(|t| t.to_string())),
+                quote.map(|q| match &q.sender {
+                    Sender::Me => String::new(),
+                    Sender::Contact(name) => name.to_string(),
+                }),
+                quote.map(|q| q.text.to_string()),
+                link.map(|l| l.title.to_string()),
+                link.map(|l| l.description.to_string()),
+                link.map(|l| l.domain.to_string()),
+                message.delivery.code(),
+                keys.map(|k| k.direct_path.clone()),
+                keys.map(|k| k.media_key.clone()),
+                keys.map(|k| k.sha.clone()),
+                keys.map(|k| k.enc.clone()),
+                keys.map(|k| k.len as i64),
+                keys.map(|k| k.kind.clone()),
+                keys.map(|k| k.mime.clone()),
+                attachment.map(|a| a.width).unwrap_or(0),
+                attachment.map(|a| a.height).unwrap_or(0),
+                stored.thumb.clone(),
+                attachment.and_then(|a| a.path.as_ref().map(|p| p.to_string())),
+            ])?;
+        }
+    }
+    tx.commit()
+}
+
+pub fn set_delivery(
+    db: &Connection,
+    chat: &str,
+    wire_ids: &[String],
+    delivery: Delivery,
+) -> rusqlite::Result<()> {
+    let mut update = db.prepare_cached(
+        "UPDATE messages SET delivery = MAX(delivery, ?3) WHERE chat = ?1 AND wire_id = ?2 AND from_me = 1",
+    )?;
+    for id in wire_ids {
+        update.execute(params![chat, id, delivery.code()])?;
+    }
+    Ok(())
+}
+
+pub fn set_flags(
+    db: &Connection,
+    jid: &str,
+    pinned: bool,
+    muted: bool,
+    unread: u32,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE chats SET pinned = ?2, muted = ?3, unread = ?4 WHERE jid = ?1",
+        params![jid, pinned, muted, unread],
+    )?;
+    Ok(())
+}
+
+fn media_columns(media: &Media) -> (&'static str, String) {
+    match media {
+        Media::None => ("", String::new()),
+        Media::Photo => ("photo", String::new()),
+        Media::Video { seconds } => ("video", seconds.to_string()),
+        Media::Sticker => ("sticker", String::new()),
+        Media::Voice(note) => ("voice", voice_meta(note)),
+        Media::File(file) => ("file", format!("{}\u{1f}{}", file.name, file.meta)),
+        Media::Location { lat, lng } => ("location", format!("{lat},{lng}")),
+        Media::Contact { name, number } => ("contact", format!("{name}\u{1f}{number}")),
+        Media::Poll(poll) => ("poll", poll.question.to_string()),
+    }
+}
+
+fn voice_meta(note: &VoiceNote) -> String {
+    let mut meta = note.seconds.to_string();
+    if !note.waveform.is_empty() {
+        meta.push('\u{1f}');
+        meta.extend(note.waveform.iter().map(|bar| format!("{bar:02x}")));
+    }
+    meta
+}
+
+fn voice_from(meta: &str) -> VoiceNote {
+    let (seconds, bars) = meta.split_once('\u{1f}').unwrap_or((meta, ""));
+    VoiceNote {
+        seconds: seconds.parse().unwrap_or(0),
+        waveform: (0..bars.len() / 2)
+            .filter_map(|ix| u8::from_str_radix(bars.get(ix * 2..ix * 2 + 2)?, 16).ok())
+            .collect(),
+    }
+}
+
+fn media_from(kind: &str, meta: &str) -> Media {
+    match kind {
+        "photo" => Media::Photo,
+        "video" => Media::Video {
+            seconds: meta.parse().unwrap_or(0),
+        },
+        "sticker" => Media::Sticker,
+        "voice" => Media::Voice(voice_from(meta)),
+        "file" => {
+            let (name, detail) = meta.split_once('\u{1f}').unwrap_or((meta, ""));
+            Media::File(FileInfo {
+                name: name.to_string().into(),
+                meta: detail.to_string().into(),
+            })
+        }
+        "location" => {
+            let (lat, lng) = meta.split_once(',').unwrap_or(("0", "0"));
+            Media::Location {
+                lat: lat.parse().unwrap_or(0.),
+                lng: lng.parse().unwrap_or(0.),
+            }
+        }
+        "contact" => {
+            let (name, number) = meta.split_once('\u{1f}').unwrap_or((meta, ""));
+            Media::Contact {
+                name: name.to_string().into(),
+                number: number.to_string().into(),
+            }
+        }
+        "poll" => Media::Poll(PollInfo {
+            question: meta.to_string().into(),
+            options: Vec::new(),
+            multiple: false,
+        }),
+        _ => Media::None,
+    }
+}
+
+const MESSAGE_COLUMNS: &str =
+    "m.wire_id, m.sender, COALESCE(NULLIF(n.name, ''), NULLIF(m.sender_name, ''), ''),
+    m.from_me, m.ts, m.text, m.media, m.media_meta, m.quote_id, m.quote_sender, m.quote_text,
+    m.link_title, m.link_desc, m.link_domain, m.delivery,
+    m.width, m.height, m.thumb, m.local_path, m.edited, m.revoked, m.dl_path IS NOT NULL";
+
+fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    message_from_row_at(row, 0)
+}
+
+fn message_from_row_at(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Message> {
+    let wire_id: String = row.get(offset)?;
+    let sender_jid: String = row.get(offset + 1)?;
+    let sender_name: String = row.get(offset + 2)?;
+    let from_me: bool = row.get(offset + 3)?;
+    let ts: i64 = row.get(offset + 4)?;
+    let text: String = row.get(offset + 5)?;
+    let media: String = row.get(offset + 6)?;
+    let media_meta: String = row.get(offset + 7)?;
+    let quote_id: Option<String> = row.get(offset + 8)?;
+    let quote_sender: Option<String> = row.get(offset + 9)?;
+    let quote_text: Option<String> = row.get(offset + 10)?;
+    let link_title: Option<String> = row.get(offset + 11)?;
+    let link_desc: Option<String> = row.get(offset + 12)?;
+    let link_domain: Option<String> = row.get(offset + 13)?;
+    let delivery: i64 = row.get(offset + 14)?;
+    let width: u32 = row.get(offset + 15)?;
+    let height: u32 = row.get(offset + 16)?;
+    let thumb: Option<Vec<u8>> = row.get(offset + 17)?;
+    let local_path: Option<String> = row.get(offset + 18)?;
+    let edited: bool = row.get(offset + 19)?;
+    let revoked: bool = row.get(offset + 20)?;
+    let downloadable: bool = row.get(offset + 21)?;
+
+    let sender = if from_me {
+        Sender::Me
+    } else if sender_name.is_empty() {
+        Sender::Contact(phone_label(&sender_jid).into())
+    } else {
+        Sender::Contact(sender_name.into())
+    };
+    let quote = quote_text.map(|text| Quote {
+        target: quote_id.map(SharedString::from),
+        sender: match quote_sender.as_deref() {
+            None | Some("") => Sender::Me,
+            Some(name) => Sender::Contact(name.to_string().into()),
+        },
+        text: text.into(),
+    });
+    let link = link_title.map(|title| LinkPreview {
+        title: title.into(),
+        description: link_desc.unwrap_or_default().into(),
+        domain: link_domain.unwrap_or_default().into(),
+    });
+    let attachment = (downloadable || local_path.is_some()).then(|| Attachment {
+        width,
+        height,
+        thumb: thumb.as_deref().and_then(thumbnail),
+        path: local_path
+            .filter(|path| Path::new(path).exists())
+            .map(SharedString::from),
+        transfer: Transfer::Idle,
+    });
+    Ok(Message {
+        id: 0,
+        wire_id: Some(wire_id.into()),
+        sender,
+        sender_jid: (!sender_jid.is_empty()).then(|| sender_jid.into()),
+        sent_at: local_time(ts),
+        text: text.into(),
+        media: media_from(&media, &media_meta),
+        link,
+        quote,
+        delivery: Delivery::from_code(delivery),
+        attachment,
+        edited,
+        revoked,
+        reactions: Vec::new(),
+    })
+}
+
+/**
+ * @name load_chats
+ * @description Every chat with its display name, flags and last message, without the thread.
+ *
+ * @example
+ * let chats = load_chats(&db)?;
+ */
+pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
+    let mut chats_query = db.prepare(&format!(
+        "SELECT c.jid, COALESCE(NULLIF(c.name, ''), chat_names.name, ''), c.is_group, c.pinned,
+                c.muted, c.unread, c.archived, c.avatar, {MESSAGE_COLUMNS}
+             FROM chats c
+             LEFT JOIN names chat_names ON chat_names.jid = c.jid
+             JOIN messages m ON m.rowid = (
+                SELECT latest.rowid FROM messages latest
+                WHERE latest.chat = c.jid ORDER BY latest.ts DESC, latest.rowid DESC LIMIT 1
+             )
+             LEFT JOIN names n ON n.jid = m.sender
+             WHERE c.last_ts > 0"
+    ))?;
+    let rows = chats_query.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+            row.get::<_, bool>(3)?,
+            row.get::<_, bool>(4)?,
+            row.get::<_, u32>(5)?,
+            row.get::<_, bool>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            message_from_row_at(row, 8)?,
+        ))
+    })?;
+    let mut chats = Vec::new();
+    for row in rows {
+        let (jid, name, group, pinned, muted, unread, archived, avatar, preview) = row?;
+        let name = if name.is_empty() {
+            phone_label(&jid)
+        } else {
+            name
+        };
+        let status = if group {
+            "Group".to_string()
+        } else {
+            phone_label(&jid)
+        };
+        chats.push(Chat {
+            initials: initials(&name),
+            tint: tint_for(&jid),
+            id: jid.into(),
+            name: name.into(),
+            group,
+            status: status.into(),
+            pinned,
+            muted,
+            unread,
+            typing: false,
+            archived,
+            avatar: avatar
+                .filter(|path| Path::new(path).exists())
+                .map(SharedString::from),
+            presence: None,
+            preview: Some(preview),
+            messages: Vec::new(),
+            loaded: false,
+        });
+    }
+    Ok(chats)
+}
+
+/**
+ * @name load_thread
+ * @description The most recent messages of one chat, oldest first.
+ *
+ * @example
+ * let messages = load_thread(&db, "31612345678@s.whatsapp.net")?;
+ */
+pub fn load_thread(db: &Connection, jid: &str, limit: i64) -> rusqlite::Result<Vec<Message>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.chat = ?1 ORDER BY m.ts DESC, m.rowid DESC LIMIT ?2"
+    ))?;
+    let rows = query.query_map(params![jid, limit], message_from_row)?;
+    let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    messages.reverse();
+    hydrate_messages(db, jid, &mut messages)?;
+    Ok(messages)
+}
+
+/**
+ * @name load_messages
+ * @description Reloads selected stored messages and their reactions or poll state.
+ *
+ * @example
+ * let messages = load_messages(&db, "31612345678@s.whatsapp.net", &["wire-id".into()])?;
+ */
+pub fn load_messages(
+    db: &Connection,
+    jid: &str,
+    wire_ids: &[String],
+) -> rusqlite::Result<Vec<Message>> {
+    if wire_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.chat = ?1 AND m.wire_id IN ({}) ORDER BY m.ts, m.rowid",
+        placeholders(wire_ids.len())
+    );
+    let mut query = db.prepare(&sql)?;
+    let rows = query.query_map(
+        params_from_iter(std::iter::once(jid).chain(wire_ids.iter().map(String::as_str))),
+        message_from_row,
+    )?;
+    let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    hydrate_messages(db, jid, &mut messages)?;
+    Ok(messages)
+}
+
+/**
+ * @name load_thread_before
+ * @description Loads the messages immediately older than a known message in one chat.
+ *
+ * @example
+ * let messages = load_thread_before(&db, "31612345678@s.whatsapp.net", "wire-id", 400)?;
+ */
+pub fn load_thread_before(
+    db: &Connection,
+    jid: &str,
+    wire_id: &str,
+    limit: i64,
+) -> rusqlite::Result<Vec<Message>> {
+    let anchor = db
+        .query_row(
+            "SELECT ts, rowid FROM messages WHERE chat = ?1 AND wire_id = ?2",
+            params![jid, wire_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((timestamp, rowid)) = anchor else {
+        return Ok(Vec::new());
+    };
+    let mut query = db.prepare_cached(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.chat = ?1 AND (m.ts, m.rowid) < (?2, ?3)
+         ORDER BY m.ts DESC, m.rowid DESC LIMIT ?4"
+    ))?;
+    let rows = query.query_map(params![jid, timestamp, rowid, limit], message_from_row)?;
+    let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    messages.reverse();
+    hydrate_messages(db, jid, &mut messages)?;
+    Ok(messages)
+}
+
+/**
+ * @name load_thread_after
+ * @description Loads the messages immediately newer than a known message in one chat.
+ *
+ * @example
+ * let messages = load_thread_after(&db, "31612345678@s.whatsapp.net", "wire-id", 400)?;
+ */
+pub fn load_thread_after(
+    db: &Connection,
+    jid: &str,
+    wire_id: &str,
+    limit: i64,
+) -> rusqlite::Result<Vec<Message>> {
+    let anchor = db
+        .query_row(
+            "SELECT ts, rowid FROM messages WHERE chat = ?1 AND wire_id = ?2",
+            params![jid, wire_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((timestamp, rowid)) = anchor else {
+        return Ok(Vec::new());
+    };
+    let mut query = db.prepare_cached(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.chat = ?1 AND (m.ts, m.rowid) > (?2, ?3)
+         ORDER BY m.ts, m.rowid LIMIT ?4"
+    ))?;
+    let rows = query.query_map(params![jid, timestamp, rowid, limit], message_from_row)?;
+    let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    hydrate_messages(db, jid, &mut messages)?;
+    Ok(messages)
+}
+
+/**
+ * @name load_thread_around
+ * @description Loads a bounded page around one message in a chat.
+ *
+ * @example
+ * let messages = load_thread_around(&db, "31612345678@s.whatsapp.net", "wire-id", 40, 40)?;
+ */
+pub fn load_thread_around(
+    db: &Connection,
+    jid: &str,
+    wire_id: &str,
+    before: i64,
+    after: i64,
+) -> rusqlite::Result<Vec<Message>> {
+    let anchor = db
+        .query_row(
+            "SELECT ts, rowid FROM messages WHERE chat = ?1 AND wire_id = ?2",
+            params![jid, wire_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((timestamp, rowid)) = anchor else {
+        return Ok(Vec::new());
+    };
+    let mut before_query = db.prepare_cached(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.chat = ?1 AND (m.ts, m.rowid) <= (?2, ?3)
+         ORDER BY m.ts DESC, m.rowid DESC LIMIT ?4"
+    ))?;
+    let older =
+        before_query.query_map(params![jid, timestamp, rowid, before + 1], message_from_row)?;
+    let mut messages = older.collect::<rusqlite::Result<Vec<_>>>()?;
+    messages.reverse();
+    let mut after_query = db.prepare_cached(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.chat = ?1 AND (m.ts, m.rowid) > (?2, ?3)
+         ORDER BY m.ts, m.rowid LIMIT ?4"
+    ))?;
+    let newer = after_query.query_map(params![jid, timestamp, rowid, after], message_from_row)?;
+    messages.extend(newer.collect::<rusqlite::Result<Vec<_>>>()?);
+    hydrate_messages(db, jid, &mut messages)?;
+    Ok(messages)
+}
+
+/**
+ * @name search_messages
+ * @description Searches the full stored text history for one chat, in chronological order.
+ *
+ * @example
+ * let matches = search_messages(&db, "31612345678@s.whatsapp.net", "meeting")?;
+ */
+pub fn search_messages(db: &Connection, jid: &str, query: &str) -> rusqlite::Result<Vec<String>> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = db.prepare_cached(
+        "SELECT wire_id FROM messages WHERE chat = ?1 AND instr(lower(text), lower(?2)) > 0
+         ORDER BY ts, rowid",
+    )?;
+    let rows = statement.query_map(params![jid, query], |row| row.get(0))?;
+    rows.collect()
+}
+
+/**
+ * @name load_contacts
+ * @description Loads saved WhatsApp contact names and their ranking for in-memory searching.
+ *
+ * @example
+ * let contacts = load_contacts(&db)?;
+ */
+pub fn load_contacts(db: &Connection) -> rusqlite::Result<Vec<(String, String, i64)>> {
+    let mut statement =
+        db.prepare("SELECT jid, name, rank FROM names WHERE jid LIKE '%@s.whatsapp.net'")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    rows.collect()
+}
+
+fn hydrate_messages(db: &Connection, chat: &str, messages: &mut [Message]) -> rusqlite::Result<()> {
+    let me = meta(db, "me_jid").unwrap_or_default();
+    attach_reactions(db, chat, &me, messages)?;
+    attach_polls(db, chat, &me, messages)
+}
+
+fn placeholders(count: usize) -> String {
+    (2..=count + 1)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn attach_reactions(
+    db: &Connection,
+    chat: &str,
+    me: &str,
+    messages: &mut [Message],
+) -> rusqlite::Result<()> {
+    let targets: Vec<String> = messages
+        .iter()
+        .filter_map(|message| message.wire_id.as_ref().map(ToString::to_string))
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "SELECT target, emoji, sender FROM reactions
+         WHERE chat = ?1 AND emoji != '' AND target IN ({}) ORDER BY rowid",
+        placeholders(targets.len())
+    );
+    let mut query = db.prepare(&sql)?;
+    let rows = query.query_map(
+        params_from_iter(std::iter::once(chat).chain(targets.iter().map(String::as_str))),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let mut by_target: HashMap<String, Vec<Reaction>> = HashMap::new();
+    for row in rows {
+        let (target, emoji, sender) = row?;
+        let list = by_target.entry(target).or_default();
+        let mine = sender == me || sender == "me";
+        match list.iter_mut().find(|r| r.emoji.as_ref() == emoji) {
+            Some(reaction) => {
+                reaction.count += 1;
+                reaction.mine |= mine;
+            }
+            None => list.push(Reaction {
+                emoji: emoji.into(),
+                count: 1,
+                mine,
+            }),
+        }
+    }
+    for message in messages.iter_mut() {
+        if let Some(wire) = &message.wire_id
+            && let Some(list) = by_target.remove(wire.as_ref())
+        {
+            message.reactions = list;
+        }
+    }
+    Ok(())
+}
+
+fn attach_polls(
+    db: &Connection,
+    chat: &str,
+    me: &str,
+    messages: &mut [Message],
+) -> rusqlite::Result<()> {
+    let ids: Vec<String> = messages
+        .iter()
+        .filter_map(|message| {
+            matches!(&message.media, Media::Poll(_))
+                .then(|| message.wire_id.as_ref().map(ToString::to_string))
+                .flatten()
+        })
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "SELECT wire_id, question, options, selectable FROM polls
+         WHERE chat = ?1 AND wire_id IN ({})",
+        placeholders(ids.len())
+    );
+    let mut query = db.prepare(&sql)?;
+    let rows = query.query_map(
+        params_from_iter(std::iter::once(chat).chain(ids.iter().map(String::as_str))),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u32>(3)?,
+            ))
+        },
+    )?;
+    let polls: Vec<(String, String, String, u32)> = rows.collect::<rusqlite::Result<_>>()?;
+    if polls.is_empty() {
+        return Ok(());
+    }
+    let poll_ids: Vec<&str> = polls.iter().map(|(id, _, _, _)| id.as_str()).collect();
+    let vote_sql = format!(
+        "SELECT poll_id, voter, hashes FROM poll_votes
+         WHERE chat = ?1 AND poll_id IN ({})",
+        placeholders(poll_ids.len())
+    );
+    let mut vote_query = db.prepare(&vote_sql)?;
+    let votes = vote_query.query_map(
+        params_from_iter(std::iter::once(chat).chain(poll_ids.iter().copied())),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        },
+    )?;
+    let mut votes_by_poll = HashMap::<String, Vec<(String, Vec<u8>)>>::new();
+    for vote in votes {
+        let (poll_id, voter, hashes) = vote?;
+        votes_by_poll
+            .entry(poll_id)
+            .or_default()
+            .push((voter, hashes));
+    }
+    let hydrated: HashMap<String, PollInfo> = polls
+        .into_iter()
+        .map(|(id, question, options, selectable)| {
+            let names: Vec<&str> = options
+                .split('\u{1f}')
+                .filter(|option| !option.is_empty())
+                .collect();
+            let hashes: Vec<[u8; 32]> =
+                names.iter().map(|name| compute_option_hash(name)).collect();
+            let mut counts = vec![0u32; names.len()];
+            let mut mine = vec![false; names.len()];
+            for (voter, selected) in votes_by_poll.get(&id).into_iter().flatten() {
+                for chosen in selected.chunks(32) {
+                    if let Some(ix) = hashes.iter().position(|hash| hash.as_slice() == chosen) {
+                        counts[ix] += 1;
+                        if voter == me || voter == "me" {
+                            mine[ix] = true;
+                        }
+                    }
+                }
+            }
+            (
+                id,
+                PollInfo {
+                    question: question.into(),
+                    options: names
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, name)| PollOption {
+                            name: name.to_string().into(),
+                            votes: counts[ix],
+                            mine: mine[ix],
+                        })
+                        .collect(),
+                    multiple: selectable != 1,
+                },
+            )
+        })
+        .collect();
+    for message in messages.iter_mut() {
+        if let Some(wire_id) = message.wire_id.as_ref()
+            && let Some(poll) = hydrated.get(wire_id.as_ref())
+        {
+            message.media = Media::Poll(poll.clone());
+        }
+    }
+    Ok(())
+}
+
+pub fn save_reaction(
+    db: &Connection,
+    chat: &str,
+    target: &str,
+    sender: &str,
+    emoji: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO reactions (chat, target, sender, emoji) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(chat, target, sender) DO UPDATE SET emoji = excluded.emoji",
+        params![chat, target, sender, emoji],
+    )?;
+    Ok(())
+}
+
+pub struct StoredPoll {
+    pub question: String,
+    pub options: Vec<String>,
+    pub selectable: u32,
+    pub secret: Option<Vec<u8>>,
+    pub creator: String,
+}
+
+pub fn save_poll(
+    db: &Connection,
+    chat: &str,
+    wire_id: &str,
+    poll: &StoredPoll,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO polls (chat, wire_id, question, options, selectable, secret, creator)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(chat, wire_id) DO UPDATE SET secret = COALESCE(polls.secret, excluded.secret)",
+        params![
+            chat,
+            wire_id,
+            poll.question,
+            poll.options.join("\u{1f}"),
+            poll.selectable,
+            poll.secret,
+            poll.creator
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn poll(db: &Connection, chat: &str, wire_id: &str) -> Option<StoredPoll> {
+    db.query_row(
+        "SELECT question, options, selectable, secret, creator FROM polls WHERE chat = ?1 AND wire_id = ?2",
+        params![chat, wire_id],
+        |row| {
+            let options: String = row.get(1)?;
+            Ok(StoredPoll {
+                question: row.get(0)?,
+                options: options.split('\u{1f}').filter(|o| !o.is_empty()).map(String::from).collect(),
+                selectable: row.get(2)?,
+                secret: row.get(3)?,
+                creator: row.get(4)?,
+            })
+        },
+    )
+    .ok()
+}
+
+pub fn save_vote(
+    db: &Connection,
+    chat: &str,
+    poll_id: &str,
+    voter: &str,
+    hashes: &[Vec<u8>],
+) -> rusqlite::Result<()> {
+    let joined: Vec<u8> = hashes.iter().flatten().copied().collect();
+    db.execute(
+        "INSERT INTO poll_votes (chat, poll_id, voter, hashes) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(chat, poll_id, voter) DO UPDATE SET hashes = excluded.hashes",
+        params![chat, poll_id, voter, joined],
+    )?;
+    Ok(())
+}
+
+pub fn message_origin(db: &Connection, chat: &str, wire_id: &str) -> Option<(String, bool)> {
+    db.query_row(
+        "SELECT sender, from_me FROM messages WHERE chat = ?1 AND wire_id = ?2",
+        params![chat, wire_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .ok()
+}
+
+pub fn update_direct_path(
+    db: &Connection,
+    chat: &str,
+    wire_id: &str,
+    path: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE messages SET dl_path = ?3, dl_enc = NULL WHERE chat = ?1 AND wire_id = ?2",
+        params![chat, wire_id, path],
+    )?;
+    Ok(())
+}
+
+/**
+ * @name media_keys
+ * @description The CDN location and decryption keys stored for one message's attachment.
+ *
+ * @example
+ * let keys = media_keys(&db, chat, wire_id);
+ */
+pub fn media_keys(db: &Connection, chat: &str, wire_id: &str) -> Option<MediaKeys> {
+    db.query_row(
+        "SELECT dl_path, dl_key, dl_sha, dl_enc, dl_len, dl_kind, COALESCE(mime, '')
+         FROM messages WHERE chat = ?1 AND wire_id = ?2 AND dl_path IS NOT NULL",
+        params![chat, wire_id],
+        |row| {
+            Ok(MediaKeys {
+                direct_path: row.get(0)?,
+                media_key: row.get(1)?,
+                sha: row.get(2)?,
+                enc: row.get(3)?,
+                len: row.get::<_, i64>(4)? as u64,
+                kind: row.get(5)?,
+                mime: row.get(6)?,
+            })
+        },
+    )
+    .ok()
+}
+
+pub fn set_local_path(
+    db: &Connection,
+    chat: &str,
+    wire_id: &str,
+    path: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE messages SET local_path = ?3 WHERE chat = ?1 AND wire_id = ?2",
+        params![chat, wire_id, path],
+    )?;
+    Ok(())
+}
+
+pub fn apply_edit(db: &Connection, chat: &str, wire_id: &str, text: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE messages SET text = ?3, edited = 1 WHERE chat = ?1 AND wire_id = ?2",
+        params![chat, wire_id, text],
+    )?;
+    Ok(())
+}
+
+pub fn apply_revoke(db: &Connection, chat: &str, wire_id: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE messages SET text = '', media = '', media_meta = '', link_title = NULL, quote_text = NULL,
+            dl_path = NULL, thumb = NULL, local_path = NULL, revoked = 1
+         WHERE chat = ?1 AND wire_id = ?2",
+        params![chat, wire_id],
+    )?;
+    Ok(())
+}
+
+pub fn set_archived(db: &Connection, jid: &str, archived: bool) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE chats SET archived = ?2 WHERE jid = ?1",
+        params![jid, archived],
+    )?;
+    Ok(())
+}
+
+pub fn avatars_due(db: &Connection, now: i64) -> Vec<String> {
+    let Ok(mut query) = db.prepare(
+        "SELECT jid FROM chats WHERE last_ts > 0 AND avatar_checked < ?1 ORDER BY last_ts DESC LIMIT 80",
+    ) else {
+        return Vec::new();
+    };
+    query
+        .query_map([now - 86_400], |row| row.get(0))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+pub fn set_avatar(
+    db: &Connection,
+    jid: &str,
+    path: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE chats SET avatar = COALESCE(?2, avatar), avatar_checked = ?3 WHERE jid = ?1",
+        params![jid, path, now],
+    )?;
+    Ok(())
+}
+
+pub fn oldest_message(db: &Connection, chat: &str) -> Option<(String, bool, i64)> {
+    db.query_row(
+        "SELECT wire_id, from_me, ts FROM messages WHERE chat = ?1 ORDER BY ts ASC, rowid ASC LIMIT 1",
+        [chat],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .ok()
+}

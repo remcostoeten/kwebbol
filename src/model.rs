@@ -1,0 +1,489 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
+use gpui_kit::{Image, ImageFormat, SharedString};
+
+pub type ChatId = SharedString;
+pub type MessageId = u64;
+pub type WireId = SharedString;
+pub type Timestamp = NaiveDateTime;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tint {
+    Sand,
+    Sage,
+    Rose,
+    Clay,
+    Mauve,
+    Olive,
+    Gray,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Delivery {
+    Pending,
+    Sent,
+    Delivered,
+    Read,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Filter {
+    All,
+    Unread,
+    Groups,
+    Archived,
+}
+
+#[derive(Default)]
+pub struct HistorySync {
+    running: Option<Option<u32>>,
+    turn: u64,
+}
+
+impl HistorySync {
+    /**
+     * @name running
+     * @description Whether history is still coming in, with the percentage when the phone sent one.
+     *
+     * @example
+     * if sync.running().is_some() { println!("Syncing history"); }
+     */
+    pub fn running(&self) -> Option<Option<u32>> {
+        self.running
+    }
+
+    /**
+     * @name update
+     * @description Records that a part of the history arrived and returns a turn to pass to give_up.
+     *
+     * @example
+     * let turn = sync.update(Some(40));
+     */
+    pub fn update(&mut self, progress: Option<u32>) -> u64 {
+        self.running = progress.is_none_or(|percent| percent < 100).then_some(progress);
+        self.turn += 1;
+        self.turn
+    }
+
+    /**
+     * @name finish
+     * @description Marks the history as complete.
+     *
+     * @example
+     * sync.finish();
+     */
+    pub fn finish(&mut self) {
+        self.running = None;
+    }
+
+    /**
+     * @name give_up
+     * @description Stops waiting for more history, unless another part arrived after the given turn.
+     *
+     * @example
+     * sync.give_up(turn);
+     */
+    pub fn give_up(&mut self, turn: u64) {
+        if self.turn == turn {
+            self.finish();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum CallPhase {
+    Ringing { call_id: String, video: bool },
+    Calling,
+    Connecting,
+    Connected(Instant),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Call {
+    pub chat: ChatId,
+    pub phase: CallPhase,
+    pub muted: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum StatusPost {
+    Draft,
+    Sending,
+    Posted(usize),
+    Failed(SharedString),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Sender {
+    Me,
+    Contact(SharedString),
+}
+
+#[derive(Clone, Debug)]
+pub struct LinkPreview {
+    pub title: SharedString,
+    pub description: SharedString,
+    pub domain: SharedString,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileInfo {
+    pub name: SharedString,
+    pub meta: SharedString,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoiceNote {
+    pub seconds: u32,
+    pub waveform: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Media {
+    None,
+    Photo,
+    Video {
+        seconds: u32,
+    },
+    Sticker,
+    Voice(VoiceNote),
+    File(FileInfo),
+    Location {
+        lat: f64,
+        lng: f64,
+    },
+    Contact {
+        name: SharedString,
+        number: SharedString,
+    },
+    Poll(PollInfo),
+}
+
+#[derive(Clone, Debug)]
+pub struct PollOption {
+    pub name: SharedString,
+    pub votes: u32,
+    pub mine: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PollInfo {
+    pub question: SharedString,
+    pub options: Vec<PollOption>,
+    pub multiple: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reaction {
+    pub emoji: SharedString,
+    pub count: u32,
+    pub mine: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transfer {
+    Idle,
+    Loading,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct Attachment {
+    pub width: u32,
+    pub height: u32,
+    pub thumb: Option<Arc<Image>>,
+    pub path: Option<SharedString>,
+    pub transfer: Transfer,
+}
+
+#[derive(Clone, Debug)]
+pub struct Quote {
+    pub target: Option<WireId>,
+    pub sender: Sender,
+    pub text: SharedString,
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub id: MessageId,
+    pub wire_id: Option<WireId>,
+    pub sender: Sender,
+    pub sender_jid: Option<SharedString>,
+    pub sent_at: Timestamp,
+    pub text: SharedString,
+    pub media: Media,
+    pub link: Option<LinkPreview>,
+    pub quote: Option<Quote>,
+    pub delivery: Delivery,
+    pub attachment: Option<Attachment>,
+    pub edited: bool,
+    pub revoked: bool,
+    pub reactions: Vec<Reaction>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Chat {
+    pub id: ChatId,
+    pub name: SharedString,
+    pub initials: SharedString,
+    pub tint: Tint,
+    pub group: bool,
+    pub status: SharedString,
+    pub pinned: bool,
+    pub muted: bool,
+    pub unread: u32,
+    pub typing: bool,
+    pub archived: bool,
+    pub avatar: Option<SharedString>,
+    pub presence: Option<SharedString>,
+    pub preview: Option<Message>,
+    pub messages: Vec<Message>,
+    pub loaded: bool,
+}
+
+impl Chat {
+    pub fn last(&self) -> Option<&Message> {
+        self.messages.last().or(self.preview.as_ref())
+    }
+
+    pub fn last_at(&self) -> Option<Timestamp> {
+        self.last().map(|message| message.sent_at)
+    }
+
+    pub fn first_name(&self) -> SharedString {
+        self.name
+            .split_whitespace()
+            .next()
+            .map(|part| SharedString::from(part.to_string()))
+            .unwrap_or_else(|| self.name.clone())
+    }
+}
+
+impl Sender {
+    pub fn is_me(&self) -> bool {
+        matches!(self, Sender::Me)
+    }
+
+    pub fn label(&self) -> SharedString {
+        match self {
+            Sender::Me => "You".into(),
+            Sender::Contact(name) => name.clone(),
+        }
+    }
+}
+
+impl Delivery {
+    pub fn code(self) -> i64 {
+        match self {
+            Delivery::Pending => 0,
+            Delivery::Sent => 1,
+            Delivery::Delivered => 2,
+            Delivery::Read => 3,
+            Delivery::Failed => 4,
+        }
+    }
+
+    pub fn max_with(self, other: Delivery) -> Delivery {
+        if self == Delivery::Failed || other.code() <= self.code() {
+            self
+        } else {
+            other
+        }
+    }
+
+    pub fn from_code(code: i64) -> Self {
+        match code {
+            1 => Delivery::Sent,
+            2 => Delivery::Delivered,
+            3 => Delivery::Read,
+            4 => Delivery::Failed,
+            _ => Delivery::Pending,
+        }
+    }
+}
+
+impl Media {
+    pub fn summary(&self) -> Option<SharedString> {
+        match self {
+            Media::None => None,
+            Media::Photo => Some("Photo".into()),
+            Media::Video { .. } => Some("Video".into()),
+            Media::Sticker => Some("Sticker".into()),
+            Media::Voice(note) => Some(format!("Voice note {}", duration(note.seconds)).into()),
+            Media::File(file) => Some(file.name.clone()),
+            Media::Location { .. } => Some("Location".into()),
+            Media::Contact { name, .. } => Some(format!("Contact: {name}").into()),
+            Media::Poll(poll) => Some(format!("Poll: {}", poll.question).into()),
+        }
+    }
+
+    pub fn icon(&self) -> Option<&'static str> {
+        match self {
+            Media::None => None,
+            Media::Photo | Media::Video { .. } | Media::Sticker => Some("photo"),
+            Media::Voice(_) => Some("mic"),
+            Media::File(_) | Media::Contact { .. } | Media::Poll(_) => Some("doc"),
+            Media::Location { .. } => Some("place"),
+        }
+    }
+}
+
+/**
+ * @name duration
+ * @description Formats a length in seconds as minutes and zero-padded seconds.
+ *
+ * @example
+ * assert_eq!(duration(83), "1:23");
+ */
+pub fn duration(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/**
+ * @name local_time
+ * @description Converts unix seconds to local wall-clock time.
+ *
+ * @example
+ * let sent_at = local_time(1_765_456_000);
+ */
+pub fn local_time(seconds: i64) -> Timestamp {
+    DateTime::from_timestamp(seconds, 0)
+        .map(|utc| utc.with_timezone(&Local).naive_local())
+        .unwrap_or_default()
+}
+
+/**
+ * @name unix_seconds
+ * @description Converts local wall-clock time back to unix seconds.
+ *
+ * @example
+ * let seconds = unix_seconds(message.sent_at);
+ */
+pub fn unix_seconds(at: Timestamp) -> i64 {
+    at.and_local_timezone(Local)
+        .earliest()
+        .map(|local| local.timestamp())
+        .unwrap_or_default()
+}
+
+/**
+ * @name now
+ * @description The current local time, truncated to whole seconds.
+ *
+ * @example
+ * let sent_at = now();
+ */
+pub fn now() -> Timestamp {
+    local_time(Local::now().timestamp())
+}
+
+/**
+ * @name today
+ * @description The current local date.
+ *
+ * @example
+ * let is_today = message.sent_at.date() == today();
+ */
+pub fn today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+/**
+ * @name initials
+ * @description Up to two initials for an avatar, taken from the first letters of the name's words.
+ *
+ * @example
+ * assert_eq!(initials("Lotte Bakker"), "LB");
+ */
+pub fn initials(name: &str) -> SharedString {
+    let letters: String = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    if letters.is_empty() {
+        "#".into()
+    } else {
+        letters.into()
+    }
+}
+
+/**
+ * @name tint_for
+ * @description A stable avatar tint for a chat id.
+ *
+ * @example
+ * let tint = tint_for("31612345678@s.whatsapp.net");
+ */
+pub fn tint_for(id: &str) -> Tint {
+    const TINTS: [Tint; 7] = [
+        Tint::Sand,
+        Tint::Sage,
+        Tint::Rose,
+        Tint::Clay,
+        Tint::Mauve,
+        Tint::Olive,
+        Tint::Gray,
+    ];
+    let hash = id.bytes().fold(17u32, |acc, byte| {
+        acc.wrapping_mul(31).wrapping_add(u32::from(byte))
+    });
+    TINTS[(hash as usize) % TINTS.len()]
+}
+
+/**
+ * @name phone_label
+ * @description Readable fallback name for a WhatsApp id: a phone number with a plus sign, or the raw user part.
+ *
+ * @example
+ * assert_eq!(phone_label("31612345678@s.whatsapp.net"), "+31612345678");
+ */
+pub fn phone_label(jid: &str) -> String {
+    let user = jid.split('@').next().unwrap_or(jid);
+    let user = user.split(':').next().unwrap_or(user);
+    if jid.ends_with("@s.whatsapp.net") {
+        format!("+{user}")
+    } else {
+        user.to_string()
+    }
+}
+
+/**
+ * @name thumbnail
+ * @description Wraps the small JPEG preview WhatsApp embeds in media messages as a GPUI image.
+ *
+ * @example
+ * let thumb = thumbnail(&bytes);
+ */
+pub fn thumbnail(bytes: &[u8]) -> Option<Arc<Image>> {
+    (!bytes.is_empty()).then(|| Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes.to_vec())))
+}
+
+pub(crate) fn cached_image(path: &Path) -> Option<Arc<Image>> {
+    static IMAGES: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Image>>>> = OnceLock::new();
+    let images = IMAGES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(image) = images.lock().ok()?.get(path).cloned() {
+        return Some(image);
+    }
+    let key = crate::security::data_key().ok()?;
+    let bytes = crate::security::read_media_file(path, &key).ok()?;
+    let format = match image::guess_format(&bytes).ok()? {
+        image::ImageFormat::Jpeg => ImageFormat::Jpeg,
+        image::ImageFormat::Png => ImageFormat::Png,
+        image::ImageFormat::WebP => ImageFormat::Webp,
+        _ => return None,
+    };
+    let image = Arc::new(Image::from_bytes(format, bytes));
+    let mut images = images.lock().ok()?;
+    if images.len() >= 96 {
+        images.clear();
+    }
+    images.insert(path.to_path_buf(), image.clone());
+    Some(image)
+}
