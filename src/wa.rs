@@ -1,0 +1,2097 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender as ChannelSender};
+use rusqlite::Connection;
+use gpui_kit::SharedString;
+use whatsapp_rust::UploadOptions;
+use whatsapp_rust::features::{MediaReuploadRequest, PollRef, PollVoteCiphertext};
+use whatsapp_rust::{MessageId as MessageId_, MessageSecret};
+use whatsapp_rust::wacore::media_retry::MediaRetryResult;
+use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
+use whatsapp_rust::prelude::*;
+use whatsapp_rust::types::call::CallAction;
+use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
+use whatsapp_rust::waproto::whatsapp::message::extended_text_message::FontType;
+use whatsapp_rust::{StatusPrivacySetting, StatusSendOptions};
+use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
+use whatsapp_rust::wacore_binary::JidExt;
+
+use crate::call::{CallUpdate, Calls};
+use crate::db::{self, ChatPatch, MediaKeys, NameRank, StoredMessage};
+use crate::model::{
+    Attachment, Delivery, FileInfo, LinkPreview, Media, Message, MessageId, PollInfo, PollOption,
+    Quote, Sender, Transfer, VoiceNote, local_time, phone_label, thumbnail,
+};
+
+const RECONNECT_AFTER: Duration = Duration::from_secs(5);
+const STATUS_BACKGROUND: u32 = 0xFFB8693A;
+
+pub struct QuoteTarget {
+    pub wire_id: String,
+    pub participant: Option<String>,
+    pub text: String,
+}
+
+pub enum Command {
+    Send {
+        chat: String,
+        text: String,
+        local: MessageId,
+        quote: Option<QuoteTarget>,
+    },
+    Edit {
+        chat: String,
+        wire_id: String,
+        text: String,
+    },
+    Revoke {
+        chat: String,
+        wire_id: String,
+    },
+    Typing {
+        chat: String,
+        typing: bool,
+    },
+    Watch {
+        chat: String,
+    },
+    FetchOlder {
+        chat: String,
+    },
+    Archive {
+        chat: String,
+        archived: bool,
+    },
+    FetchAvatars,
+    Logout,
+    SendFile {
+        chat: String,
+        path: String,
+        voice: Option<VoiceNote>,
+        local: MessageId,
+    },
+    Download {
+        chat: String,
+        wire_id: String,
+        name: Option<String>,
+    },
+    MarkRead {
+        chat: String,
+        items: Vec<(String, Option<String>)>,
+    },
+    MarkUnread {
+        chat: String,
+    },
+    Pin {
+        chat: String,
+        pinned: bool,
+    },
+    React {
+        chat: String,
+        wire_id: String,
+        emoji: String,
+    },
+    Vote {
+        chat: String,
+        poll_id: String,
+        options: Vec<String>,
+    },
+    Mute {
+        chat: String,
+        muted: bool,
+    },
+    StartCall {
+        chat: String,
+        microphone: String,
+    },
+    AcceptCall {
+        call_id: String,
+        microphone: String,
+    },
+    RejectCall {
+        call_id: String,
+    },
+    EndCall,
+    SetCallMuted(bool),
+    SendStatus {
+        text: String,
+        recipients: Vec<String>,
+    },
+}
+
+pub enum Inbound {
+    Qr(String),
+    Linked,
+    Connecting,
+    Online,
+    LoggedOut,
+    Syncing(Option<u32>),
+    Synced,
+    Messages(Vec<StoredMessage>),
+    SendResult {
+        chat: String,
+        local: MessageId,
+        wire_id: Option<String>,
+        sent_at: i64,
+    },
+    Receipt {
+        chat: String,
+        ids: Vec<String>,
+        delivery: Delivery,
+    },
+    Typing {
+        chat: String,
+        typing: bool,
+    },
+    Me(String),
+    Changed(Vec<Change>),
+    Thread(String),
+    Presence {
+        chat: String,
+        text: Option<String>,
+    },
+    Avatar {
+        chat: String,
+        path: String,
+    },
+    Downloaded {
+        chat: String,
+        wire_id: String,
+        path: Option<String>,
+    },
+    Reload,
+    History,
+    Error(String),
+    Call(CallUpdate),
+    StatusPosted(Result<usize, String>),
+}
+
+#[derive(Clone)]
+pub struct Bridge {
+    commands: ChannelSender<Command>,
+}
+
+impl Bridge {
+    pub fn send(&self, command: Command) {
+        self.commands.try_send(command).ok();
+    }
+}
+
+/**
+ * @name command_channel
+ * @description Creates a command sender and the receiver used to start the WhatsApp worker.
+ *
+ * @example
+ * let (bridge, commands) = command_channel();
+ */
+pub fn command_channel() -> (Bridge, Receiver<Command>) {
+    let (commands, command_rx) = async_channel::unbounded();
+    (Bridge { commands }, command_rx)
+}
+
+struct State {
+    db: Connection,
+    aliases: HashMap<String, String>,
+    named_groups: std::collections::HashSet<String>,
+    me: String,
+}
+
+type Shared = Arc<Mutex<State>>;
+
+/**
+ * @name start
+ * @description Starts the WhatsApp connection on its own thread and returns the handle the UI sends commands through.
+ *
+ * @example
+ * let (inbound_tx, inbound_rx) = async_channel::unbounded();
+ * let (bridge, commands) = command_channel();
+ * start(inbound_tx, commands);
+ */
+pub fn start(inbound: ChannelSender<Inbound>, command_rx: Receiver<Command>) {
+    std::thread::Builder::new()
+        .name("whatsapp".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("could not start the WhatsApp runtime: {error}");
+                    return;
+                }
+            };
+            runtime.block_on(run(inbound, command_rx));
+        })
+        .ok();
+}
+
+async fn run(inbound: ChannelSender<Inbound>, commands: Receiver<Command>) {
+    let dir = db::data_dir();
+    let db_key = match crate::security::data_key() {
+        Ok(key) => key,
+        Err(error) => {
+            inbound.send(Inbound::Error(format!("Could not access the system keyring: {error}"))).await.ok();
+            return;
+        }
+    };
+    let db = match db::open_secure(&dir.join("messages.db"), &db_key) {
+        Ok(db) => db,
+        Err(error) => {
+            eprintln!("could not open the message database: {error}");
+            inbound.send(Inbound::Error(format!("Could not open the message database: {error}"))).await.ok();
+            return;
+        }
+    };
+    let aliases = db::load_aliases(&db).unwrap_or_default().into_iter().collect();
+    let me = db::meta(&db, "me_jid").unwrap_or_default();
+    let state: Shared = Arc::new(Mutex::new(State {
+        db,
+        aliases,
+        named_groups: Default::default(),
+        me,
+    }));
+
+    loop {
+        inbound.send(Inbound::Connecting).await.ok();
+        let logged_out = session(&dir, state.clone(), inbound.clone(), commands.clone()).await;
+        if logged_out {
+            remove_session(&dir);
+            continue;
+        }
+        tokio::time::sleep(RECONNECT_AFTER).await;
+    }
+}
+
+fn remove_session(dir: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::remove_file(dir.join(format!("session.db{suffix}"))).ok();
+    }
+}
+
+async fn session(
+    dir: &std::path::Path,
+    state: Shared,
+    inbound: ChannelSender<Inbound>,
+    commands: Receiver<Command>,
+) -> bool {
+    let path = dir.join("session.db");
+    let session_key = match crate::security::data_key() {
+        Ok(key) => key,
+        Err(error) => {
+            inbound.send(Inbound::Error(format!("Could not access the system keyring: {error}"))).await.ok();
+            return false;
+        }
+    };
+    if let Err(error) = crate::security::protect_database(&path, &session_key) {
+        inbound.send(Inbound::Error(format!("Could not encrypt the WhatsApp session: {error}"))).await.ok();
+        return false;
+    }
+    let sql_key = crate::security::sqlcipher_key(&session_key);
+    let config = whatsapp_rust::store::SqliteDatabaseConfig::default().with_connection_init(move |connection| {
+        use diesel::connection::SimpleConnection;
+        connection.batch_execute(&format!("PRAGMA key = \"{sql_key}\"; SELECT count(*) FROM sqlite_master;"))?;
+        Ok(())
+    });
+    let database = match whatsapp_rust::store::SqliteDatabase::open(path.to_string_lossy().as_ref(), config).await {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("could not open the session store: {error}");
+            inbound.send(Inbound::Error(format!("Could not open the WhatsApp session: {error}"))).await.ok();
+            return false;
+        }
+    };
+    let store = database.store(1);
+    let logged_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handler_state = state.clone();
+    let handler_inbound = inbound.clone();
+    let handler_logged_out = logged_out.clone();
+    let calls: Arc<std::sync::OnceLock<Calls>> = Arc::default();
+    let handler_calls = calls.clone();
+    let bot = Bot::builder()
+        .with_backend(store)
+        .with_push_name("Kwebbel")
+        .on_event(move |event, client| {
+            let state = handler_state.clone();
+            let inbound = handler_inbound.clone();
+            let logged_out = handler_logged_out.clone();
+            let calls = handler_calls
+                .get_or_init(|| Calls::new(client.clone(), inbound.clone()))
+                .clone();
+            async move {
+                handle(event, client, state, inbound, logged_out, calls).await;
+            }
+        })
+        .build()
+        .await;
+    let bot = match bot {
+        Ok(bot) => bot,
+        Err(error) => {
+            eprintln!("could not start WhatsApp: {error}");
+            inbound.send(Inbound::Error(format!("Could not start WhatsApp: {error}"))).await.ok();
+            return false;
+        }
+    };
+    let client = bot.client();
+    let calls = calls.get_or_init(|| Calls::new(client.clone(), inbound.clone())).clone();
+    let handle = bot.spawn();
+    let worker = tokio::spawn(serve_commands(client, commands, state, inbound, logged_out.clone(), calls.clone()));
+    handle.await;
+    worker.abort();
+    calls.hang_up();
+    logged_out.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+async fn serve_commands(
+    client: Arc<Client>,
+    commands: Receiver<Command>,
+    state: Shared,
+    inbound: ChannelSender<Inbound>,
+    logged_out: Arc<std::sync::atomic::AtomicBool>,
+    calls: Calls,
+) {
+    let downloads = Arc::new(tokio::sync::Semaphore::new(3));
+    while let Ok(command) = commands.recv().await {
+        match command {
+            Command::Send { chat, text, local, quote } => {
+                let sent_at = chrono::Local::now().timestamp();
+                let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
+                let local_quote = quote.as_ref().map(|q| {
+                    let mine = q.participant.as_deref().is_none_or(|p| p == me);
+                    Quote {
+                        target: Some(q.wire_id.clone().into()),
+                        sender: if mine {
+                            Sender::Me
+                        } else {
+                            quote_sender(&state.lock().unwrap_or_else(|p| p.into_inner()), q.participant.as_deref())
+                        },
+                        text: q.text.clone().into(),
+                    }
+                });
+                let result = match chat.parse::<Jid>() {
+                    Ok(jid) => client
+                        .send_message(jid, reply_message(&text, quote.as_ref(), &me))
+                        .await
+                        .map_err(|error| eprintln!("send failed: {error}"))
+                        .ok(),
+                    Err(_) => None,
+                };
+                let wire_id = result.map(|sent| sent.message_id.to_string());
+                if let Some(id) = &wire_id {
+                    let mut message = outgoing(id, sent_at, text.into(), Media::None, None);
+                    message.quote = local_quote;
+                    if let Err(error) = record_sent(&state, &chat, message, None, sent_at) {
+                        inbound.send(Inbound::Error(format!("Message sent but could not be saved locally: {error}"))).await.ok();
+                    }
+                }
+                inbound
+                    .send(Inbound::SendResult { chat, local, wire_id, sent_at })
+                    .await
+                    .ok();
+            }
+            Command::SendFile { chat, path, voice, local } => {
+                let sent_at = chrono::Local::now().timestamp();
+                let sent = send_file(&client, &chat, &path, voice).await;
+                let wire_id = sent.as_ref().map(|(id, _, _)| id.clone());
+                if let Some((id, media, keys)) = sent {
+                    let attachment = Attachment {
+                        width: 0,
+                        height: 0,
+                        thumb: None,
+                        path: Some(path.clone().into()),
+                        transfer: Transfer::Idle,
+                    };
+                    let message = outgoing(&id, sent_at, SharedString::default(), media, Some(attachment));
+                    if let Err(error) = record_sent(&state, &chat, message, Some(keys), sent_at) {
+                        inbound.send(Inbound::Error(format!("File sent but could not be saved locally: {error}"))).await.ok();
+                    }
+                }
+                inbound
+                    .send(Inbound::SendResult { chat, local, wire_id, sent_at })
+                    .await
+                    .ok();
+            }
+            Command::Download { chat, wire_id, name } => {
+                let client = client.clone();
+                let state = state.clone();
+                let inbound = inbound.clone();
+                let downloads = downloads.clone();
+                tokio::spawn(async move {
+                    let _permit = downloads.acquire().await.ok();
+                    let path = download(&client, &state, &chat, &wire_id, name.as_deref()).await;
+                    inbound
+                        .send(Inbound::Downloaded { chat, wire_id, path })
+                        .await
+                        .ok();
+                });
+            }
+            Command::MarkRead { chat, items } => {
+                let Ok(jid) = chat.parse::<Jid>() else {
+                    continue;
+                };
+                let mut by_sender: HashMap<Option<String>, Vec<String>> = HashMap::new();
+                for (id, sender) in items {
+                    by_sender.entry(sender).or_default().push(id);
+                }
+                for (sender, ids) in by_sender {
+                    let sender = sender.and_then(|s| s.parse::<Jid>().ok());
+                    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    client.mark_as_read(&jid, sender.as_ref(), &refs).await.ok();
+                }
+                client.chat_actions().mark_chat_as_read(&jid, true, None).await.ok();
+            }
+            Command::Pin { chat, pinned } => {
+                if let Ok(jid) = chat.parse::<Jid>() {
+                    let actions = client.chat_actions();
+                    let done = if pinned {
+                        actions.pin_chat(&jid).await
+                    } else {
+                        actions.unpin_chat(&jid).await
+                    };
+                    if let Err(error) = done {
+                        report(&inbound, format!("Could not change the pin on your other devices: {error}")).await;
+                    }
+                }
+            }
+            Command::Mute { chat, muted } => {
+                if let Ok(jid) = chat.parse::<Jid>() {
+                    let actions = client.chat_actions();
+                    let done = if muted {
+                        actions.mute_chat(&jid).await
+                    } else {
+                        actions.unmute_chat(&jid).await
+                    };
+                    if let Err(error) = done {
+                        report(&inbound, format!("Could not change mute on your other devices: {error}")).await;
+                    }
+                }
+            }
+            Command::React { chat, wire_id, emoji } => {
+                if let Err(error) = react(&client, &state, &chat, &wire_id, &emoji).await {
+                    report(&inbound, format!("Could not send your reaction: {error}")).await;
+                }
+                inbound.send(Inbound::Thread(chat)).await.ok();
+            }
+            Command::Vote { chat, poll_id, options } => {
+                if let Err(error) = vote(&client, &state, &chat, &poll_id, &options).await {
+                    report(&inbound, format!("Could not send your vote: {error}")).await;
+                }
+                inbound.send(Inbound::Thread(chat)).await.ok();
+            }
+            Command::Edit { chat, wire_id, text } => {
+                let Ok(jid) = chat.parse::<Jid>() else {
+                    continue;
+                };
+                let edited = match target_ref(&jid, &wire_id, None, true) {
+                    Some(target) => client
+                        .edit_message(EditRequest::new(target, wa::Message::text(text.clone())))
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                    None => Err("this message cannot be edited".to_string()),
+                };
+                match edited {
+                    Ok(()) => {
+                        if let Err(error) = store_locally(&state, |db| db::apply_edit(db, &chat, &wire_id, &text)) {
+                            report(&inbound, format!("Message was edited but the local copy could not be updated: {error}")).await;
+                        }
+                    }
+                    Err(error) => report(&inbound, format!("Could not edit the message: {error}")).await,
+                }
+                inbound.send(Inbound::Thread(chat)).await.ok();
+            }
+            Command::Revoke { chat, wire_id } => {
+                let Ok(jid) = chat.parse::<Jid>() else {
+                    continue;
+                };
+                let revoked = match target_ref(&jid, &wire_id, None, true) {
+                    Some(target) => client
+                        .revoke_message(&target)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                    None => Err("this message cannot be deleted".to_string()),
+                };
+                match revoked {
+                    Ok(()) => {
+                        if let Err(error) = store_locally(&state, |db| db::apply_revoke(db, &chat, &wire_id)) {
+                            report(&inbound, format!("Message was deleted but the local copy could not be updated: {error}")).await;
+                        }
+                    }
+                    Err(error) => report(&inbound, format!("Could not delete the message: {error}")).await,
+                }
+                inbound.send(Inbound::Thread(chat)).await.ok();
+            }
+            Command::Typing { chat, typing } => {
+                if let Ok(jid) = chat.parse::<Jid>() {
+                    let chatstate = client.chatstate();
+                    if typing {
+                        chatstate.send_composing(&jid).await.ok();
+                    } else {
+                        chatstate.send_paused(&jid).await.ok();
+                    }
+                }
+            }
+            Command::Watch { chat } => {
+                if let Ok(jid) = chat.parse::<Jid>()
+                    && !jid.is_group()
+                {
+                    client.presence().subscribe(jid).await.ok();
+                }
+            }
+            Command::FetchOlder { chat } => {
+                let oldest = state.lock().ok().and_then(|s| db::oldest_message(&s.db, &chat));
+                if let (Ok(jid), Some((id, from_me, ts))) = (chat.parse::<Jid>(), oldest) {
+                    client
+                        .fetch_message_history(&jid, &id, from_me, ts * 1000, 50)
+                        .await
+                        .map_err(|error| eprintln!("could not ask the phone for older messages: {error}"))
+                        .ok();
+                }
+            }
+            Command::Archive { chat, archived } => {
+                if let Ok(jid) = chat.parse::<Jid>() {
+                    let actions = client.chat_actions();
+                    let done = if archived {
+                        actions.archive_chat(&jid, None).await
+                    } else {
+                        actions.unarchive_chat(&jid, None).await
+                    };
+                    if let Err(error) = done {
+                        report(&inbound, format!("Could not change the archive on your other devices: {error}")).await;
+                    }
+                }
+                if let Err(error) = store_locally(&state, |db| db::set_archived(db, &chat, archived)) {
+                    report(&inbound, format!("Could not save the archive change: {error}")).await;
+                }
+            }
+            Command::FetchAvatars => {
+                let client = client.clone();
+                let state = state.clone();
+                let inbound = inbound.clone();
+                tokio::spawn(async move { fetch_avatars(&client, &state, &inbound).await });
+            }
+            Command::Logout => {
+                logged_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                let outcome = client.logout().await;
+                eprintln!("unlinked: {outcome:?}");
+                if let Err(error) = store_locally(&state, db::clear_account) {
+                    report(&inbound, format!("Could not remove your local messages: {error}")).await;
+                }
+                inbound.send(Inbound::LoggedOut).await.ok();
+            }
+            Command::MarkUnread { chat } => {
+                if let Ok(jid) = chat.parse::<Jid>() {
+                    client.chat_actions().mark_chat_as_read(&jid, false, None).await.ok();
+                }
+            }
+            Command::StartCall { chat, microphone } => calls.dial(chat, microphone),
+            Command::AcceptCall { call_id, microphone } => calls.accept(&call_id, microphone),
+            Command::RejectCall { call_id } => calls.reject(&call_id),
+            Command::EndCall => calls.hang_up(),
+            Command::SetCallMuted(muted) => calls.set_muted(muted),
+            Command::SendStatus { text, recipients } => {
+                let posted = post_status(&client, &text, &recipients).await;
+                inbound.send(Inbound::StatusPosted(posted)).await.ok();
+            }
+        }
+    }
+}
+
+async fn report(inbound: &ChannelSender<Inbound>, message: String) {
+    eprintln!("{message}");
+    inbound.send(Inbound::Error(message)).await.ok();
+}
+
+fn store_locally(state: &Shared, change: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> Result<(), String> {
+    let state = state.lock().map_err(|_| "local storage is unavailable".to_string())?;
+    change(&state.db).map_err(|error| error.to_string())
+}
+
+async fn post_status(client: &Arc<Client>, text: &str, recipients: &[String]) -> Result<usize, String> {
+    let people: Vec<Jid> = recipients.iter().filter_map(|jid| jid.parse().ok()).collect();
+    if people.is_empty() {
+        return Err("choose at least one person".to_string());
+    }
+    if !client.is_logged_in() {
+        return Err("Kwebbel is not connected to WhatsApp, try again in a moment".to_string());
+    }
+    client
+        .status()
+        .send_text(
+            text,
+            STATUS_BACKGROUND,
+            FontType::SYSTEM,
+            &people,
+            StatusSendOptions::default().with_privacy(StatusPrivacySetting::AllowList),
+        )
+        .await
+        .map(|_| people.len())
+        .map_err(|error| error.to_string())
+}
+
+fn reply_message(text: &str, quote: Option<&QuoteTarget>, me: &str) -> wa::Message {
+    let Some(quote) = quote else {
+        return wa::Message::text(text.to_string());
+    };
+    let mut context = wa::ContextInfo::default();
+    context.stanza_id = Some(quote.wire_id.clone());
+    context.participant = Some(quote.participant.clone().unwrap_or_else(|| me.to_string()));
+    context.quoted_message = MessageField::some(wa::Message::text(quote.text.clone()));
+    let mut extended = wa::message::ExtendedTextMessage::default();
+    extended.text = Some(text.to_string());
+    extended.context_info = MessageField::some(context);
+    let mut message = wa::Message::default();
+    message.extended_text_message = MessageField::some(extended);
+    message
+}
+
+async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSender<Inbound>) {
+    let now = chrono::Local::now().timestamp();
+    let due = state.lock().map(|s| db::avatars_due(&s.db, now)).unwrap_or_default();
+    let dir = media_dir().with_file_name("avatars");
+    if let Err(error) = ensure_private_cache_dir(&dir) {
+        eprintln!("could not secure the avatar cache: {error}");
+        return;
+    }
+    for chat in due {
+        let Ok(jid) = chat.parse::<Jid>() else {
+            continue;
+        };
+        let target = if jid.is_group() {
+            ProfilePictureTarget::Group(&jid)
+        } else {
+            ProfilePictureTarget::Contact(&jid)
+        };
+        let found = client
+            .pictures()
+            .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Preview))
+            .await
+            .ok()
+            .and_then(|lookup| lookup.into_found());
+        let mut saved = None;
+        if let Some(picture) = found {
+            let url = picture.url.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                ureq::get(&url).call().ok()?.body_mut().read_to_vec().ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(bytes) = bytes {
+                let stem: String = chat.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                let file = dir.join(format!("{stem}.jpg"));
+                let key = crate::security::data_key().ok();
+                let saved_file = tokio::task::spawn_blocking(move || {
+                    key.filter(|key| crate::security::write_media_file(&file, &bytes, key).is_ok())
+                        .map(|_| file)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(file) = saved_file {
+                    saved = Some(file.to_string_lossy().to_string());
+                }
+            }
+        }
+        if let Ok(state) = state.lock() {
+            db::set_avatar(&state.db, &chat, saved.as_deref(), now).ok();
+        }
+        if let Some(path) = saved {
+            inbound.send(Inbound::Avatar { chat, path }).await.ok();
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn outgoing(
+    id: &str,
+    sent_at: i64,
+    text: SharedString,
+    media: Media,
+    attachment: Option<Attachment>,
+) -> Message {
+    Message {
+        id: 0,
+        wire_id: Some(id.to_string().into()),
+        sender: Sender::Me,
+        sender_jid: None,
+        sent_at: local_time(sent_at),
+        text,
+        media,
+        link: None,
+        quote: None,
+        delivery: Delivery::Sent,
+        attachment,
+        edited: false,
+        revoked: false,
+        reactions: Vec::new(),
+    }
+}
+
+fn record_sent(state: &Shared, chat: &str, message: Message, keys: Option<MediaKeys>, sent_at: i64) -> Result<(), String> {
+    let stored = StoredMessage {
+        chat: chat.to_string(),
+        sender_name: String::new(),
+        message,
+        keys,
+        thumb: None,
+    };
+    let mut state = state.lock().map_err(|_| "local storage lock unavailable".to_string())?;
+    db::save_messages(&mut state.db, &[stored]).map_err(|error| error.to_string())?;
+    touch_chat(&state.db, chat, sent_at).map_err(|error| error.to_string())
+}
+
+/**
+ * @name mime_for
+ * @description Guesses a MIME type from a file extension, for uploads.
+ *
+ * @example
+ * assert_eq!(mime_for(Path::new("a.jpg")), "image/jpeg");
+ */
+pub fn mime_for(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        "ogg" | "opus" => "audio/ogg; codecs=opus",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => "application/octet-stream",
+    }
+}
+
+fn target_ref<'a>(
+    chat: &'a Jid,
+    id: &str,
+    sender: Option<&'a Jid>,
+    from_me: bool,
+) -> Option<MessageRef<'a>> {
+    MessageRef::new(chat, MessageId_::new(id).ok()?, sender, from_me).ok()
+}
+
+async fn react(client: &Arc<Client>, state: &Shared, chat: &str, wire_id: &str, emoji: &str) -> Result<(), String> {
+    let chat_jid = chat.parse::<Jid>().map_err(|error| error.to_string())?;
+    let (sender, from_me) = state
+        .lock()
+        .ok()
+        .and_then(|s| db::message_origin(&s.db, chat, wire_id))
+        .ok_or("the message is not stored on this computer")?;
+    let sender = sender.parse::<Jid>().ok();
+    let target = target_ref(&chat_jid, wire_id, sender.as_ref().filter(|_| !from_me), from_me)
+        .ok_or("this message cannot be reacted to")?;
+    client.send_reaction(&target, emoji).await.map_err(|error| error.to_string())?;
+    store_locally(state, |db| db::save_reaction(db, chat, wire_id, "me", emoji))
+}
+
+async fn vote(client: &Arc<Client>, state: &Shared, chat: &str, poll_id: &str, options: &[String]) -> Result<(), String> {
+    let chat_jid = chat.parse::<Jid>().map_err(|error| error.to_string())?;
+    let (poll, me) = state
+        .lock()
+        .ok()
+        .and_then(|s| db::poll(&s.db, chat, poll_id).map(|poll| (poll, s.me.clone())))
+        .ok_or("the poll is not stored on this computer")?;
+    let secret = poll
+        .secret
+        .as_deref()
+        .and_then(|s| MessageSecret::try_from(s).ok())
+        .ok_or("your phone did not share the key of this poll, vote on your phone instead")?;
+    let creator_text = if poll.creator == "me" { me.clone() } else { poll.creator.clone() };
+    let creator = creator_text.parse::<Jid>().map_err(|error| error.to_string())?;
+    let from_me = creator_text == me;
+    let message = target_ref(&chat_jid, poll_id, (!from_me).then_some(&creator), from_me)
+        .ok_or("this poll cannot be voted on")?;
+    let target = PollRef::new(message, &creator, &secret).map_err(|error| error.to_string())?;
+    client.polls().vote(&target, options).await.map_err(|error| error.to_string())?;
+    let hashes: Vec<Vec<u8>> = options
+        .iter()
+        .map(|name| whatsapp_rust::wacore::poll::compute_option_hash(name).to_vec())
+        .collect();
+    store_locally(state, |db| db::save_vote(db, chat, poll_id, "me", &hashes))
+}
+
+fn photo_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let image = image::load_from_memory(data).ok()?;
+    let (width, height) = (image.width(), image.height());
+    let thumb = image.thumbnail(96, 96);
+    let mut out = std::io::Cursor::new(Vec::new());
+    thumb
+        .to_rgb8()
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .ok()?;
+    Some((out.into_inner(), width, height))
+}
+
+async fn send_file(
+    client: &Arc<Client>,
+    chat: &str,
+    path: &str,
+    voice: Option<VoiceNote>,
+) -> Option<(String, Media, MediaKeys)> {
+    let jid = chat.parse::<Jid>().ok()?;
+    let file = Path::new(path).to_path_buf();
+    let key = crate::security::data_key().ok()?;
+    let input_file = file.clone();
+    let data = tokio::task::spawn_blocking(move || crate::security::read_media_file(&input_file, &key))
+        .await
+        .ok()?
+        .ok()?;
+    let mime = mime_for(&file);
+    let is_photo = voice.is_none() && matches!(mime, "image/jpeg" | "image/png" | "image/webp");
+    let (media_type, kind) = if voice.is_some() {
+        (MediaType::Audio, "audio")
+    } else if is_photo {
+        (MediaType::Image, "image")
+    } else {
+        (MediaType::Document, "document")
+    };
+    let preview = if is_photo {
+        let copy = data.clone();
+        tokio::task::spawn_blocking(move || photo_preview(&copy)).await.ok().flatten()
+    } else {
+        None
+    };
+    let upload = client
+        .upload(data, media_type, UploadOptions::default())
+        .await
+        .map_err(|error| eprintln!("upload failed: {error}"))
+        .ok()?;
+    let mut message = wa::Message::default();
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "File".to_string());
+    let media = match kind {
+        "audio" => {
+            let mut audio = wa::message::AudioMessage::default();
+            audio.url = Some(upload.url.clone());
+            audio.direct_path = Some(upload.direct_path.clone());
+            audio.media_key = Some(upload.media_key.to_vec());
+            audio.file_sha256 = Some(upload.file_sha256.to_vec());
+            audio.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            audio.file_length = Some(upload.file_length);
+            audio.media_key_timestamp = Some(upload.media_key_timestamp);
+            audio.mimetype = Some(mime.to_string());
+            audio.ptt = Some(true);
+            let note = voice.unwrap_or_default();
+            audio.seconds = Some(note.seconds);
+            audio.waveform = (!note.waveform.is_empty()).then(|| note.waveform.to_vec());
+            audio.streaming_sidecar = upload.streaming_sidecar.clone();
+            message.audio_message = MessageField::some(audio);
+            Media::Voice(note)
+        }
+        "image" => {
+            let mut image = wa::message::ImageMessage::default();
+            image.url = Some(upload.url.clone());
+            image.direct_path = Some(upload.direct_path.clone());
+            image.media_key = Some(upload.media_key.to_vec());
+            image.file_sha256 = Some(upload.file_sha256.to_vec());
+            image.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            image.file_length = Some(upload.file_length);
+            image.media_key_timestamp = Some(upload.media_key_timestamp);
+            image.mimetype = Some(mime.to_string());
+            if let Some((thumb, width, height)) = &preview {
+                image.jpeg_thumbnail = Some(thumb.clone());
+                image.width = Some(*width);
+                image.height = Some(*height);
+            }
+            message.image_message = MessageField::some(image);
+            Media::Photo
+        }
+        _ => {
+            let mut document = wa::message::DocumentMessage::default();
+            document.url = Some(upload.url.clone());
+            document.direct_path = Some(upload.direct_path.clone());
+            document.media_key = Some(upload.media_key.to_vec());
+            document.file_sha256 = Some(upload.file_sha256.to_vec());
+            document.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            document.file_length = Some(upload.file_length);
+            document.media_key_timestamp = Some(upload.media_key_timestamp);
+            document.mimetype = Some(mime.to_string());
+            document.file_name = Some(name.clone());
+            document.title = Some(name.clone());
+            message.document_message = MessageField::some(document);
+            Media::File(FileInfo {
+                name: name.clone().into(),
+                meta: size_label(Some(upload.file_length)).into(),
+            })
+        }
+    };
+    let sent = client
+        .send_message(jid, message)
+        .await
+        .map_err(|error| eprintln!("send failed: {error}"))
+        .ok()?;
+    let keys = MediaKeys {
+        direct_path: upload.direct_path,
+        media_key: upload.media_key.to_vec(),
+        sha: upload.file_sha256.to_vec(),
+        enc: Some(upload.file_enc_sha256.to_vec()),
+        len: upload.file_length,
+        kind: kind.to_string(),
+        mime: mime.to_string(),
+    };
+    Some((sent.message_id.to_string(), media, keys))
+}
+
+/**
+ * @name media_dir
+ * @description Where downloaded media is cached, under XDG_CACHE_HOME.
+ *
+ * @example
+ * let file = media_dir().join("photo.jpg");
+ */
+pub fn media_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("kwebbel/media")
+}
+
+fn ensure_private_cache_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        set_private_directory_permissions(parent)?;
+    }
+    std::fs::create_dir_all(path)?;
+    set_private_directory_permissions(path)
+}
+
+fn set_private_directory_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+async fn reupload(
+    client: &Arc<Client>,
+    state: &Shared,
+    chat: &str,
+    wire_id: &str,
+    media_key: &[u8],
+) -> Option<String> {
+    let chat_jid = chat.parse::<Jid>().ok()?;
+    let (sender, from_me) = state.lock().ok().and_then(|s| db::message_origin(&s.db, chat, wire_id))?;
+    let sender = sender.parse::<Jid>().ok();
+    let key: [u8; 32] = media_key.try_into().ok()?;
+    let target = target_ref(&chat_jid, wire_id, sender.as_ref().filter(|_| !from_me), from_me)?;
+    let result = client
+        .media_reupload()
+        .request(&MediaReuploadRequest {
+            target,
+            media_key: &key,
+        })
+        .await
+        .map_err(|error| eprintln!("re-upload request failed: {error}"))
+        .ok()?;
+    match result {
+        MediaRetryResult::Success { direct_path, .. } => {
+            if let Ok(state) = state.lock() {
+                db::update_direct_path(&state.db, chat, wire_id, &direct_path).ok();
+            }
+            Some(direct_path)
+        }
+        _ => None,
+    }
+}
+
+fn extension_for(mime: &str) -> &'static str {
+    match mime.split(';').next().unwrap_or_default().trim() {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "audio/ogg" => "ogg",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    }
+}
+
+async fn download(
+    client: &Arc<Client>,
+    state: &Shared,
+    chat: &str,
+    wire_id: &str,
+    name: Option<&str>,
+) -> Option<String> {
+    let keys = state.lock().ok().and_then(|state| db::media_keys(&state.db, chat, wire_id))?;
+    let media_type = match keys.kind.as_str() {
+        "image" => MediaType::Image,
+        "video" => MediaType::Video,
+        "audio" => MediaType::Audio,
+        "sticker" => MediaType::Sticker,
+        _ => MediaType::Document,
+    };
+    let first = match &keys.enc {
+        Some(enc) => DownloadParams::encrypted(
+            keys.direct_path.clone(),
+            &keys.media_key,
+            &keys.sha,
+            enc,
+            keys.len,
+            media_type,
+        ),
+        None => DownloadParams::reupload(keys.direct_path.clone(), &keys.media_key, &keys.sha, keys.len, media_type),
+    }
+    .ok()?;
+    let bytes = match client.download(&first, DownloadLimits::default()).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("download failed, asking the phone to upload it again: {error}");
+            let path = reupload(client, state, chat, wire_id, &keys.media_key).await?;
+            let params =
+                DownloadParams::reupload(path, &keys.media_key, &keys.sha, keys.len, media_type).ok()?;
+            client
+                .download(&params, DownloadLimits::default())
+                .await
+                .map_err(|error| eprintln!("download after re-upload failed: {error}"))
+                .ok()?
+        }
+    };
+    let dir = media_dir();
+    ensure_private_cache_dir(&dir).ok()?;
+    let stem: String = keys.sha.iter().take(10).map(|b| format!("{b:02x}")).collect();
+    let file = match name.filter(|n| !n.is_empty()) {
+        Some(name) => dir.join(format!("{stem}-{}", name.replace('/', "_"))),
+        None => dir.join(format!("{stem}.{}", extension_for(&keys.mime))),
+    };
+    let key = crate::security::data_key().ok()?;
+    let output_file = file.clone();
+    tokio::task::spawn_blocking(move || crate::security::write_media_file(&output_file, &bytes, &key))
+        .await
+        .ok()?
+        .ok()?;
+    let path = file.to_string_lossy().to_string();
+    if let Ok(state) = state.lock() {
+        db::set_local_path(&state.db, chat, wire_id, &path).ok();
+    }
+    Some(path)
+}
+
+fn touch_chat(db: &Connection, chat: &str, ts: i64) -> rusqlite::Result<()> {
+    db::save_chat(
+        db,
+        &ChatPatch {
+            jid: chat.to_string(),
+            name: None,
+            group: chat.ends_with("@g.us"),
+            pinned: None,
+            muted: None,
+            unread: None,
+            last_ts: Some(ts),
+            archived: None,
+        },
+    )
+}
+
+async fn handle(
+    event: Arc<Event>,
+    client: Arc<Client>,
+    state: Shared,
+    inbound: ChannelSender<Inbound>,
+    logged_out: Arc<std::sync::atomic::AtomicBool>,
+    calls: Calls,
+) {
+    match &*event {
+        Event::PairingQrCode(qr) => {
+            inbound.send(Inbound::Qr(qr.code.clone())).await.ok();
+        }
+        Event::PairSuccess(_) => {
+            if let Ok(state) = state.lock() {
+                db::set_meta(&state.db, "linked", "1").ok();
+            }
+            inbound.send(Inbound::Linked).await.ok();
+        }
+        Event::Connected(_) => {
+            if let Ok(mut state) = state.lock() {
+                db::set_meta(&state.db, "linked", "1").ok();
+                if let Some(me) = client.pn() {
+                    let me = me.to_non_ad_string();
+                    db::set_meta(&state.db, "me_jid", &me).ok();
+                    state.me = me;
+                }
+            }
+            inbound.send(Inbound::Linked).await.ok();
+            inbound.send(Inbound::Online).await.ok();
+            client.presence().set_available().await.ok();
+            let name = client.push_name();
+            if !name.is_empty() {
+                inbound.send(Inbound::Me(name)).await.ok();
+            }
+        }
+        Event::Disconnected(_) => {
+            inbound.send(Inbound::Connecting).await.ok();
+        }
+        Event::LoggedOut(_) => {
+            logged_out.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Err(error) = store_locally(&state, db::clear_account) {
+                report(&inbound, format!("Could not remove your local messages: {error}")).await;
+            }
+            inbound.send(Inbound::LoggedOut).await.ok();
+        }
+        Event::Messages(batch) => {
+            let live = match state.lock() {
+                Ok(mut state) => live_messages(&mut state, batch).map_err(|error| error.to_string()),
+                Err(_) => Err("Local storage is unavailable".to_string()),
+            };
+            let live = match live {
+                Ok(live) => live,
+                Err(error) => {
+                    eprintln!("could not save incoming messages: {error}");
+                    inbound.send(Inbound::Error(format!("Could not process incoming messages: {error}"))).await.ok();
+                    return;
+                }
+            };
+            for group in &live.new_groups {
+                name_group(&client, &state, group).await;
+            }
+            if !live.stored.is_empty() {
+                inbound.send(Inbound::Messages(live.stored)).await.ok();
+            }
+            if !live.changes.is_empty() {
+                inbound.send(Inbound::Changed(live.changes)).await.ok();
+            }
+            let mut threads = live.threads;
+            for vote in live.votes {
+                if let Some(chat) = record_vote(&client, &state, vote).await {
+                    threads.push(chat);
+                }
+            }
+            threads.sort();
+            threads.dedup();
+            for chat in threads {
+                inbound.send(Inbound::Thread(chat)).await.ok();
+            }
+            if live.unknown_chat {
+                inbound.send(Inbound::Reload).await.ok();
+            }
+        }
+        Event::Receipt(receipt) => {
+            let delivery = match receipt.r#type {
+                ReceiptType::Delivered => Delivery::Delivered,
+                ReceiptType::Read | ReceiptType::Played => Delivery::Read,
+                _ => return,
+            };
+            let ids: Vec<String> = receipt.message_ids.iter().map(|id| id.to_string()).collect();
+            let chat = {
+                let Ok(state) = state.lock() else {
+                    return;
+                };
+                let chat = normalize(&state.aliases, &receipt.source.chat);
+                db::set_delivery(&state.db, &chat, &ids, delivery).ok();
+                chat
+            };
+            inbound
+                .send(Inbound::Receipt {
+                    chat,
+                    ids,
+                    delivery,
+                })
+                .await
+                .ok();
+        }
+        Event::ChatPresence(update) => {
+            let chat = {
+                let Ok(state) = state.lock() else {
+                    return;
+                };
+                normalize(&state.aliases, &update.source.chat)
+            };
+            let typing = !matches!(update.state, ChatActivity::Idle);
+            inbound.send(Inbound::Typing { chat, typing }).await.ok();
+        }
+        Event::HistorySync(history) => {
+            let progress = history.progress();
+            inbound.send(Inbound::Syncing(progress)).await.ok();
+            let history = history.clone();
+            let state = state.clone();
+            let imported = tokio::task::spawn_blocking(move || match (history.get(), state.lock()) {
+                (Some(parsed), Ok(mut state)) => import_history(&mut state, parsed),
+                _ => None,
+            })
+            .await;
+            if let Ok(Some(error)) = imported {
+                report(&inbound, format!("Some older messages could not be saved: {error}")).await;
+            }
+            inbound.send(Inbound::History).await.ok();
+            if progress.is_none_or(|p| p >= 100) {
+                inbound.send(Inbound::Synced).await.ok();
+            }
+        }
+        Event::OfflineSyncCompleted(_) => {
+            inbound.send(Inbound::Synced).await.ok();
+            inbound.send(Inbound::Reload).await.ok();
+        }
+        Event::ContactUpdate(update) => {
+            if let Ok(state) = state.lock() {
+                let jid = update.jid.to_non_ad().to_string();
+                let name = update
+                    .action
+                    .full_name
+                    .clone()
+                    .or_else(|| update.action.first_name.clone())
+                    .unwrap_or_default();
+                db::save_name(&state.db, &jid, &name, NameRank::Contact).ok();
+            }
+            inbound.send(Inbound::Reload).await.ok();
+        }
+        Event::Presence(update) => {
+            let chat = {
+                let Ok(state) = state.lock() else {
+                    return;
+                };
+                normalize(&state.aliases, &update.from)
+            };
+            let text = match update.status {
+                PresenceStatus::Available => Some("online".to_string()),
+                _ => update.last_seen.map(|seen| {
+                    let at = local_time(seen.as_secs());
+                    let day = if at.date() == chrono::Local::now().date_naive() {
+                        "today".to_string()
+                    } else {
+                        at.format("%-d %b").to_string()
+                    };
+                    format!("last seen {day} at {}", at.format("%H:%M"))
+                }),
+            };
+            inbound.send(Inbound::Presence { chat, text }).await.ok();
+        }
+        Event::ArchiveUpdate(update) => {
+            if let Ok(state) = state.lock() {
+                let chat = normalize(&state.aliases, &update.jid);
+                db::set_archived(&state.db, &chat, update.action.archived.unwrap_or(false)).ok();
+            }
+            inbound.send(Inbound::Reload).await.ok();
+        }
+        Event::PinUpdate(update) => {
+            patch_flags(&state, &update.jid, update.action.pinned, None, None);
+            inbound.send(Inbound::Reload).await.ok();
+        }
+        Event::MuteUpdate(update) => {
+            patch_flags(&state, &update.jid, None, update.action.muted, None);
+            inbound.send(Inbound::Reload).await.ok();
+        }
+        Event::MarkChatAsReadUpdate(update) => {
+            let unread = if update.action.read.unwrap_or(true) { 0 } else { 1 };
+            patch_flags(&state, &update.jid, None, None, Some(unread));
+            inbound.send(Inbound::Reload).await.ok();
+        }
+        Event::IncomingCall(call) => match &call.action {
+            CallAction::Offer { caller_pn, .. } => {
+                let chat = {
+                    let Ok(state) = state.lock() else {
+                        return;
+                    };
+                    normalize(&state.aliases, caller_pn.as_ref().unwrap_or(&call.from))
+                };
+                calls.ring(call, chat);
+            }
+            CallAction::Terminate { call_id, .. } => calls.stop_ringing(call_id),
+            _ => {}
+        },
+        Event::MissedCall(call) => calls.stop_ringing(&call.call_id),
+        Event::CallEndedElsewhere(call) => calls.stop_ringing(&call.call_id),
+        _ => {}
+    }
+}
+
+fn patch_flags(state: &Shared, jid: &Jid, pinned: Option<bool>, muted: Option<bool>, unread: Option<u32>) {
+    let Ok(state) = state.lock() else {
+        return;
+    };
+    let chat = normalize(&state.aliases, jid);
+    db::save_chat(
+        &state.db,
+        &ChatPatch {
+            group: chat.ends_with("@g.us"),
+            jid: chat,
+            name: None,
+            pinned,
+            muted,
+            unread,
+            last_ts: None,
+            archived: None,
+        },
+    )
+    .ok();
+}
+
+async fn name_group(client: &Arc<Client>, state: &Shared, group: &str) {
+    let Ok(jid) = group.parse::<Jid>() else {
+        return;
+    };
+    let Ok(meta) = client.groups().fetch_metadata(&jid).await else {
+        return;
+    };
+    let Some(subject) = meta.subject.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Ok(state) = state.lock() {
+        db::save_chat(
+            &state.db,
+            &ChatPatch {
+                jid: group.to_string(),
+                name: Some(subject),
+                group: true,
+                pinned: None,
+                muted: None,
+                unread: None,
+                last_ts: None,
+                archived: None,
+            },
+        )
+        .ok();
+    }
+}
+
+fn normalize(aliases: &HashMap<String, String>, jid: &Jid) -> String {
+    let plain = jid.to_non_ad().to_string();
+    if jid.is_lid()
+        && let Some(pn) = aliases.get(&plain)
+    {
+        return pn.clone();
+    }
+    plain
+}
+
+fn remember_alias(state: &mut State, a: &Jid, b: &Jid) -> rusqlite::Result<()> {
+    let (lid, pn) = match (a.is_lid(), b.is_pn(), b.is_lid(), a.is_pn()) {
+        (true, true, _, _) => (a, b),
+        (_, _, true, true) => (b, a),
+        _ => return Ok(()),
+    };
+    let lid = lid.to_non_ad().to_string();
+    let pn = pn.to_non_ad().to_string();
+    if state.aliases.get(&lid) != Some(&pn) {
+        db::save_alias(&state.db, &lid, &pn)?;
+        state.aliases.insert(lid, pn);
+    }
+    Ok(())
+}
+
+fn skip_chat(jid: &Jid) -> bool {
+    jid.is_status_broadcast() || jid.is_newsletter() || jid.is_broadcast_list()
+}
+
+fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Live> {
+    let mut live = Live::default();
+    for inbound in batch.iter() {
+        let info = &inbound.info;
+        let source = &info.source;
+        if skip_chat(&source.chat) {
+            continue;
+        }
+        if let Some(alt) = &source.sender_alt {
+            remember_alias(state, &source.sender, alt)?;
+        }
+        let chat = normalize(&state.aliases, &source.chat);
+        let content = match parse(&inbound.message) {
+            Parsed::Content(content) => content,
+            Parsed::Edit { target, text } => {
+                db::apply_edit(&state.db, &chat, &target, &text)?;
+                live.changes.push(Change {
+                    chat,
+                    wire_id: target,
+                    text: Some(text),
+                    revoked: false,
+                });
+                continue;
+            }
+            Parsed::Revoke { target } => {
+                db::apply_revoke(&state.db, &chat, &target)?;
+                live.changes.push(Change {
+                    chat,
+                    wire_id: target,
+                    text: None,
+                    revoked: true,
+                });
+                continue;
+            }
+            Parsed::Reaction { target, emoji } => {
+                let sender = if source.is_from_me {
+                    "me".to_string()
+                } else {
+                    normalize(&state.aliases, &source.sender)
+                };
+                db::save_reaction(&state.db, &chat, &target, &sender, &emoji)?;
+                live.threads.push(chat);
+                continue;
+            }
+            Parsed::PollVote { poll_id, payload, iv } => {
+                live.votes.push(PendingVote {
+                    chat,
+                    poll_id,
+                    voter: source.sender.to_non_ad(),
+                    payload,
+                    iv,
+                });
+                continue;
+            }
+            Parsed::Skip => continue,
+        };
+        let sender_jid = normalize(&state.aliases, &source.sender);
+        let group = source.is_group;
+        let push_name = info.push_name.to_string();
+        if !source.is_from_me && !push_name.is_empty() {
+            db::save_name(&state.db, &sender_jid, &push_name, NameRank::PushName)?;
+        }
+        let ts = info.timestamp.as_secs();
+        let known: bool = state
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM chats WHERE jid = ?1 AND last_ts > 0)", [&chat], |row| row.get(0))?;
+        live.unknown_chat |= !known;
+        if group && !state.named_groups.contains(&chat) {
+            let named: bool = state
+                .db
+                .query_row("SELECT EXISTS(SELECT 1 FROM chats WHERE jid = ?1 AND name != '')", [&chat], |row| row.get(0))?;
+            if !named {
+                live.new_groups.push(chat.clone());
+            }
+            state.named_groups.insert(chat.clone());
+        }
+        db::save_chat(
+            &state.db,
+            &ChatPatch {
+                jid: chat.clone(),
+                name: None,
+                group,
+                pinned: None,
+                muted: None,
+                unread: None,
+                last_ts: Some(ts),
+                archived: None,
+            },
+        )?;
+        if !source.is_from_me {
+            db::add_unread(&state.db, &chat, 1)?;
+        }
+        let sender_name = if source.is_from_me { String::new() } else { push_name };
+        if let Some(poll) = &content.poll {
+            let creator = if source.is_from_me {
+                state.me.clone()
+            } else {
+                sender_jid.clone()
+            };
+            db::save_poll(
+                &state.db,
+                &chat,
+                info.id.as_str(),
+                &db::StoredPoll {
+                    question: poll.question.clone(),
+                    options: poll.options.clone(),
+                    selectable: poll.selectable,
+                    secret: poll.secret.clone(),
+                    creator,
+                },
+            )?;
+        }
+        let attachment = attachment_of(&content);
+        let quote = content.quote.map(|(target, participant, text)| Quote {
+            target: target.map(Into::into),
+            sender: quote_sender(state, participant.as_deref()),
+            text: text.into(),
+        });
+        live.stored.push(StoredMessage {
+            chat,
+            sender_name: sender_name.clone(),
+            keys: content.keys,
+            thumb: content.thumb,
+            message: Message {
+                id: 0,
+                wire_id: Some(info.id.to_string().into()),
+                sender: if source.is_from_me {
+                    Sender::Me
+                } else if sender_name.is_empty() {
+                    Sender::Contact(phone_label(&sender_jid).into())
+                } else {
+                    Sender::Contact(sender_name.into())
+                },
+                sender_jid: Some(sender_jid.into()),
+                sent_at: local_time(ts),
+                text: content.text.into(),
+                media: content.media,
+                link: content.link,
+                quote,
+                delivery: if source.is_from_me { Delivery::Sent } else { Delivery::Read },
+                attachment,
+                edited: false,
+                revoked: false,
+                reactions: Vec::new(),
+            },
+        });
+    }
+    db::save_messages(&mut state.db, &live.stored)?;
+    Ok(live)
+}
+
+#[derive(Default)]
+struct Live {
+    stored: Vec<StoredMessage>,
+    new_groups: Vec<String>,
+    unknown_chat: bool,
+    changes: Vec<Change>,
+    threads: Vec<String>,
+    votes: Vec<PendingVote>,
+}
+
+struct PendingVote {
+    chat: String,
+    poll_id: String,
+    voter: Jid,
+    payload: Vec<u8>,
+    iv: Vec<u8>,
+}
+
+async fn record_vote(client: &Arc<Client>, state: &Shared, vote: PendingVote) -> Option<String> {
+    let poll = state.lock().ok().and_then(|state| db::poll(&state.db, &vote.chat, &vote.poll_id))?;
+    let secret = poll.secret?;
+    let creator = poll.creator.parse::<Jid>().ok()?;
+    let hashes = client
+        .polls()
+        .decrypt_vote_raw(
+            PollVoteCiphertext {
+                enc_payload: &vote.payload,
+                enc_iv: &vote.iv,
+            },
+            &secret,
+            &vote.poll_id,
+            &creator,
+            &vote.voter,
+        )
+        .await
+        .ok()?;
+    let state = state.lock().ok()?;
+    let voter = normalize(&state.aliases, &vote.voter);
+    let voter = if voter == state.me { "me".to_string() } else { voter };
+    db::save_vote(&state.db, &vote.chat, &vote.poll_id, &voter, &hashes).ok()?;
+    Some(vote.chat)
+}
+
+pub struct Change {
+    pub chat: String,
+    pub wire_id: String,
+    pub text: Option<String>,
+    pub revoked: bool,
+}
+
+fn attachment_of(content: &Content) -> Option<Attachment> {
+    content.keys.as_ref().map(|_| Attachment {
+        width: content.width,
+        height: content.height,
+        thumb: content.thumb.as_deref().and_then(thumbnail),
+        path: None,
+        transfer: Transfer::Idle,
+    })
+}
+
+fn quote_sender(state: &State, participant: Option<&str>) -> Sender {
+    let Some(participant) = participant.filter(|p| !p.is_empty()) else {
+        return Sender::Me;
+    };
+    let jid = participant
+        .parse::<Jid>()
+        .map(|jid| normalize(&state.aliases, &jid))
+        .unwrap_or_else(|_| participant.to_string());
+    let name: Option<String> = state
+        .db
+        .query_row("SELECT name FROM names WHERE jid = ?1", [&jid], |row| row.get(0))
+        .ok();
+    Sender::Contact(name.unwrap_or_else(|| phone_label(&jid)).into())
+}
+
+fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqlite::Error> {
+    let mut failure = None;
+    let mut keep = |result: rusqlite::Result<()>| {
+        if let Err(error) = result {
+            failure.get_or_insert(error);
+        }
+    };
+    for mapping in &history.phone_number_to_lid_mappings {
+        if let (Some(pn), Some(lid)) = (&mapping.pn_jid, &mapping.lid_jid)
+            && let (Ok(pn), Ok(lid)) = (pn.parse::<Jid>(), lid.parse::<Jid>())
+        {
+            keep(remember_alias(state, &lid, &pn));
+        }
+    }
+    for push in &history.pushnames {
+        if let (Some(id), Some(name)) = (&push.id, &push.pushname)
+            && let Ok(jid) = id.parse::<Jid>()
+        {
+            let jid = normalize(&state.aliases, &jid);
+            keep(db::save_name(&state.db, &jid, name, NameRank::PushName));
+        }
+    }
+    let now = chrono::Local::now().timestamp();
+    for conversation in &history.conversations {
+        let Ok(raw) = conversation.id.parse::<Jid>() else {
+            continue;
+        };
+        if skip_chat(&raw) {
+            continue;
+        }
+        if let Some(pn) = conversation.pn_jid.as_ref().and_then(|pn| pn.parse::<Jid>().ok()) {
+            keep(remember_alias(state, &raw, &pn));
+        }
+        let chat = normalize(&state.aliases, &raw);
+        let group = raw.is_group();
+        let name = conversation
+            .name
+            .clone()
+            .or_else(|| conversation.display_name.clone())
+            .filter(|n| !n.is_empty());
+        let muted = conversation
+            .mute_end_time
+            .map(|end| end as i64 > now || end == u64::MAX);
+        let mut stored = Vec::new();
+        let mut later = Vec::new();
+        let mut last_ts = conversation.conversation_timestamp.map(|t| t as i64);
+        for item in &conversation.messages {
+            let Some(info) = item.message.as_option() else {
+                continue;
+            };
+            let Some(message) = info.message.as_option() else {
+                continue;
+            };
+            let content = match parse(message) {
+                Parsed::Content(content) => content,
+                Parsed::Skip => continue,
+                other => {
+                    later.push(other);
+                    continue;
+                }
+            };
+            let key = &info.key;
+            let Some(id) = key.id.clone() else {
+                continue;
+            };
+            let from_me = key.from_me.unwrap_or(false);
+            let ts = info.message_timestamp.map(|t| t as i64).unwrap_or(0);
+            last_ts = Some(last_ts.unwrap_or(0).max(ts));
+            let sender_raw = if group {
+                key.participant.clone().or_else(|| info.participant.clone())
+            } else if from_me {
+                None
+            } else {
+                Some(chat.clone())
+            };
+            let sender_jid = sender_raw.as_ref().map(|raw| {
+                raw.parse::<Jid>()
+                    .map(|jid| normalize(&state.aliases, &jid))
+                    .unwrap_or_else(|_| raw.clone())
+            });
+            let push_name = info.push_name.clone().unwrap_or_default();
+            if let (false, Some(jid)) = (from_me, &sender_jid) {
+                keep(db::save_name(&state.db, jid, &push_name, NameRank::PushName));
+            }
+            let delivery = match info.status.map(|status| status as i32) {
+                Some(5) | Some(6) => Delivery::Read,
+                Some(4) => Delivery::Delivered,
+                _ => Delivery::Sent,
+            };
+            if let Some(poll) = &content.poll {
+                let creator = if from_me {
+                    state.me.clone()
+                } else {
+                    sender_jid.clone().unwrap_or_else(|| chat.clone())
+                };
+                let secret = poll.secret.clone().or_else(|| info.message_secret.clone());
+                keep(db::save_poll(
+                    &state.db,
+                    &chat,
+                    &id,
+                    &db::StoredPoll {
+                        question: poll.question.clone(),
+                        options: poll.options.clone(),
+                        selectable: poll.selectable,
+                        secret,
+                        creator,
+                    },
+                ));
+                for update in &info.poll_updates {
+                    let Some(vote) = update.vote.as_option() else {
+                        continue;
+                    };
+                    let key = update.poll_update_message_key.as_option();
+                    let voter = history_actor(state, &chat, group, key);
+                    keep(db::save_vote(&state.db, &chat, &id, &voter, &vote.selected_options));
+                }
+            }
+            for reaction in &info.reactions {
+                let voter = history_actor(state, &chat, group, reaction.key.as_option());
+                let emoji = reaction.text.clone().unwrap_or_default();
+                keep(db::save_reaction(&state.db, &chat, &id, &voter, &emoji));
+            }
+            let attachment = attachment_of(&content);
+            let quote = content.quote.map(|(target, participant, text)| Quote {
+                target: target.map(Into::into),
+                sender: quote_sender(state, participant.as_deref()),
+                text: text.into(),
+            });
+            stored.push(StoredMessage {
+                chat: chat.clone(),
+                sender_name: push_name.clone(),
+                keys: content.keys,
+                thumb: content.thumb,
+                message: Message {
+                    id: 0,
+                    wire_id: Some(id.into()),
+                    sender: if from_me {
+                        Sender::Me
+                    } else {
+                        Sender::Contact(push_name.into())
+                    },
+                    sender_jid: sender_jid.map(Into::into),
+                    sent_at: local_time(ts),
+                    text: content.text.into(),
+                    media: content.media,
+                    link: content.link,
+                    quote,
+                    delivery: if from_me { delivery } else { Delivery::Read },
+                    attachment,
+                    edited: false,
+                    revoked: false,
+                    reactions: Vec::new(),
+                },
+            });
+        }
+        keep(db::save_chat(
+            &state.db,
+            &ChatPatch {
+                jid: chat.clone(),
+                name,
+                group,
+                pinned: conversation.pinned.map(|p| p > 0),
+                muted,
+                unread: conversation.unread_count,
+                last_ts,
+                archived: conversation.archived,
+            },
+        ));
+        keep(db::save_messages(&mut state.db, &stored));
+        for change in later {
+            match change {
+                Parsed::Edit { target, text } => {
+                    keep(db::apply_edit(&state.db, &chat, &target, &text));
+                }
+                Parsed::Revoke { target } => {
+                    keep(db::apply_revoke(&state.db, &chat, &target));
+                }
+                _ => {}
+            }
+        }
+    }
+    failure
+}
+
+fn history_actor(state: &State, chat: &str, group: bool, key: Option<&wa::MessageKey>) -> String {
+    let Some(key) = key else {
+        return chat.to_string();
+    };
+    if key.from_me.unwrap_or(false) {
+        return "me".to_string();
+    }
+    let raw = if group { key.participant.clone() } else { Some(chat.to_string()) };
+    raw.and_then(|raw| raw.parse::<Jid>().ok())
+        .map(|jid| normalize(&state.aliases, &jid))
+        .unwrap_or_else(|| chat.to_string())
+}
+
+struct PollDraft {
+    question: String,
+    options: Vec<String>,
+    selectable: u32,
+    secret: Option<Vec<u8>>,
+}
+
+struct Content {
+    poll: Option<PollDraft>,
+    text: String,
+    media: Media,
+    link: Option<LinkPreview>,
+    quote: Option<(Option<String>, Option<String>, String)>,
+    keys: Option<MediaKeys>,
+    thumb: Option<Vec<u8>>,
+    width: u32,
+    height: u32,
+}
+
+enum Parsed {
+    Content(Content),
+    Reaction { target: String, emoji: String },
+    PollVote { poll_id: String, payload: Vec<u8>, iv: Vec<u8> },
+    Edit { target: String, text: String },
+    Revoke { target: String },
+    Skip,
+}
+
+fn vcard_number(vcard: &str) -> String {
+    vcard
+        .lines()
+        .find(|line| line.to_ascii_uppercase().starts_with("TEL"))
+        .and_then(|line| line.rsplit(':').next())
+        .map(|number| number.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn size_label(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.),
+        Some(b) => format!("{} KB", (b / 1024).max(1)),
+        None => String::new(),
+    }
+}
+
+fn summary_text(message: &wa::Message) -> String {
+    match parse(message) {
+        Parsed::Content(content) if content.text.is_empty() => {
+            content.media.summary().map(|s| s.to_string()).unwrap_or_default()
+        }
+        Parsed::Content(content) => content.text,
+        _ => String::new(),
+    }
+}
+
+fn keys(
+    kind: &str,
+    direct_path: &Option<String>,
+    media_key: &Option<Vec<u8>>,
+    sha: &Option<Vec<u8>>,
+    enc: &Option<Vec<u8>>,
+    len: Option<u64>,
+    mime: &Option<String>,
+) -> Option<MediaKeys> {
+    Some(MediaKeys {
+        direct_path: direct_path.clone()?,
+        media_key: media_key.clone()?,
+        sha: sha.clone()?,
+        enc: enc.clone(),
+        len: len.unwrap_or(0),
+        kind: kind.to_string(),
+        mime: mime.clone().unwrap_or_default(),
+    })
+}
+
+fn parse(message: &wa::Message) -> Parsed {
+    let base = message.get_base_message();
+    if let Some(protocol) = base.protocol_message.as_option() {
+        let target = protocol.key.as_option().and_then(|key| key.id.clone());
+        let Some(target) = target else {
+            return Parsed::Skip;
+        };
+        return match protocol.r#type.map(|kind| kind as i32) {
+            Some(0) => Parsed::Revoke { target },
+            Some(14) => match protocol.edited_message.as_option() {
+                Some(edited) => Parsed::Edit {
+                    target,
+                    text: summary_text(edited),
+                },
+                None => Parsed::Skip,
+            },
+            _ => Parsed::Skip,
+        };
+    }
+    if let Some(reaction) = base.reaction_message.as_option() {
+        let target = reaction.key.as_option().and_then(|key| key.id.clone());
+        return match target {
+            Some(target) => Parsed::Reaction {
+                target,
+                emoji: reaction.text.clone().unwrap_or_default(),
+            },
+            None => Parsed::Skip,
+        };
+    }
+    if let Some(update) = base.poll_update_message.as_option() {
+        let poll_id = update.poll_creation_message_key.as_option().and_then(|key| key.id.clone());
+        let vote = update.vote.as_option();
+        return match (poll_id, vote.and_then(|v| v.enc_payload.clone()), vote.and_then(|v| v.enc_iv.clone())) {
+            (Some(poll_id), Some(payload), Some(iv)) => Parsed::PollVote { poll_id, payload, iv },
+            _ => Parsed::Skip,
+        };
+    }
+    let secret = message
+        .message_context_info
+        .as_option()
+        .and_then(|context| context.message_secret.clone());
+    let mut poll = None;
+    let mut text = base.text_content().unwrap_or_default().to_string();
+    let mut content_keys = None;
+    let mut thumb = None;
+    let mut width = 0;
+    let mut height = 0;
+    let caption = |value: &Option<String>| value.clone().unwrap_or_default();
+    let media = if let Some(image) = base.image_message.as_option() {
+        if text.is_empty() {
+            text = caption(&image.caption);
+        }
+        content_keys = keys("image", &image.direct_path, &image.media_key, &image.file_sha256, &image.file_enc_sha256, image.file_length, &image.mimetype);
+        thumb = image.jpeg_thumbnail.clone();
+        width = image.width.unwrap_or(0);
+        height = image.height.unwrap_or(0);
+        Media::Photo
+    } else if let Some(video) = base.video_message.as_option() {
+        if text.is_empty() {
+            text = caption(&video.caption);
+        }
+        content_keys = keys("video", &video.direct_path, &video.media_key, &video.file_sha256, &video.file_enc_sha256, video.file_length, &video.mimetype);
+        thumb = video.jpeg_thumbnail.clone();
+        width = video.width.unwrap_or(0);
+        height = video.height.unwrap_or(0);
+        Media::Video {
+            seconds: video.seconds.unwrap_or(0),
+        }
+    } else if let Some(audio) = base.audio_message.as_option() {
+        content_keys = keys("audio", &audio.direct_path, &audio.media_key, &audio.file_sha256, &audio.file_enc_sha256, audio.file_length, &audio.mimetype);
+        Media::Voice(VoiceNote {
+            seconds: audio.seconds.unwrap_or(0),
+            waveform: audio.waveform.clone().unwrap_or_default().into(),
+        })
+    } else if let Some(document) = base.document_message.as_option() {
+        if text.is_empty() {
+            text = caption(&document.caption);
+        }
+        content_keys = keys("document", &document.direct_path, &document.media_key, &document.file_sha256, &document.file_enc_sha256, document.file_length, &document.mimetype);
+        let name = document
+            .file_name
+            .clone()
+            .or_else(|| document.title.clone())
+            .unwrap_or_else(|| "Document".to_string());
+        Media::File(FileInfo {
+            name: name.into(),
+            meta: size_label(document.file_length).into(),
+        })
+    } else if let Some(location) = base.location_message.as_option() {
+        Media::Location {
+            lat: location.degrees_latitude.unwrap_or(0.),
+            lng: location.degrees_longitude.unwrap_or(0.),
+        }
+    } else if let Some(location) = base.live_location_message.as_option() {
+        Media::Location {
+            lat: location.degrees_latitude.unwrap_or(0.),
+            lng: location.degrees_longitude.unwrap_or(0.),
+        }
+    } else if let Some(sticker) = base.sticker_message.as_option() {
+        content_keys = keys("sticker", &sticker.direct_path, &sticker.media_key, &sticker.file_sha256, &sticker.file_enc_sha256, sticker.file_length, &sticker.mimetype);
+        width = sticker.width.unwrap_or(0);
+        height = sticker.height.unwrap_or(0);
+        Media::Sticker
+    } else if let Some(contact) = base.contact_message.as_option() {
+        let name = contact.display_name.clone().unwrap_or_default();
+        Media::Contact {
+            number: vcard_number(contact.vcard.as_deref().unwrap_or_default()).into(),
+            name: name.into(),
+        }
+    } else if let Some(contacts) = base.contacts_array_message.as_option() {
+        let first = contacts.contacts.first();
+        let name = first.and_then(|c| c.display_name.clone()).unwrap_or_default();
+        let more = contacts.contacts.len().saturating_sub(1);
+        Media::Contact {
+            name: if more > 0 { format!("{name} and {more} more") } else { name }.into(),
+            number: first
+                .map(|c| vcard_number(c.vcard.as_deref().unwrap_or_default()))
+                .unwrap_or_default()
+                .into(),
+        }
+    } else if let Some(created) = base
+        .poll_creation_message
+        .as_option()
+        .or_else(|| base.poll_creation_message_v2.as_option())
+        .or_else(|| base.poll_creation_message_v3.as_option())
+    {
+        let question = created.name.clone().unwrap_or_default();
+        let options: Vec<String> = created
+            .options
+            .iter()
+            .filter_map(|option| option.option_name.clone())
+            .collect();
+        poll = Some(PollDraft {
+            question: question.clone(),
+            options: options.clone(),
+            selectable: created.selectable_options_count.unwrap_or(1),
+            secret: secret.clone(),
+        });
+        Media::Poll(PollInfo {
+            question: question.into(),
+            options: options
+                .into_iter()
+                .map(|name| PollOption {
+                    name: name.into(),
+                    votes: 0,
+                    mine: false,
+                })
+                .collect(),
+            multiple: created.selectable_options_count.unwrap_or(1) != 1,
+        })
+    } else {
+        Media::None
+    };
+    if text.is_empty() && matches!(media, Media::None) {
+        return Parsed::Skip;
+    }
+    let mut link = None;
+    let mut quote = None;
+    if let Some(extended) = base.extended_text_message.as_option() {
+        if let Some(title) = extended.title.clone().filter(|t| !t.is_empty()) {
+            let url = extended.matched_text.clone().unwrap_or_default();
+            let domain = url
+                .split("//")
+                .nth(1)
+                .unwrap_or(&url)
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("www.")
+                .to_string();
+            link = Some(LinkPreview {
+                title: title.into(),
+                description: extended.description.clone().unwrap_or_default().into(),
+                domain: domain.into(),
+            });
+        }
+        if let Some(context) = extended.context_info.as_option()
+            && let Some(quoted) = context.quoted_message.as_option()
+        {
+            quote = Some((
+                context.stanza_id.clone(),
+                context.participant.clone(),
+                summary_text(quoted),
+            ));
+        }
+    }
+    Parsed::Content(Content {
+        poll,
+        text,
+        media,
+        link,
+        quote,
+        keys: content_keys,
+        thumb,
+        width,
+        height,
+    })
+}
