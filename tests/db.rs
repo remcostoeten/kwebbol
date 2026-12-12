@@ -145,6 +145,34 @@ fn search_covers_messages_older_than_the_initial_page() {
 }
 
 #[test]
+fn search_across_chats_returns_the_newest_matches_with_their_chat_and_sender() {
+    let database = TemporaryDatabase::new();
+    let connection = database.connection();
+    connection
+        .execute_batch(
+            "INSERT INTO names (jid, name, rank) VALUES ('ann@s.whatsapp.net', 'Ann', 2);
+             INSERT INTO messages (chat, wire_id, sender, from_me, ts, text)
+             VALUES ('ann@s.whatsapp.net', 'a1', 'ann@s.whatsapp.net', 0, 10, 'Lunch at noon?'),
+                    ('team@g.us', 'g1', '', 1, 20, 'No lunch today'),
+                    ('team@g.us', 'g2', '', 1, 30, 'Something else');
+             INSERT INTO messages (chat, wire_id, from_me, ts, text, revoked)
+             VALUES ('team@g.us', 'g3', 1, 40, 'lunch', 1);",
+        )
+        .expect("messages are stored");
+
+    let found = db::search_all_messages(connection, " LUNCH ", 10).expect("search succeeds");
+
+    let ids: Vec<_> = found.iter().map(|found| (found.chat.as_str(), found.wire_id.as_str())).collect();
+    assert_eq!(ids, vec![("team@g.us", "g1"), ("ann@s.whatsapp.net", "a1")]);
+    assert_eq!(found[0].sender, Sender::Me);
+    assert_eq!(found[1].sender, Sender::Contact("Ann".into()));
+    assert_eq!(found[1].ts, 10);
+    assert_eq!(found[1].text, "Lunch at noon?");
+    assert_eq!(db::search_all_messages(connection, "lunch", 1).expect("search succeeds").len(), 1);
+    assert!(db::search_all_messages(connection, "  ", 10).expect("search succeeds").is_empty());
+}
+
+#[test]
 fn thread_pages_and_chat_previews_keep_chronological_order() {
     let database = TemporaryDatabase::new();
     let connection = database.connection();

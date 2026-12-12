@@ -927,6 +927,54 @@ pub fn search_messages(db: &Connection, jid: &str, query: &str) -> rusqlite::Res
     rows.collect()
 }
 
+pub struct FoundMessage {
+    pub chat: String,
+    pub wire_id: String,
+    pub sender: Sender,
+    pub ts: i64,
+    pub text: String,
+}
+
+/**
+ * @name search_all_messages
+ * @description Searches the stored text of every chat, newest match first, up to a limit.
+ *
+ * @example
+ * let found = search_all_messages(&db, "meeting", 50)?;
+ */
+pub fn search_all_messages(db: &Connection, query: &str, limit: i64) -> rusqlite::Result<Vec<FoundMessage>> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = db.prepare_cached(
+        "SELECT m.chat, m.wire_id, m.sender, COALESCE(NULLIF(n.name, ''), NULLIF(m.sender_name, ''), ''),
+                m.from_me, m.ts, m.text
+         FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.revoked = 0 AND instr(lower(m.text), lower(?1)) > 0
+         ORDER BY m.ts DESC, m.rowid DESC LIMIT ?2",
+    )?;
+    let rows = statement.query_map(params![query, limit], |row| {
+        let sender_jid: String = row.get(2)?;
+        let sender_name: String = row.get(3)?;
+        let sender = if row.get::<_, bool>(4)? {
+            Sender::Me
+        } else if sender_name.is_empty() {
+            Sender::Contact(phone_label(&sender_jid).into())
+        } else {
+            Sender::Contact(sender_name.into())
+        };
+        Ok(FoundMessage {
+            chat: row.get(0)?,
+            wire_id: row.get(1)?,
+            sender,
+            ts: row.get(5)?,
+            text: row.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /**
  * @name load_contacts
  * @description Loads saved WhatsApp contact names and their ranking for in-memory searching.
