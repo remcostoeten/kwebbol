@@ -17,6 +17,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use crate::emoji::{self, Emoji};
 use crate::files::{PendingFile, can_paste};
 use crate::images::{Fit, picture};
+use crate::links::find_links;
 use crate::model::{
     Attachment, Chat, ChatId, Delivery, Media, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
     duration, today,
@@ -161,6 +162,7 @@ pub struct Conversation {
     compose: Option<Compose>,
     confirm_delete: Option<MessageId>,
     copied: Option<MessageId>,
+    link_choice: Option<(MessageId, usize)>,
     typing_since: Option<Instant>,
     typing_idle: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -281,6 +283,7 @@ impl Conversation {
             compose: None,
             confirm_delete: None,
             copied: None,
+            link_choice: None,
             typing_since: None,
             typing_idle: None,
             _subscriptions: subscriptions,
@@ -1355,24 +1358,39 @@ impl Conversation {
         if !matches!(message.media, Media::None) && !message.revoked {
             body = body.child(self.render_media(&message, nest, window, cx));
         }
+        let links = if message.revoked { Vec::new() } else { find_links(&message.text) };
         if let Some(link) = message.link.clone() {
-            body = body.child(
-                div()
-                    .w_full()
-                    .rounded(px(9.))
-                    .bg(themed_rgb(nest))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .text_size(text_px(12.5))
-                    .line_height(text_px(17.))
-                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(link.title))
-                    .when(!link.description.is_empty(), |el| {
-                        el.child(div().truncate().text_color(themed_rgb(SECONDARY)).child(link.description))
-                    })
-                    .when(!link.domain.is_empty(), |el| {
-                        el.child(div().text_size(text_px(11.5)).text_color(themed_rgb(tertiary())).child(link.domain))
-                    }),
-            );
+            let target: Option<SharedString> = links
+                .first()
+                .map(|range| message.text[range.clone()].to_string().into())
+                .or_else(|| (!link.domain.is_empty()).then(|| format!("https://{}", link.domain).into()));
+            let card = div()
+                .id(SharedString::from(format!("preview-{id}")))
+                .w_full()
+                .rounded(px(9.))
+                .bg(themed_rgb(nest))
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(text_px(12.5))
+                .line_height(text_px(17.))
+                .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(link.title.clone()))
+                .when(!link.description.is_empty(), |el| {
+                    el.child(div().truncate().text_color(themed_rgb(SECONDARY)).child(link.description))
+                })
+                .when(!link.domain.is_empty(), |el| {
+                    el.child(div().text_size(text_px(11.5)).text_color(themed_rgb(tertiary())).child(link.domain))
+                });
+            body = body.child(match target {
+                Some(target) => pressable(card, Role::Link, format!("Open {}", link.title))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(themed_rgb(MENU_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let target = target.clone();
+                        this.store.update(cx, |store, cx| store.open_outside(target, cx));
+                    }))
+                    .into_any_element(),
+                None => card.into_any_element(),
+            });
         }
         let text: Option<AnyElement> = if message.revoked {
             Some(
@@ -1383,16 +1401,14 @@ impl Conversation {
             )
         } else if !message.text.is_empty() {
             let ranges = if query.is_empty() { Vec::new() } else { find_ranges(&message.text, &query) };
-            let highlight = HighlightStyle {
-                color: Some(themed_rgb(ON_ACCENT).into()),
-                background_color: Some(themed_rgb(if current_match { STRONG } else { 0x8c8c8c }).into()),
-                ..Default::default()
-            };
-            Some(
-                StyledText::new(message.text.clone())
-                    .with_highlights(ranges.into_iter().map(|range| (range, highlight)))
-                    .into_any_element(),
-            )
+            let chosen = self.link_choice.filter(|(message, _)| *message == id).map(|(_, ix)| ix);
+            let styled = StyledText::new(message.text.clone())
+                .with_highlights(text_highlights(&links, &ranges, chosen, current_match));
+            Some(if links.is_empty() {
+                styled.into_any_element()
+            } else {
+                self.render_links(&message, links.clone(), chosen, styled, cx).into_any_element()
+            })
         } else {
             None
         };
@@ -1505,6 +1521,61 @@ impl Conversation {
             )
             .children(reactions)
             .when(picker_open, |el| el.child(self.reaction_picker(id, cx)))
+    }
+
+    fn render_links(
+        &self,
+        message: &Message,
+        links: Vec<Range<usize>>,
+        chosen: Option<usize>,
+        styled: StyledText,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = message.id;
+        let urls: Vec<SharedString> = links
+            .iter()
+            .map(|range| message.text[range.clone()].to_string().into())
+            .collect();
+        let count = urls.len();
+        let selected = chosen.unwrap_or(0).min(count - 1);
+        let label = if count > 1 {
+            format!(
+                "Open {}, link {} of {count}. Left and right choose another link.",
+                urls[selected],
+                selected + 1
+            )
+        } else {
+            format!("Open {}", urls[selected])
+        };
+        let store = self.store.clone();
+        let clicked = urls.clone();
+        let text = InteractiveText::new(SharedString::from(format!("text-{id}")), styled).on_click(
+            links,
+            move |ix, _, cx| {
+                if let Some(url) = clicked.get(ix).cloned() {
+                    store.update(cx, |store, cx| store.open_outside(url, cx));
+                }
+            },
+        );
+        pressable(div().id(SharedString::from(format!("links-{id}"))), Role::Link, label)
+            .rounded(px(4.))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.is_keyboard() {
+                    let url = urls[selected].clone();
+                    this.store.update(cx, |store, cx| store.open_outside(url, cx));
+                }
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let step = match event.keystroke.key.as_str() {
+                    "right" => 1,
+                    "left" => count - 1,
+                    _ => return,
+                };
+                this.link_choice = Some((id, (selected + step) % count));
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(text)
     }
 
     fn hover_actions(
@@ -3027,6 +3098,53 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stat
         .hover(|style| style.bg(themed_rgb(MENU_HOVER)).text_color(themed_rgb(STRONG)))
         .child(icon(glyph, 17., SECONDARY))
         .child(label)
+}
+
+fn text_highlights(
+    links: &[Range<usize>],
+    matches: &[Range<usize>],
+    chosen: Option<usize>,
+    current_match: bool,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let underline = Some(UnderlineStyle {
+        thickness: px(1.),
+        color: None,
+        wavy: false,
+    });
+    let found = HighlightStyle {
+        color: Some(themed_rgb(ON_ACCENT).into()),
+        background_color: Some(themed_rgb(if current_match { STRONG } else { 0x8c8c8c }).into()),
+        ..Default::default()
+    };
+    let picked = HighlightStyle {
+        color: Some(themed_rgb(ON_ACCENT).into()),
+        background_color: Some(themed_rgb(0x8c8c8c).into()),
+        underline,
+        ..Default::default()
+    };
+    let mut edges: Vec<usize> = links.iter().chain(matches).flat_map(|range| [range.start, range.end]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+        .windows(2)
+        .filter_map(|pair| {
+            let range = pair[0]..pair[1];
+            let covers = |outer: &Range<usize>| outer.start <= range.start && range.end <= outer.end;
+            let link = links.iter().position(covers);
+            let hit = matches.iter().any(covers);
+            let style = match (link, hit) {
+                (None, false) => return None,
+                (None, true) => found,
+                (Some(_), true) => HighlightStyle { underline, ..found },
+                (Some(ix), false) if chosen == Some(ix) => picked,
+                (Some(_), false) => HighlightStyle {
+                    underline,
+                    ..Default::default()
+                },
+            };
+            Some((range, style))
+        })
+        .collect()
 }
 
 /**
