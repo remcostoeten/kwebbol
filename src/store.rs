@@ -1644,6 +1644,93 @@ impl Store {
         true
     }
 
+    /**
+     * @name forward
+     * @description Sends a copy of a message in the open chat to other chats, marked as forwarded, and returns how many copies went out.
+     *
+     * @example
+     * let sent = store.forward(message.id, &[chat_id], cx);
+     */
+    pub fn forward(&mut self, message: MessageId, targets: &[ChatId], cx: &mut Context<Self>) -> usize {
+        let Some(from) = self.current.clone() else {
+            return 0;
+        };
+        let Some(source) = self
+            .chat(&from)
+            .and_then(|chat| chat.messages.iter().find(|m| m.id == message))
+            .filter(|m| m.can_forward())
+            .cloned()
+        else {
+            return 0;
+        };
+        let Some(wire_id) = source.wire_id.clone() else {
+            return 0;
+        };
+        let has_file = !matches!(source.media, Media::None);
+        let mut sent = 0;
+        for target in targets {
+            self.next_id += 1;
+            let local = self.next_id;
+            let attachment = has_file.then(|| match source.attachment.clone() {
+                Some(attachment) => Attachment {
+                    transfer: Transfer::Idle,
+                    ..attachment
+                },
+                None => Attachment {
+                    width: 0,
+                    height: 0,
+                    thumb: None,
+                    path: None,
+                    transfer: Transfer::Idle,
+                },
+            });
+            let file = has_file.then(|| wa::ForwardFile {
+                path: attachment.as_ref().and_then(|a| a.path.as_ref()).map(ToString::to_string),
+                name: match &source.media {
+                    Media::File(file) => Some(file.name.to_string()),
+                    _ => None,
+                },
+                voice: match &source.media {
+                    Media::Voice(note) => Some(note.clone()),
+                    _ => None,
+                },
+            });
+            let Some(chat) = self.chat_mut(target) else {
+                continue;
+            };
+            chat.messages.push(Message {
+                id: local,
+                wire_id: None,
+                sender: Sender::Me,
+                sender_jid: None,
+                sent_at: now(),
+                text: source.text.clone(),
+                media: source.media.clone(),
+                link: None,
+                quote: None,
+                delivery: Delivery::Pending,
+                attachment,
+                edited: false,
+                revoked: false,
+                reactions: Vec::new(),
+            });
+            self.bridge.send(Command::Forward {
+                chat: target.to_string(),
+                from: from.to_string(),
+                wire_id: wire_id.to_string(),
+                text: source.text.to_string(),
+                file,
+                local,
+            });
+            sent += 1;
+        }
+        if targets.contains(&from) {
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        self.changed(cx);
+        sent
+    }
+
     pub fn retry(&mut self, message: MessageId, cx: &mut Context<Self>) {
         let Some(chat_id) = self.current.clone() else {
             return;

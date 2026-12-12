@@ -1,4 +1,4 @@
-use kwebbol::model::HistorySync;
+use kwebbol::model::{Delivery, HistorySync, Media, Message, Sender, now};
 
 #[test]
 fn history_sync_stops_once_it_is_finished() {
@@ -28,4 +28,42 @@ fn history_sync_gives_up_only_when_nothing_new_arrived() {
     assert_eq!(sync.running(), Some(Some(60)));
     sync.give_up(second);
     assert_eq!(sync.running(), None);
+}
+
+fn message(text: &str, media: Media) -> Message {
+    Message {
+        id: 1,
+        wire_id: Some("ABC".into()),
+        sender: Sender::Me,
+        sender_jid: None,
+        sent_at: now(),
+        text: text.to_string().into(),
+        media,
+        link: None,
+        quote: None,
+        delivery: Delivery::Sent,
+        attachment: None,
+        edited: false,
+        revoked: false,
+        reactions: Vec::new(),
+    }
+}
+
+#[test]
+fn text_and_files_can_be_forwarded() {
+    assert!(message("hello", Media::None).can_forward());
+    assert!(message("", Media::Photo).can_forward());
+    assert!(message("", Media::Video { seconds: 3 }).can_forward());
+}
+
+#[test]
+fn unsent_deleted_and_empty_messages_cannot_be_forwarded() {
+    assert!(!message("", Media::None).can_forward());
+    assert!(!message("", Media::Sticker).can_forward());
+    let mut unsent = message("hello", Media::None);
+    unsent.wire_id = None;
+    assert!(!unsent.can_forward());
+    let mut deleted = message("hello", Media::None);
+    deleted.revoked = true;
+    assert!(!deleted.can_forward());
 }
