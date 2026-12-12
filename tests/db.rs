@@ -311,3 +311,50 @@ fn reopening_keeps_rows_and_adds_columns_that_an_older_version_lacks() {
         assert!(!archived);
     }
 }
+
+#[test]
+fn a_batch_keeps_its_other_writes_when_one_row_fails() {
+    let mut database = TemporaryDatabase::new();
+    let connection = database.connection.as_mut().expect("database is open");
+    let message = db::StoredMessage {
+        chat: "chat@s.whatsapp.net".to_string(),
+        sender_name: String::new(),
+        message: Message {
+            id: 0,
+            wire_id: Some("in-batch".into()),
+            sender: Sender::Me,
+            sender_jid: None,
+            sent_at: local_time(100),
+            text: "kept".into(),
+            media: Media::None,
+            link: None,
+            quote: None,
+            delivery: Delivery::Sent,
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+        },
+        keys: None,
+        thumb: None,
+    };
+
+    db::begin_batch(connection).expect("batch starts");
+    db::save_name(connection, "ann@s.whatsapp.net", "Ann", db::NameRank::PushName).expect("name is stored");
+    assert!(connection.execute("INSERT INTO meta (key, value) VALUES ('broken', NULL)", []).is_err());
+    db::save_messages(connection, &[message]).expect("messages are stored inside the batch");
+    db::end_batch(connection).expect("batch commits");
+
+    let reader = Connection::open(database.root.join("kwebbol/messages.db")).expect("second connection opens");
+    let names: i64 = reader
+        .query_row("SELECT count(*) FROM names", [], |row| row.get(0))
+        .expect("names are counted");
+    let texts: Vec<String> = reader
+        .query_row("SELECT group_concat(text) FROM messages", [], |row| row.get(0))
+        .map(|text: String| vec![text])
+        .expect("messages are read");
+    assert_eq!(names, 1);
+    assert_eq!(texts, vec!["kept".to_string()]);
+    assert!(connection.is_autocommit());
+    db::end_batch(connection).expect("ending twice does nothing");
+}

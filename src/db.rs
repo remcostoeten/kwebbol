@@ -421,8 +421,37 @@ pub fn add_unread(db: &Connection, jid: &str, count: u32) -> rusqlite::Result<()
     Ok(())
 }
 
+/**
+ * @name begin_batch
+ * @description Starts a transaction that groups many small writes, such as one part of the history sync.
+ *
+ * @example
+ * begin_batch(&db)?;
+ * save_name(&db, jid, name, NameRank::PushName)?;
+ * end_batch(&db)?;
+ */
+pub fn begin_batch(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("BEGIN IMMEDIATE")
+}
+
+/**
+ * @name end_batch
+ * @description Commits the writes since begin_batch. Does nothing when SQLite already ended the transaction after a failure.
+ *
+ * @example
+ * end_batch(&db)?;
+ */
+pub fn end_batch(db: &Connection) -> rusqlite::Result<()> {
+    if db.is_autocommit() {
+        return Ok(());
+    }
+    db.execute_batch("COMMIT").inspect_err(|_| {
+        db.execute_batch("ROLLBACK").ok();
+    })
+}
+
 pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlite::Result<()> {
-    let tx = db.transaction()?;
+    let tx = db.savepoint()?;
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO messages (chat, wire_id, sender, sender_name, from_me, ts, text, media, media_meta,
