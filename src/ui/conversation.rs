@@ -6,36 +6,37 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use gpui_kit::component::tooltip::Tooltip;
 
+use crate::emoji::{self, Emoji};
 use crate::model::{
     Attachment, ChatId, Delivery, Media, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
     duration, today,
 };
 use crate::palette::px;
 use crate::palette::*;
+use crate::smileys::{Draft, Replacement};
 use crate::store::{AfterDownload, Store, open_path};
 use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustration};
 
 use crate::assets::icon_path;
 use crate::ui::app::{NewChat, Search};
+use crate::ui::emoji::{EMOJI_FONT, EmojiPicker, PickerEvent};
 use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, tick};
 use crate::ui::recorder::{Recorder, RecorderEvent};
 use crate::voice::bars;
 
 const COLUMN: f32 = 900.;
-const EMOJI: [&str; 24] = [
-    "😀", "😂", "🥲", "😍", "😎", "🤔", "😴", "🙃", "👍", "🙏", "👏", "💪", "❤️", "🔥", "🎉", "✨",
-    "🎄", "🎁", "☕", "🍕", "🚲", "🏠", "📦", "🌧️",
-];
+const NAME_MATCHES: usize = 8;
 const MENU_REOPEN_GUARD: Duration = Duration::from_millis(200);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const FLASH_FOR: Duration = Duration::from_millis(900);
-const EMOJI_FONT: &str = "Noto Color Emoji";
 const BUBBLE_IN: u32 = 0x191919;
 const BUBBLE_OUT: u32 = 0x282828;
 const NEST_IN: u32 = 0x222222;
@@ -56,6 +57,12 @@ const LIGHTBOX_INK: u32 = 0xf2f2f2;
 const LIGHTBOX_QUIET: u32 = 0xb4b4b4;
 
 type OpenRecorder = (Entity<Recorder>, Subscription);
+
+struct Completion {
+    range: Range<usize>,
+    matches: Vec<&'static Emoji>,
+    selected: usize,
+}
 
 struct Playing {
     id: MessageId,
@@ -79,6 +86,10 @@ enum ThreadRow {
 pub struct Conversation {
     store: Entity<Store>,
     composer: Entity<TextareaState>,
+    draft: Draft,
+    kept_drafts: HashMap<ChatId, Draft>,
+    completion: Option<Completion>,
+    dismissed_name: Option<usize>,
     find: Entity<InputState>,
     chat_id: Option<ChatId>,
     rows: Vec<ThreadRow>,
@@ -86,6 +97,7 @@ pub struct Conversation {
     list: ListState,
     menu: Option<Menu>,
     menu_closed: Option<(Menu, Instant)>,
+    picker: Option<(Entity<EmojiPicker>, Subscription)>,
     flash: Option<MessageId>,
     find_open: bool,
     matches: Vec<String>,
@@ -148,8 +160,14 @@ impl Conversation {
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
+                        this.on_edit(window, cx);
                         this.on_typing(cx);
                         cx.notify()
+                    }
+                    InputEvent::Blur => {
+                        if this.completion.take().is_some() {
+                            cx.notify();
+                        }
                     }
                     InputEvent::PressEnter { shift: false, .. }
                         if this.store.read(cx).settings().enter_sends =>
@@ -159,6 +177,7 @@ impl Conversation {
                     _ => {}
                 }
             }),
+            cx.observe(&composer, |this, _, cx| this.follow_cursor(cx)),
             cx.subscribe_in(&find, window, |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => this.search(cx),
                 InputEvent::PressEnter { shift, .. } => {
@@ -170,6 +189,10 @@ impl Conversation {
         let mut conversation = Self {
             store,
             composer,
+            draft: Draft::default(),
+            kept_drafts: HashMap::new(),
+            completion: None,
+            dismissed_name: None,
             find,
             chat_id,
             rows: Vec::new(),
@@ -177,6 +200,7 @@ impl Conversation {
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
             menu: None,
             menu_closed: None,
+            picker: None,
             flash: None,
             find_open: false,
             matches: Vec::new(),
@@ -247,10 +271,17 @@ impl Conversation {
             None => SharedString::default(),
         };
         let placeholder = placeholder_for(&self.store, cx);
-        self.composer.update(cx, |state, cx| {
-            state.set_value(next, window, cx);
-            state.set_placeholder(placeholder, window, cx);
-        });
+        if let Some(previous) = &previous {
+            self.kept_drafts.insert(previous.clone(), std::mem::take(&mut self.draft));
+        }
+        let draft = id
+            .as_ref()
+            .and_then(|id| self.kept_drafts.remove(id))
+            .filter(|draft| draft.text() == &*next)
+            .unwrap_or_else(|| Draft::typed(&next));
+        self.set_draft(draft, window, cx);
+        self.composer
+            .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
         self.close_find(window, cx);
         self.compose = None;
         self.confirm_delete = None;
@@ -258,6 +289,7 @@ impl Conversation {
         self.keep_recording(previous, cx);
         self.stop_playback(cx);
         self.menu = None;
+        self.picker = None;
         self.rows.clear();
         self.rebuild(cx);
         self.thread_revision = self.store.read(cx).thread_revision();
@@ -268,6 +300,7 @@ impl Conversation {
         let Some(menu) = self.menu.take() else {
             return false;
         };
+        self.picker = None;
         self.menu_closed = Some((menu, Instant::now()));
         cx.notify();
         true
@@ -595,8 +628,141 @@ impl Conversation {
             self.menu_closed = None;
             return;
         }
+        self.picker = None;
         self.menu = Some(menu);
         cx.notify();
+    }
+
+    pub fn toggle_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_id.is_none() || self.recorder.is_some() {
+            return;
+        }
+        self.toggle_menu(Menu::Emoji, cx);
+        if self.menu != Some(Menu::Emoji) {
+            self.focus_composer(window, cx);
+            return;
+        }
+        let recent = self.store.read(cx).settings().recent_emoji.clone();
+        let picker = cx.new(|cx| EmojiPicker::new(recent, window, cx));
+        let events = cx.subscribe_in(&picker, window, |this, picker, event, window, cx| match event {
+            PickerEvent::Picked(glyph) => this.insert_emoji(*glyph, window, cx),
+            PickerEvent::Closed => {
+                let focused = picker.read(cx).is_focused(window, cx);
+                this.close_menu(cx);
+                if focused {
+                    this.focus_composer(window, cx);
+                }
+            }
+        });
+        self.picker = Some((picker, events));
+    }
+
+    fn set_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        let text = draft.text().to_string();
+        self.draft = draft;
+        self.completion = None;
+        self.dismissed_name = None;
+        self.composer
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+
+    fn on_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, cursor) = {
+            let composer = self.composer.read(cx);
+            (composer.value(), composer.cursor())
+        };
+        let replacement = match self.draft.update(&text, cursor) {
+            Some(typed) if typed.is_whitespace() && self.store.read(cx).settings().convert_smileys => {
+                self.draft.smiley_before(cursor)
+            }
+            Some(':') => self.draft.name_before(cursor),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            self.completion = None;
+            self.replace_text(replacement, cursor, window, cx);
+            return;
+        }
+        let Some(token) = self.draft.token(cursor) else {
+            self.completion = None;
+            self.dismissed_name = None;
+            return;
+        };
+        if self.dismissed_name == Some(token.range.start) {
+            return;
+        }
+        let matches = emoji::search(&token.query, NAME_MATCHES);
+        self.completion = (!matches.is_empty()).then_some(Completion {
+            range: token.range,
+            matches,
+            selected: 0,
+        });
+    }
+
+    fn replace_text(&mut self, replacement: Replacement, cursor: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Replacement { range, glyph } = replacement;
+        let cursor = range.start + glyph.len() + cursor.saturating_sub(range.end);
+        self.composer.update(cx, |state, cx| {
+            let text = state.value();
+            let start = text[..range.start].encode_utf16().count();
+            let end = start + text[range].encode_utf16().count();
+            state.replace_text_in_range(Some(start..end), glyph, window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+        });
+    }
+
+    fn follow_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(completion) = &self.completion else {
+            return;
+        };
+        let cursor = self.composer.read(cx).cursor();
+        if cursor <= completion.range.start || cursor > completion.range.end {
+            self.completion = None;
+            cx.notify();
+        }
+    }
+
+    fn step_name(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(completion) = &mut self.completion else {
+            return;
+        };
+        let count = completion.matches.len();
+        completion.selected = (completion.selected + if down { 1 } else { count - 1 }) % count;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn pick_name(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(completion) = self.completion.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        if let Some(picked) = completion.matches.get(ix.unwrap_or(completion.selected)) {
+            let cursor = completion.range.end;
+            let replacement = Replacement {
+                range: completion.range,
+                glyph: picked.glyph,
+            };
+            self.replace_text(replacement, cursor, window, cx);
+            self.remember_emoji(picked.glyph, cx);
+        }
+        cx.notify();
+    }
+
+    fn dismiss_names(&mut self, cx: &mut Context<Self>) {
+        if let Some(completion) = self.completion.take() {
+            self.dismissed_name = Some(completion.range.start);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn remember_emoji(&mut self, glyph: &'static str, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if store.settings().recent_emoji.first().is_none_or(|recent| recent != glyph) {
+                store.update_settings(|settings| settings.remember_emoji(glyph), cx);
+            }
+        });
     }
 
     fn ready(&self, cx: &App) -> bool {
@@ -604,7 +770,14 @@ impl Conversation {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer.read(cx).value();
+        let (mut text, cursor) = {
+            let composer = self.composer.read(cx);
+            (composer.value(), composer.cursor())
+        };
+        if self.store.read(cx).settings().convert_smileys {
+            self.draft.update(&text, cursor);
+            text = self.draft.convert().into();
+        }
         self.store.update(cx, |store, _| store.set_typing(false));
         self.typing_since = None;
         let sent = match self.compose.take() {
@@ -618,8 +791,7 @@ impl Conversation {
         if !sent {
             return;
         }
-        self.composer
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.set_draft(Draft::default(), window, cx);
         self.list.scroll_to_end();
         self.focus_composer(window, cx);
         cx.notify();
@@ -760,6 +932,7 @@ impl Conversation {
     fn insert_emoji(&mut self, emoji: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer
             .update(cx, |state, cx| state.insert(emoji, window, cx));
+        self.remember_emoji(emoji, cx);
         self.close_menu(cx);
         self.focus_composer(window, cx);
     }
@@ -1212,8 +1385,7 @@ impl Conversation {
             .map(|m| m.text.clone());
         if let Some(text) = text {
             self.compose = Some(Compose::Edit { id });
-            self.composer
-                .update(cx, |state, cx| state.set_value(text, window, cx));
+            self.set_draft(Draft::literal(&text), window, cx);
             self.focus_composer(window, cx);
             cx.notify();
         }
@@ -1224,8 +1396,7 @@ impl Conversation {
             return false;
         };
         if matches!(mode, Compose::Edit { .. }) {
-            self.composer
-                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.set_draft(Draft::default(), window, cx);
         }
         cx.notify();
         true
@@ -2145,12 +2316,23 @@ impl Conversation {
             return div().flex_none().pb(px(12.)).child(column().child(recorder.clone()));
         }
         let ready = self.ready(cx);
-        let field = div().py(px(6.5)).child(
-            Textarea::new(&self.composer)
-                .appearance(false)
-                .text_size(text_px(14.))
-                .line_height(text_px(21.)),
-        );
+        let field = div()
+            .py(px(6.5))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_name(true, cx)))
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_name(false, cx)))
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| this.dismiss_names(cx)))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| this.pick_name(None, window, cx)))
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if !action.shift && !action.secondary {
+                    this.pick_name(None, window, cx);
+                }
+            }))
+            .child(
+                Textarea::new(&self.composer)
+                    .appearance(false)
+                    .text_size(text_px(14.))
+                    .line_height(text_px(21.)),
+            );
 
         let send_label = if ready { "Send message" } else { "Record a voice note" };
         let send_button = pressable(div().id("send"), Role::Button, send_label)
@@ -2185,9 +2367,9 @@ impl Conversation {
             column()
                 .relative()
                 .children(self.render_compose_bar(cx))
-                .when(self.menu == Some(Menu::Emoji), |el| el.child(self.emoji_menu(cx)))
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .items_end()
                         .gap(px(12.))
@@ -2196,6 +2378,8 @@ impl Conversation {
                         .py(px(7.))
                         .rounded(px(10.))
                         .bg(themed_rgb(BAND))
+                        .children(self.picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(1)))
+                        .children(self.completion.as_ref().map(|completion| name_list(completion, cx)))
                         .child(
                             icon_button("attach", "plus", 19., false)
                                 .on_click(cx.listener(|this, _, _, cx| this.pick_file(cx))),
@@ -2207,43 +2391,14 @@ impl Conversation {
                                 .gap(px(4.))
                                 .child(
                                     icon_button("emoji", "emoji", 19., self.menu == Some(Menu::Emoji))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_menu(Menu::Emoji, cx)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_emoji(window, cx)
                                         })),
                                 )
                                 .child(send_button),
                         ),
                 ),
         )
-    }
-
-    fn emoji_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        deferred(
-            menu_panel(cx)
-                .bottom(px(54.))
-                .right(px(16.))
-                .w(px(260.))
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .children(EMOJI.iter().enumerate().map(|(ix, &emoji)| {
-                    pressable(div().id(("emoji", ix)), Role::Button, format!("Insert {emoji}"))
-                        .size(px(36.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(text_px(19.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(themed_rgb(MENU_HOVER)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.insert_emoji(emoji, window, cx)
-                        }))
-                        .font_family(EMOJI_FONT)
-                        .child(emoji)
-                })),
-        )
-        .with_priority(1)
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2453,6 +2608,57 @@ fn menu_panel(cx: &mut Context<Conversation>) -> Stateful<Div> {
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.close_menu(cx);
         }))
+}
+
+fn name_list(completion: &Completion, cx: &mut Context<Conversation>) -> AnyElement {
+    deferred(
+        div()
+            .id("emoji-names")
+            .role(Role::ListBox)
+            .aria_label("Emoji names")
+            .absolute()
+            .bottom(relative(1.))
+            .left(px(0.))
+            .mb(px(8.))
+            .w(px(340.))
+            .occlude()
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(themed_rgb(MENU))
+            .border_1()
+            .border_color(themed_rgb(MENU_LINE))
+            .children(completion.matches.iter().enumerate().map(|(ix, emoji)| {
+                let selected = ix == completion.selected;
+                div()
+                    .id(("emoji-name", ix))
+                    .role(Role::ListBoxOption)
+                    .aria_label(emoji.label)
+                    .aria_selected(selected)
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(themed_rgb(FOCUS)))
+                    .when(!selected, |el| el.hover(|style| style.bg(themed_rgb(MENU_HOVER))))
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick_name(Some(ix), window, cx)))
+                    .child(div().flex_none().font_family(EMOJI_FONT).text_size(text_px(17.)).child(emoji.glyph))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(emoji.label))
+                    .child(
+                        div()
+                            .max_w(px(130.))
+                            .truncate()
+                            .text_size(text_px(12.))
+                            .text_color(themed_rgb(tertiary()))
+                            .child(format!(":{}:", emoji.name())),
+                    )
+            })),
+    )
+    .with_priority(1)
+    .into_any_element()
 }
 
 fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stateful<Div> {

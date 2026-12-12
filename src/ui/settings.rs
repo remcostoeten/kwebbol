@@ -334,13 +334,14 @@ impl Render for SettingsPage {
             ("Larger text", "Increase interface text by 20%.", settings.large_text, |s| s.large_text = !s.large_text),
             ("High contrast", "Use brighter secondary text throughout the app.", settings.high_contrast, |s| s.high_contrast = !s.high_contrast),
         ];
-        let general: [(&str, &str, bool, fn(&mut Settings)); 6] = [
+        let general: [(&str, &str, bool, fn(&mut Settings)); 7] = [
             ("Notifications", "Show a desktop notification for new messages.", settings.notifications, |s| s.notifications = !s.notifications),
             ("Message previews", "Show the message text in notifications.", settings.notification_previews, |s| s.notification_previews = !s.notification_previews),
             ("Close to tray", "Closing the window keeps Kwebbel running in the tray.", settings.close_to_tray, |s| s.close_to_tray = !s.close_to_tray),
             ("Start minimized at login", "Start Kwebbel in the tray when you log in. Opening it yourself shows the window.", settings.start_minimized, |s| s.start_minimized = !s.start_minimized),
             ("Download photos automatically", "Fetch photos and stickers in the open chat.", settings.auto_download_photos, |s| s.auto_download_photos = !s.auto_download_photos),
             ("Enter sends", "Off: Enter adds a line and Ctrl Enter sends.", settings.enter_sends, |s| s.enter_sends = !s.enter_sends),
+            ("Convert smileys", "Turn smileys such as :-) into emoji.", settings.convert_smileys, |s| s.convert_smileys = !s.convert_smileys),
         ];
         let choices = div()
             .flex()

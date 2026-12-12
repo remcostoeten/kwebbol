@@ -40,7 +40,7 @@ const fn feature(coverage: Coverage, name: &'static str, note: &'static str) -> 
 
 pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "End-to-end encryption", "Kwebbel is a linked device, like WhatsApp Web."),
-    feature(Coverage::Covered, "Text messages and emoji", "Your unsent text is kept per chat until you quit."),
+    feature(Coverage::Covered, "Text messages and emoji", "Type a smiley or :name, or press Ctrl+E. Your unsent text is kept per chat until you quit."),
     feature(Coverage::Covered, "Replies", "Select a quoted message to jump to it."),
     feature(Coverage::Covered, "Edit and delete for everyone", "You can edit for 15 minutes after sending."),
     feature(Coverage::Covered, "Files", "Send any file and open the ones you receive."),
