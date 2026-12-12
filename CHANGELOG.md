@@ -9,6 +9,16 @@
 - Type a smiley such as :-) or a name such as :laugh for an emoji. Ctrl+E opens a searchable list of all of them.
 - The app starts faster, uses less memory in chats with many photos, and shows the running window when you open it again.
 - The chat stays where you scrolled when older messages load.
+- Search all chats at once with Ctrl+K.
+- Copy a message, or forward it to one or more chats.
+- Links in messages open in your browser.
+- Bold, italic and other WhatsApp formatting shows as in WhatsApp.
+- Mention people in groups.
+- React with any emoji.
+- Pause, skip and speed up voice notes.
+- Videos and GIFs play inside the app.
+- Disappearing messages are removed when their timer ends.
+- Messages stay unread while the window is not active.
 
 ## 0.1.0-alpha.7 - 2026-12-12
 

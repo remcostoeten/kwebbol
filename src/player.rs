@@ -1,10 +1,12 @@
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::Arc;
 
 use async_channel::Receiver;
 use serde::Deserialize;
+
+use crate::programs::program;
 
 pub const FRAME_RATE: f32 = 30.;
 const LONGEST_SIDE: u32 = 960;
@@ -214,7 +216,7 @@ fn shift_chunks(index: &mut [u8], within: Range<usize>, shift: &impl Fn(u64) -> 
  * let clip = probe(data.clone())?;
  */
 pub fn probe(data: Arc<[u8]>) -> Result<Clip, String> {
-    let mut child = Command::new("ffprobe")
+    let mut child = program("ffprobe")
         .args(["-v", "error", "-of", "json"])
         .args([
             "-show_entries",
@@ -257,7 +259,7 @@ impl Playback {
             "fps={FRAME_RATE},scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
         );
         let from = format!("{:.3}", from.max(0.));
-        let mut picture = Command::new("ffmpeg")
+        let mut picture = program("ffmpeg")
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -312,7 +314,7 @@ impl Drop for Playback {
 }
 
 fn hear(data: Arc<[u8]>, from: &str) -> Option<Child> {
-    let mut child = Command::new("ffplay")
+    let mut child = program("ffplay")
         .args([
             "-nodisp",
             "-vn",
