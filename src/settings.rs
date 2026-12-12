@@ -57,7 +57,7 @@ pub struct Shortcut {
 
 pub const MAIN_KEY: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
 
-pub const SHORTCUTS: [Shortcut; 19] = [
+pub const SHORTCUTS: [Shortcut; 28] = [
     Shortcut { name: "quit", label: "Quit Kwebbol", default: "ctrl-q" },
     Shortcut { name: "hide", label: "Close the window to the tray", default: "ctrl-w" },
     Shortcut { name: "search", label: "Search chats", default: "ctrl-k" },
@@ -77,6 +77,15 @@ pub const SHORTCUTS: [Shortcut; 19] = [
     Shortcut { name: "sidebar", label: "Collapse or expand the chat list", default: "ctrl-shift-b" },
     Shortcut { name: "about", label: "Changes and features", default: "ctrl-i" },
     Shortcut { name: "archive", label: "Archive or unarchive this chat", default: "ctrl-shift-a" },
+    Shortcut { name: "chat_1", label: "Open chat 1 in the list", default: "shift-1" },
+    Shortcut { name: "chat_2", label: "Open chat 2 in the list", default: "shift-2" },
+    Shortcut { name: "chat_3", label: "Open chat 3 in the list", default: "shift-3" },
+    Shortcut { name: "chat_4", label: "Open chat 4 in the list", default: "shift-4" },
+    Shortcut { name: "chat_5", label: "Open chat 5 in the list", default: "shift-5" },
+    Shortcut { name: "chat_6", label: "Open chat 6 in the list", default: "shift-6" },
+    Shortcut { name: "chat_7", label: "Open chat 7 in the list", default: "shift-7" },
+    Shortcut { name: "chat_8", label: "Open chat 8 in the list", default: "shift-8" },
+    Shortcut { name: "chat_9", label: "Open chat 9 in the list", default: "shift-9" },
 ];
 
 impl Settings {

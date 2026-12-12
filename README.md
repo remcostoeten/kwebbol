@@ -40,7 +40,7 @@ On a Mac, use `Cmd` wherever this page says `Ctrl`.
 
 Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. Kwebbol syncs chats after linking.
 
-Use the sidebar to select a chat or search for a contact. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
+Use the sidebar to select a chat or search for a contact. When no text field has the focus, `Shift+1` to `Shift+9` open the first nine chats in the list. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
 
 Open **Settings** with the gear at the top of the chat list, or with `Ctrl+,`, to enable 20% larger text or brighter secondary text. Accessibility switches can be reached with `Tab` and toggled with `Enter` or `Space`.
 

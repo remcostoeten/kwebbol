@@ -84,3 +84,11 @@ fn recent_emoji_are_unique_newest_first_and_limited() {
     assert_eq!(settings.recent_emoji[..3], ["10", "19", "18"]);
     assert_eq!(settings.recent_emoji.iter().filter(|emoji| *emoji == "10").count(), 1);
 }
+
+#[test]
+fn shift_and_a_number_open_the_first_nine_chats_by_default() {
+    let settings = Settings::default();
+    for place in 1..=9 {
+        assert_eq!(settings.shortcut(&format!("chat_{place}")), format!("shift-{place}"));
+    }
+}

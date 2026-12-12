@@ -1474,6 +1474,15 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+fn number_row_digit(keycode: Keycode) -> Option<char> {
+    match keycode.raw() {
+        raw @ 10..=18 => char::from_digit(raw - 9, 10),
+        19 => Some('0'),
+        _ => None,
+    }
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn keystroke_from_xkb(
     state: &State,
     mut modifiers: gpui::Modifiers,
@@ -1578,7 +1587,12 @@ pub(super) fn keystroke_from_xkb(
         }
     };
 
-    if modifiers.shift {
+    // Shift and a number key type a symbol that differs per layout, so bindings see the digit with shift.
+    let number = number_row_digit(keycode)
+        .filter(|_| modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform);
+    let key = number.map(String::from).unwrap_or(key);
+
+    if modifiers.shift && number.is_none() {
         // we only include the shift for upper-case letters by convention,
         // so don't include for numbers and symbols, but do include for
         // tab/enter, etc.

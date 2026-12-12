@@ -2075,6 +2075,10 @@ impl Conversation {
             .unwrap_or_default()
     }
 
+    pub fn emoji_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
     pub fn lightbox_open(&self) -> bool {
         self.lightbox.is_some()
     }
