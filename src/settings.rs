@@ -1,0 +1,223 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::palette::ColorTheme;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub notifications: bool,
+    pub notification_previews: bool,
+    pub close_to_tray: bool,
+    pub start_minimized: bool,
+    pub auto_download_photos: bool,
+    pub enter_sends: bool,
+    pub large_text: bool,
+    pub high_contrast: bool,
+    pub theme: ColorTheme,
+    pub microphone: String,
+    pub zoom: u32,
+    pub sidebar_width: Option<f32>,
+    pub sidebar_collapsed: bool,
+    pub shortcuts: BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            notifications: true,
+            notification_previews: true,
+            close_to_tray: true,
+            start_minimized: false,
+            auto_download_photos: true,
+            enter_sends: true,
+            large_text: false,
+            high_contrast: false,
+            theme: ColorTheme::Sand,
+            microphone: String::new(),
+            zoom: 100,
+            sidebar_width: None,
+            sidebar_collapsed: false,
+            shortcuts: BTreeMap::new(),
+        }
+    }
+}
+
+pub struct Shortcut {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub default: &'static str,
+}
+
+pub const SHORTCUTS: [Shortcut; 18] = [
+    Shortcut { name: "quit", label: "Quit Kwebbel", default: "ctrl-q" },
+    Shortcut { name: "hide", label: "Close the window to the tray", default: "ctrl-w" },
+    Shortcut { name: "search", label: "Search chats", default: "ctrl-k" },
+    Shortcut { name: "find", label: "Search in this chat", default: "ctrl-f" },
+    Shortcut { name: "next_chat", label: "Next chat", default: "alt-down" },
+    Shortcut { name: "previous_chat", label: "Previous chat", default: "alt-up" },
+    Shortcut { name: "attach", label: "Send a file", default: "ctrl-o" },
+    Shortcut { name: "voice", label: "Record a voice note", default: "ctrl-shift-r" },
+    Shortcut { name: "settings", label: "Settings", default: "ctrl-," },
+    Shortcut { name: "mute", label: "Mute or unmute this chat", default: "ctrl-shift-m" },
+    Shortcut { name: "pin", label: "Pin or unpin this chat", default: "ctrl-shift-p" },
+    Shortcut { name: "new_chat", label: "New chat", default: "ctrl-n" },
+    Shortcut { name: "zoom_in", label: "Zoom in", default: "ctrl-=" },
+    Shortcut { name: "zoom_out", label: "Zoom out", default: "ctrl--" },
+    Shortcut { name: "zoom_reset", label: "Normal size", default: "ctrl-0" },
+    Shortcut { name: "sidebar", label: "Collapse or expand the chat list", default: "ctrl-shift-b" },
+    Shortcut { name: "about", label: "Changes and features", default: "ctrl-i" },
+    Shortcut { name: "archive", label: "Archive or unarchive this chat", default: "ctrl-shift-a" },
+];
+
+impl Settings {
+    pub fn shortcut(&self, name: &str) -> String {
+        self.shortcuts
+            .get(name)
+            .cloned()
+            .or_else(|| SHORTCUTS.iter().find(|s| s.name == name).map(|s| s.default.to_string()))
+            .unwrap_or_default()
+    }
+}
+
+const ZOOM_STEPS: [u32; 10] = [50, 67, 80, 90, 100, 110, 125, 150, 175, 200];
+pub const SIDEBAR_RAIL: f32 = 76.;
+pub const SIDEBAR_NARROWEST: f32 = 260.;
+pub const SIDEBAR_WIDEST: f32 = 520.;
+const SIDEBAR_SNAPS_BELOW: f32 = 180.;
+const CONVERSATION_KEEPS: f32 = 320.;
+
+/**
+ * @name zoom_step
+ * @description The next zoom percentage up or down, stopping at the smallest and largest one.
+ *
+ * @example
+ * assert_eq!(zoom_step(100, true), 110);
+ */
+pub fn zoom_step(current: u32, larger: bool) -> u32 {
+    let next = if larger {
+        ZOOM_STEPS.into_iter().find(|step| *step > current)
+    } else {
+        ZOOM_STEPS.into_iter().rev().find(|step| *step < current)
+    };
+    next.unwrap_or(if larger { ZOOM_STEPS[ZOOM_STEPS.len() - 1] } else { ZOOM_STEPS[0] })
+}
+
+impl Settings {
+    /**
+     * @name sidebar_in
+     * @description The width of the chat list in a window of the given width, both at 100% zoom.
+     *
+     * @example
+     * let width = settings.sidebar_in(1280.);
+     */
+    pub fn sidebar_in(&self, window: f32) -> f32 {
+        if self.sidebar_collapsed {
+            return SIDEBAR_RAIL;
+        }
+        let usual = if window >= 1120. { 340. } else { 296. };
+        let widest = (window - CONVERSATION_KEEPS).clamp(SIDEBAR_NARROWEST, SIDEBAR_WIDEST);
+        self.sidebar_width.unwrap_or(usual).clamp(SIDEBAR_NARROWEST, widest)
+    }
+
+    /**
+     * @name drag_sidebar
+     * @description Moves the edge of the chat list. Below a certain width it snaps to a strip with only pictures.
+     *
+     * @example
+     * settings.drag_sidebar(400.);
+     */
+    pub fn drag_sidebar(&mut self, width: f32) {
+        self.sidebar_collapsed = width < SIDEBAR_SNAPS_BELOW;
+        if !self.sidebar_collapsed {
+            self.sidebar_width = Some(width.clamp(SIDEBAR_NARROWEST, SIDEBAR_WIDEST));
+        }
+    }
+}
+
+/**
+ * @name settings_path
+ * @description The settings file location, under XDG_CONFIG_HOME.
+ *
+ * @example
+ * let path = settings_path();
+ */
+pub fn settings_path() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("kwebbel/settings.json")
+}
+
+/**
+ * @name load
+ * @description Reads the settings file, falling back to defaults when it is missing or unreadable.
+ *
+ * @example
+ * let settings = load();
+ */
+pub fn load() -> Settings {
+    let mut settings: Settings = std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    settings.zoom = settings.zoom.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
+    crate::palette::set_ui_preferences(settings.large_text, settings.high_contrast, settings.theme, settings.zoom);
+    settings
+}
+
+/**
+ * @name save
+ * @description Writes the settings file, creating its folder when needed.
+ *
+ * @example
+ * save(&settings);
+ */
+pub fn save(settings: &Settings) -> std::io::Result<()> {
+    crate::palette::set_ui_preferences(settings.large_text, settings.high_contrast, settings.theme, settings.zoom);
+    save_to(&settings_path(), settings)
+}
+
+/**
+ * @name save_to
+ * @description Atomically writes settings to the given path.
+ *
+ * @example
+ * save_to(Path::new("/tmp/kwebbel-settings.json"), &settings)?;
+ */
+pub fn save_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let text = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    use std::io::Write;
+    if let Err(error) = file.write_all(text.as_bytes()).and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
