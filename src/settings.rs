@@ -14,6 +14,7 @@ pub struct Settings {
     pub start_minimized: bool,
     pub auto_download_photos: bool,
     pub enter_sends: bool,
+    pub convert_smileys: bool,
     pub large_text: bool,
     pub high_contrast: bool,
     pub theme: ColorTheme,
@@ -21,6 +22,7 @@ pub struct Settings {
     pub zoom: u32,
     pub sidebar_width: Option<f32>,
     pub sidebar_collapsed: bool,
+    pub recent_emoji: Vec<String>,
     pub shortcuts: BTreeMap<String, String>,
 }
 
@@ -33,6 +35,7 @@ impl Default for Settings {
             start_minimized: false,
             auto_download_photos: true,
             enter_sends: true,
+            convert_smileys: true,
             large_text: false,
             high_contrast: false,
             theme: ColorTheme::Sand,
@@ -40,6 +43,7 @@ impl Default for Settings {
             zoom: 100,
             sidebar_width: None,
             sidebar_collapsed: false,
+            recent_emoji: Vec::new(),
             shortcuts: BTreeMap::new(),
         }
     }
@@ -51,7 +55,7 @@ pub struct Shortcut {
     pub default: &'static str,
 }
 
-pub const SHORTCUTS: [Shortcut; 18] = [
+pub const SHORTCUTS: [Shortcut; 19] = [
     Shortcut { name: "quit", label: "Quit Kwebbel", default: "ctrl-q" },
     Shortcut { name: "hide", label: "Close the window to the tray", default: "ctrl-w" },
     Shortcut { name: "search", label: "Search chats", default: "ctrl-k" },
@@ -59,6 +63,7 @@ pub const SHORTCUTS: [Shortcut; 18] = [
     Shortcut { name: "next_chat", label: "Next chat", default: "alt-down" },
     Shortcut { name: "previous_chat", label: "Previous chat", default: "alt-up" },
     Shortcut { name: "attach", label: "Send a file", default: "ctrl-o" },
+    Shortcut { name: "emoji", label: "Choose an emoji", default: "ctrl-e" },
     Shortcut { name: "voice", label: "Record a voice note", default: "ctrl-shift-r" },
     Shortcut { name: "settings", label: "Settings", default: "ctrl-," },
     Shortcut { name: "mute", label: "Mute or unmute this chat", default: "ctrl-shift-m" },
@@ -82,6 +87,7 @@ impl Settings {
     }
 }
 
+const RECENT_EMOJI: usize = 16;
 const ZOOM_STEPS: [u32; 10] = [50, 67, 80, 90, 100, 110, 125, 150, 175, 200];
 pub const SIDEBAR_RAIL: f32 = 76.;
 pub const SIDEBAR_NARROWEST: f32 = 260.;
@@ -134,6 +140,19 @@ impl Settings {
         if !self.sidebar_collapsed {
             self.sidebar_width = Some(width.clamp(SIDEBAR_NARROWEST, SIDEBAR_WIDEST));
         }
+    }
+
+    /**
+     * @name remember_emoji
+     * @description Puts an emoji at the front of the recently used ones.
+     *
+     * @example
+     * settings.remember_emoji("🙂");
+     */
+    pub fn remember_emoji(&mut self, glyph: &str) {
+        self.recent_emoji.retain(|recent| recent != glyph);
+        self.recent_emoji.insert(0, glyph.to_string());
+        self.recent_emoji.truncate(RECENT_EMOJI);
     }
 }
 

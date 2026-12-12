@@ -72,3 +72,15 @@ fn dragged_chat_list_snaps_to_pictures_and_back() {
     settings.drag_sidebar(420.);
     assert_eq!(settings.sidebar_in(1280.), 420.);
 }
+
+#[test]
+fn recent_emoji_are_unique_newest_first_and_limited() {
+    let mut settings = Settings::default();
+    for code in 0..20 {
+        settings.remember_emoji(&code.to_string());
+    }
+    settings.remember_emoji("10");
+    assert_eq!(settings.recent_emoji.len(), 16);
+    assert_eq!(settings.recent_emoji[..3], ["10", "19", "18"]);
+    assert_eq!(settings.recent_emoji.iter().filter(|emoji| *emoji == "10").count(), 1);
+}

@@ -26,7 +26,7 @@ use crate::ui::status::{StatusClosed, StatusComposer};
 
 actions!(
     kwebbel,
-    [Quit, Hide, Search, Find, NextChat, PreviousChat, Attach, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
+    [Quit, Hide, Search, Find, NextChat, PreviousChat, Attach, OpenEmoji, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
 );
 
 const SIDEBAR_STEP: f32 = 24.;
@@ -83,7 +83,7 @@ pub struct Messenger {
  * bind_shortcuts(&settings, cx);
  */
 pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
-    let actions: [(&str, Box<dyn gpui_kit::Action>); 18] = [
+    let actions: [(&str, Box<dyn gpui_kit::Action>); 19] = [
         ("quit", Box::new(Quit)),
         ("hide", Box::new(Hide)),
         ("search", Box::new(Search)),
@@ -91,6 +91,7 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
         ("next_chat", Box::new(NextChat)),
         ("previous_chat", Box::new(PreviousChat)),
         ("attach", Box::new(Attach)),
+        ("emoji", Box::new(OpenEmoji)),
         ("voice", Box::new(Voice)),
         ("settings", Box::new(OpenSettings)),
         ("mute", Box::new(ToggleMute)),
@@ -959,6 +960,10 @@ impl Render for Messenger {
         .on_action(cx.listener(|this, _: &Attach, _, cx| {
             this.page = None;
             this.conversation.update(cx, |c, cx| c.pick_file(cx));
+        }))
+        .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
+            this.page = None;
+            this.conversation.update(cx, |c, cx| c.toggle_emoji(window, cx));
         }))
         .on_action(cx.listener(|this, _: &Voice, window, cx| {
             this.page = None;
