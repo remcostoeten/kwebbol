@@ -23,11 +23,12 @@ use crate::formatting::{self, Formatted, Mark};
 use crate::images::{Fit, picture};
 use crate::links::find_links;
 use crate::model::{
-    Attachment, Chat, ChatId, Delivery, Media, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
+    Attachment, Chat, ChatId, Delivery, Media, Member, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
     duration, today,
 };
 use crate::palette::px;
 use crate::palette::*;
+use crate::mentions::{mention_query, mention_ranges, search_members};
 use crate::smileys::{Draft, Replacement};
 use crate::store::{AfterDownload, FileDetails, Store};
 use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustration};
@@ -73,8 +74,22 @@ pub struct ForwardMessage(pub MessageId);
 
 struct Completion {
     range: Range<usize>,
-    matches: Vec<&'static Emoji>,
+    choices: Choices,
     selected: usize,
+}
+
+enum Choices {
+    Emoji(Vec<&'static Emoji>),
+    Members(Vec<Member>),
+}
+
+impl Choices {
+    fn len(&self) -> usize {
+        match self {
+            Choices::Emoji(emoji) => emoji.len(),
+            Choices::Members(members) => members.len(),
+        }
+    }
 }
 
 struct Playing {
@@ -150,6 +165,7 @@ pub struct Conversation {
     pending: HashMap<ChatId, Vec<PendingFile>>,
     completion: Option<Completion>,
     dismissed_name: Option<usize>,
+    mentioned: Vec<Member>,
     find: Entity<InputState>,
     chat_id: Option<ChatId>,
     rows: Vec<ThreadRow>,
@@ -274,6 +290,7 @@ impl Conversation {
             pending: HashMap::new(),
             completion: None,
             dismissed_name: None,
+            mentioned: Vec::new(),
             find,
             chat_id,
             rows: Vec::new(),
@@ -1009,6 +1026,7 @@ impl Conversation {
         self.draft = draft;
         self.completion = None;
         self.dismissed_name = None;
+        self.mentioned.clear();
         self.composer
             .update(cx, |state, cx| state.set_value(text, window, cx));
     }
@@ -1025,9 +1043,25 @@ impl Conversation {
             Some(':') => self.draft.name_before(cursor),
             _ => None,
         };
-        if let Some(replacement) = replacement {
+        if let Some(Replacement { range, glyph }) = replacement {
             self.completion = None;
-            self.replace_text(replacement, cursor, window, cx);
+            self.replace_text(range, glyph, cursor, window, cx);
+            return;
+        }
+        let in_group = self.store.read(cx).current().is_some_and(|chat| chat.group);
+        if let Some((range, query)) = mention_query(&text, cursor).filter(|_| in_group) {
+            if self.dismissed_name == Some(range.start) {
+                return;
+            }
+            let members: Vec<Member> = search_members(self.store.read(cx).members(), query, NAME_MATCHES)
+                .into_iter()
+                .cloned()
+                .collect();
+            self.completion = (!members.is_empty()).then_some(Completion {
+                range,
+                choices: Choices::Members(members),
+                selected: 0,
+            });
             return;
         }
         let Some(token) = self.draft.token(cursor) else {
@@ -1041,13 +1075,19 @@ impl Conversation {
         let matches = emoji::search(&token.query, NAME_MATCHES);
         self.completion = (!matches.is_empty()).then_some(Completion {
             range: token.range,
-            matches,
+            choices: Choices::Emoji(matches),
             selected: 0,
         });
     }
 
-    fn replace_text(&mut self, replacement: Replacement, cursor: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Replacement { range, glyph } = replacement;
+    fn replace_text(
+        &mut self,
+        range: Range<usize>,
+        glyph: &str,
+        cursor: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cursor = range.start + glyph.len() + cursor.saturating_sub(range.end);
         self.composer.update(cx, |state, cx| {
             let text = state.value();
@@ -1073,7 +1113,7 @@ impl Conversation {
         let Some(completion) = &mut self.completion else {
             return;
         };
-        let count = completion.matches.len();
+        let count = completion.choices.len();
         completion.selected = (completion.selected + if down { 1 } else { count - 1 }) % count;
         cx.stop_propagation();
         self.redraw_composer(cx);
@@ -1084,14 +1124,24 @@ impl Conversation {
             return;
         };
         cx.stop_propagation();
-        if let Some(picked) = completion.matches.get(ix.unwrap_or(completion.selected)) {
-            let cursor = completion.range.end;
-            let replacement = Replacement {
-                range: completion.range,
-                glyph: picked.glyph,
-            };
-            self.replace_text(replacement, cursor, window, cx);
-            self.remember_emoji(picked.glyph, cx);
+        let ix = ix.unwrap_or(completion.selected);
+        let cursor = completion.range.end;
+        match completion.choices {
+            Choices::Emoji(matches) => {
+                if let Some(picked) = matches.get(ix) {
+                    self.replace_text(completion.range, picked.glyph, cursor, window, cx);
+                    self.remember_emoji(picked.glyph, cx);
+                }
+            }
+            Choices::Members(members) => {
+                if let Some(picked) = members.into_iter().nth(ix) {
+                    let insert = format!("@{} ", picked.name);
+                    self.replace_text(completion.range, &insert, cursor, window, cx);
+                    if !self.mentioned.iter().any(|member| member.jid == picked.jid) {
+                        self.mentioned.push(picked);
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -1146,7 +1196,8 @@ impl Conversation {
             None => None,
         };
         let sent = if files.is_empty() {
-            self.store.update(cx, |store, cx| store.send(text, reply, cx))
+            let mentions = std::mem::take(&mut self.mentioned);
+            self.store.update(cx, |store, cx| store.send(text, reply, mentions, cx))
         } else {
             self.send_files(files, text, reply, cx);
             true
@@ -1563,7 +1614,8 @@ impl Conversation {
                 .filter(|(_, mark)| *mark == Mark::Code)
                 .map(|(range, _)| (range.clone(), mono.clone()))
                 .collect();
-            let highlights = text_highlights(&links, &ranges, &marks, chosen, current_match);
+            let mentions = mention_ranges(&shown, &message.mentions);
+            let highlights = text_highlights(&links, &ranges, &marks, &mentions, chosen, current_match);
             let urls: Vec<SharedString> = links.iter().map(|range| shown[range.clone()].to_string().into()).collect();
             let styled = StyledText::new(shown)
                 .with_highlights(highlights)
@@ -3331,11 +3383,64 @@ fn menu_panel(cx: &mut Context<Conversation>) -> Stateful<Div> {
 }
 
 fn name_list(completion: &Completion, cx: &mut Context<Conversation>) -> AnyElement {
+    let row = |ix: usize, label: SharedString, cx: &mut Context<Conversation>| {
+        let selected = ix == completion.selected;
+        div()
+            .id(("emoji-name", ix))
+            .role(Role::ListBoxOption)
+            .aria_label(label)
+            .aria_selected(selected)
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .when(selected, |el| el.bg(themed_rgb(FOCUS)))
+            .when(!selected, |el| el.hover(|style| style.bg(themed_rgb(MENU_HOVER))))
+            .on_click(cx.listener(move |this, _, window, cx| this.pick_name(Some(ix), window, cx)))
+    };
+    let (label, rows): (&str, Vec<AnyElement>) = match &completion.choices {
+        Choices::Emoji(matches) => (
+            "Emoji names",
+            matches
+                .iter()
+                .enumerate()
+                .map(|(ix, emoji)| {
+                    row(ix, emoji.label.into(), cx)
+                        .child(div().flex_none().font_family(EMOJI_FONT).text_size(text_px(17.)).child(emoji.glyph))
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(emoji.label))
+                        .child(
+                            div()
+                                .max_w(px(130.))
+                                .truncate()
+                                .text_size(text_px(12.))
+                                .text_color(themed_rgb(tertiary()))
+                                .child(format!(":{}:", emoji.name())),
+                        )
+                        .into_any_element()
+                })
+                .collect(),
+        ),
+        Choices::Members(members) => (
+            "Group members",
+            members
+                .iter()
+                .enumerate()
+                .map(|(ix, member)| {
+                    row(ix, format!("Mention {}", member.name).into(), cx)
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(member.name.clone()))
+                        .into_any_element()
+                })
+                .collect(),
+        ),
+    };
     deferred(
         div()
             .id("emoji-names")
             .role(Role::ListBox)
-            .aria_label("Emoji names")
+            .aria_label(label)
             .absolute()
             .bottom(relative(1.))
             .left(px(0.))
@@ -3348,34 +3453,7 @@ fn name_list(completion: &Completion, cx: &mut Context<Conversation>) -> AnyElem
             .bg(themed_rgb(MENU))
             .border_1()
             .border_color(themed_rgb(MENU_LINE))
-            .children(completion.matches.iter().enumerate().map(|(ix, emoji)| {
-                let selected = ix == completion.selected;
-                div()
-                    .id(("emoji-name", ix))
-                    .role(Role::ListBoxOption)
-                    .aria_label(emoji.label)
-                    .aria_selected(selected)
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .cursor_pointer()
-                    .when(selected, |el| el.bg(themed_rgb(FOCUS)))
-                    .when(!selected, |el| el.hover(|style| style.bg(themed_rgb(MENU_HOVER))))
-                    .on_click(cx.listener(move |this, _, window, cx| this.pick_name(Some(ix), window, cx)))
-                    .child(div().flex_none().font_family(EMOJI_FONT).text_size(text_px(17.)).child(emoji.glyph))
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(emoji.label))
-                    .child(
-                        div()
-                            .max_w(px(130.))
-                            .truncate()
-                            .text_size(text_px(12.))
-                            .text_color(themed_rgb(tertiary()))
-                            .child(format!(":{}:", emoji.name())),
-                    )
-            })),
+            .children(rows),
     )
     .with_priority(1)
     .into_any_element()
@@ -3400,6 +3478,7 @@ fn text_highlights(
     links: &[Range<usize>],
     matches: &[Range<usize>],
     marks: &[(Range<usize>, Mark)],
+    mentions: &[(Range<usize>, bool)],
     chosen: Option<usize>,
     current_match: bool,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
@@ -3423,6 +3502,7 @@ fn text_highlights(
         .iter()
         .chain(matches)
         .chain(marks.iter().map(|(range, _)| range))
+        .chain(mentions.iter().map(|(range, _)| range))
         .flat_map(|range| [range.start, range.end])
         .collect();
     edges.sort_unstable();
@@ -3444,6 +3524,13 @@ fn text_highlights(
                     ..Default::default()
                 },
             };
+            if let Some((_, me)) = mentions.iter().find(|(outer, _)| covers(outer)) {
+                style.font_weight = Some(FontWeight::SEMIBOLD);
+                if *me && !hit {
+                    style.color = Some(themed_rgb(ON_ACCENT).into());
+                    style.background_color = Some(themed_rgb(ACCENT).into());
+                }
+            }
             let mut code = false;
             for (_, mark) in marks.iter().filter(|(outer, _)| covers(outer)) {
                 match mark {

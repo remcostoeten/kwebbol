@@ -222,6 +222,19 @@ pub struct Message {
     pub edited: bool,
     pub revoked: bool,
     pub reactions: Vec<Reaction>,
+    pub mentions: Vec<Mention>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mention {
+    pub name: SharedString,
+    pub me: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub jid: SharedString,
+    pub name: SharedString,
 }
 
 impl Message {
