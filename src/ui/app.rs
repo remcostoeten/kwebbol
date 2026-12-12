@@ -123,8 +123,8 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
 }
 
 impl Messenger {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = cx.new(Store::new);
+    pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = cx.new(|cx| Store::new(settings, cx));
         let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
         let conversation = cx.new(|cx| Conversation::new(store.clone(), window, cx));
         let call_bar = cx.new(|cx| CallBar::new(store.clone(), cx));
@@ -135,7 +135,35 @@ impl Messenger {
             unread: store.read(cx).unread_chats(),
             notifications: settings.notifications,
         };
-        let tray = crate::tray::start(tray_snapshot.clone(), actions.clone());
+        #[cfg(target_os = "linux")]
+        {
+            let actions = actions.clone();
+            let program = crate::running::Launch::current().program;
+            crate::running::listen(&crate::running::socket_path(), program, move |token| {
+                actions.try_send(Action::LaunchedAgain(token)).ok();
+            });
+        }
+        let hidden = crate::autostart::launched_at_login();
+        let tray = hidden
+            .then(|| crate::tray::start(tray_snapshot.clone(), actions.clone()))
+            .flatten();
+        if !hidden {
+            let (snapshot, actions) = (tray_snapshot.clone(), actions.clone());
+            cx.spawn(async move |this, cx| {
+                let tray = cx
+                    .background_executor()
+                    .spawn(async move { crate::tray::start(snapshot, actions) })
+                    .await;
+                this.update(cx, |this, _| {
+                    if let Some(tray) = &tray {
+                        tray.update(this.tray_snapshot.clone());
+                    }
+                    this.tray = tray;
+                })
+                .ok();
+            })
+            .detach();
+        }
         let subscriptions = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.subscribe_in(&store, window, Self::on_store),
@@ -175,7 +203,7 @@ impl Messenger {
             }
             !keep_running
         });
-        if crate::autostart::launched_at_login() && tray.is_some() {
+        if tray.is_some() {
             window.minimize_window();
         }
         conversation.update(cx, |conversation, cx| conversation.focus_composer(window, cx));
@@ -254,6 +282,13 @@ impl Messenger {
     fn tray_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Show => window.activate_window(),
+            Action::LaunchedAgain(token) => {
+                #[cfg(target_os = "linux")]
+                gpui_linux::set_activation_token(token);
+                #[cfg(not(target_os = "linux"))]
+                drop(token);
+                window.activate_window();
+            }
             Action::OpenChat(chat) => {
                 window.activate_window();
                 self.open_chat(chat.into(), window, cx);
@@ -940,6 +975,9 @@ impl Render for Messenger {
         if let Some(reason) = self.store.read(cx).closed().cloned() {
             return root.child(self.render_closed(reason, cx));
         }
+        if self.store.read(cx).opening() {
+            return root;
+        }
         let page = self.page.as_ref().map(|(page, _)| page.view());
         if !linked {
             return match page {
@@ -998,11 +1036,18 @@ impl Render for Messenger {
                     AnyView::from(self.sidebar.clone())
                         .cached(StyleRefinement::default().h_full().w(px(side)).flex_none()),
                 )
-                .child(
-                    page
-                        .unwrap_or_else(|| AnyView::from(self.conversation.clone()))
-                        .cached(StyleRefinement::default().h_full().flex_1().min_w(px(0.))),
-                )
+                .child(match page {
+                    Some(page) => page
+                        .cached(StyleRefinement::default().h_full().flex_1().min_w(px(0.)))
+                        .into_any_element(),
+                    None => div()
+                        .flex()
+                        .h_full()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(self.conversation.clone())
+                        .into_any_element(),
+                })
                 .child(self.render_edge(side, cx)),
         )
     }

@@ -6,6 +6,7 @@ use ksni::{Category, Icon, MenuItem, Status, ToolTip};
 #[derive(Clone, Debug)]
 pub enum Action {
     Show,
+    LaunchedAgain(String),
     OpenChat(String),
     ToggleNotifications,
     Quit,
@@ -169,7 +170,10 @@ pub struct Tray {
 
 impl Tray {
     pub fn update(&self, snapshot: Snapshot) {
-        self.handle.update(move |tray: &mut Item| tray.snapshot = snapshot);
+        let handle = self.handle.clone();
+        crate::worker::run_later(move || {
+            handle.update(move |tray: &mut Item| tray.snapshot = snapshot);
+        });
     }
 }
 

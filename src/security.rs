@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -12,6 +12,7 @@ use sha2::Sha256;
 const MEDIA_MAGIC: &[u8; 8] = b"KWEBENC1";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 static DATA_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+static KEY_LOADING: Mutex<()> = Mutex::new(());
 
 /**
  * @name data_key
@@ -21,6 +22,10 @@ static DATA_KEY: OnceLock<[u8; 32]> = OnceLock::new();
  * let key = data_key()?;
  */
 pub fn data_key() -> io::Result<[u8; 32]> {
+    if let Some(key) = DATA_KEY.get() {
+        return Ok(*key);
+    }
+    let _loading = KEY_LOADING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(key) = DATA_KEY.get() {
         return Ok(*key);
     }
@@ -75,6 +80,17 @@ pub(crate) fn sqlcipher_key(key: &[u8; 32]) -> String {
  * protect_database(&path, &data_key()?)?;
  */
 pub fn protect_database(path: &Path, key: &[u8; 32]) -> io::Result<()> {
+    open_protected(path, key).map(drop)
+}
+
+/**
+ * @name open_protected
+ * @description Does the same as protect_database and returns the connection it checked the key with.
+ *
+ * @example
+ * let db = open_protected(&path, &data_key()?)?;
+ */
+pub fn open_protected(path: &Path, key: &[u8; 32]) -> io::Result<Connection> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
         set_private_permissions(parent, true)?;
@@ -90,23 +106,18 @@ pub fn protect_database(path: &Path, key: &[u8; 32]) -> io::Result<()> {
         }
         options.open(path)?;
     }
-    if path.exists() && fs::metadata(path)?.len() > 0 && is_plaintext_database(path)? {
+    if fs::metadata(path)?.len() > 0 && is_plaintext_database(path)? {
         migrate_plaintext_database(path, key)?;
     }
-    if path.exists() {
-        let connection = keyed_connection(path, key).map_err(database_io_error)?;
-        connection
-            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
-            .map_err(invalid_database_key)
-            .map_err(database_io_error)?;
-        drop(connection);
-        secure_database_files(path)?;
-        let leftover = side_path(path, ".plaintext.bak");
-        if leftover.exists() {
-            fs::remove_file(leftover)?;
-        }
+    let connection = keyed_connection(path, key)
+        .map_err(invalid_database_key)
+        .map_err(database_io_error)?;
+    secure_database_files(path)?;
+    let leftover = side_path(path, ".plaintext.bak");
+    if leftover.exists() {
+        fs::remove_file(leftover)?;
     }
-    Ok(())
+    Ok(connection)
 }
 
 /**

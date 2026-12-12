@@ -27,6 +27,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "fs", 
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 whatsapp-rust = { version = "0.8.0", default-features = false, features = ["signal", "sqlite-storage", "tokio-native", "tokio-runtime", "tokio-transport", "ureq-client", "voip"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_linux = { package = "gpui-pre-linux", version = "0.3.16", default-features = false }
+
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
@@ -38,7 +41,14 @@ debug = false
 [profile.release]
 strip = true
 
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+
 [patch.crates-io]
+cosmic-text = { path = "vendor/cosmic-text" }
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
