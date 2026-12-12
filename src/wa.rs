@@ -27,6 +27,7 @@ use crate::model::{
 };
 
 const RECONNECT_AFTER: Duration = Duration::from_secs(5);
+const HISTORY_BATCH: usize = 2000;
 const STATUS_BACKGROUND: u32 = 0xFFB8693A;
 
 pub struct QuoteTarget {
@@ -1736,6 +1737,8 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
             failure.get_or_insert(error);
         }
     };
+    db::begin_batch(&state.db).ok();
+    let mut written = history.phone_number_to_lid_mappings.len() + history.pushnames.len();
     for mapping in &history.phone_number_to_lid_mappings {
         if let (Some(pn), Some(lid)) = (&mapping.pn_jid, &mapping.lid_jid)
             && let (Ok(pn), Ok(lid)) = (pn.parse::<Jid>(), lid.parse::<Jid>())
@@ -1898,6 +1901,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
             },
         ));
         keep(db::save_messages(&mut state.db, &stored));
+        written += 1 + stored.len() + later.len();
         for change in later {
             match change {
                 Parsed::Edit { target, text } => {
@@ -1909,7 +1913,13 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                 _ => {}
             }
         }
+        if written >= HISTORY_BATCH {
+            keep(db::end_batch(&state.db));
+            db::begin_batch(&state.db).ok();
+            written = 0;
+        }
     }
+    keep(db::end_batch(&state.db));
     failure
 }
 
