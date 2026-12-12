@@ -41,6 +41,7 @@ const MENU_REOPEN_GUARD: Duration = Duration::from_millis(200);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const LOAD_OLDER_WITHIN: usize = 10;
 const FLASH_FOR: Duration = Duration::from_millis(900);
+const COPIED_FOR: Duration = Duration::from_millis(1500);
 const BUBBLE_IN: u32 = 0x191919;
 const BUBBLE_OUT: u32 = 0x282828;
 const NEST_IN: u32 = 0x222222;
@@ -156,6 +157,7 @@ pub struct Conversation {
     saved: Option<MessageId>,
     compose: Option<Compose>,
     confirm_delete: Option<MessageId>,
+    copied: Option<MessageId>,
     typing_since: Option<Instant>,
     typing_idle: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -272,6 +274,7 @@ impl Conversation {
             saved: None,
             compose: None,
             confirm_delete: None,
+            copied: None,
             typing_since: None,
             typing_idle: None,
             _subscriptions: subscriptions,
@@ -344,6 +347,7 @@ impl Conversation {
         self.close_find(window, cx);
         self.compose = None;
         self.confirm_delete = None;
+        self.copied = None;
         self.lightbox = None;
         self.keep_recording(previous, cx);
         self.stop_playback(cx);
@@ -1396,9 +1400,9 @@ impl Conversation {
             .child(body);
 
         let group = SharedString::from(format!("msg-{id}"));
-        let can_react = message.wire_id.is_some() && !message.revoked;
+        let has_actions = !message.revoked && (message.wire_id.is_some() || !message.text.is_empty());
         let picker_open = self.react_menu == Some(id);
-        let actions = can_react.then(|| self.hover_actions(&message, group.clone(), picker_open, cx).into_any_element());
+        let actions = has_actions.then(|| self.hover_actions(&message, group.clone(), picker_open, cx).into_any_element());
         let mut line: Vec<AnyElement> = Vec::with_capacity(2);
         line.push(bubble.into_any_element());
         if let Some(actions) = actions {
@@ -1473,7 +1477,10 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = message.id;
-        let mine = message.sender.is_me();
+        let sent = message.wire_id.is_some();
+        let mine = sent && message.sender.is_me();
+        let copyable = !message.text.is_empty();
+        let copied = self.copied == Some(id);
         let editable = mine
             && message.media.icon().is_none()
             && !message.text.is_empty()
@@ -1483,6 +1490,8 @@ impl Conversation {
             let label = match name {
                 "reply" => "Reply",
                 "react" => "React",
+                "copy" if copied => "Copied",
+                "copy" => "Copy text",
                 "edit" => "Edit message",
                 _ => "Delete message",
             };
@@ -1502,15 +1511,23 @@ impl Conversation {
             .flex()
             .flex_none()
             .gap(px(2.))
-            .when(!pinned && !confirming, |el| el.opacity(0.))
+            .when(!pinned && !confirming && !copied, |el| el.opacity(0.))
             .group_hover(group, |style| style.opacity(1.))
-            .child(button("reply", "reply").on_click(cx.listener(move |this, _, window, cx| {
-                this.start_reply(id, window, cx)
-            })))
-            .child(button("react", "emoji").on_click(cx.listener(move |this, _, _, cx| {
-                this.react_menu = if this.react_menu == Some(id) { None } else { Some(id) };
-                cx.notify();
-            })))
+            .when(sent, |el| {
+                el.child(button("reply", "reply").on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_reply(id, window, cx)
+                })))
+                .child(button("react", "emoji").on_click(cx.listener(move |this, _, _, cx| {
+                    this.react_menu = if this.react_menu == Some(id) { None } else { Some(id) };
+                    cx.notify();
+                })))
+            })
+            .when(copyable, |el| {
+                let text = message.text.clone();
+                el.child(button("copy", if copied { "one" } else { "copy" }).on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy_text(id, text.clone(), cx)
+                })))
+            })
             .when(editable, |el| {
                 el.child(button("edit", "edit").on_click(cx.listener(move |this, _, window, cx| {
                     this.start_edit(id, window, cx)
@@ -1544,6 +1561,23 @@ impl Conversation {
                     }))
                 })
             })
+    }
+
+    fn copy_text(&mut self, id: MessageId, text: SharedString, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        self.copied = Some(id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            this.update(cx, |this, cx| {
+                if this.copied == Some(id) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_reply(&mut self, id: MessageId, window: &mut Window, cx: &mut Context<Self>) {
