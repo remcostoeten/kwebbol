@@ -4625,8 +4625,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "kwebbel"
-version = "0.1.0-alpha.7"
+name = "kwebbol"
+version = "0.1.0-alpha.8"
 dependencies = [
  "async-channel",
  "chacha20poly1305",

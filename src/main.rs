@@ -1,3 +1,3 @@
 fn main() {
-    kwebbel::run();
+    kwebbol::run();
 }

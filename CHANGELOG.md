@@ -1,11 +1,20 @@
 # Changelog
 
+## 0.1.0-alpha.8 - 2026-12-12
+
+- Kwebbel is now called Kwebbol. Your chats, settings and downloads move along at the first start.
+- See your files before you send them, with a caption. Choose several at once, drop them on the chat or paste them.
+- MP4 and GIF files play in the chat of the other person.
+- Type a smiley such as :-) or a name such as :laugh for an emoji. Ctrl+E opens a searchable list of all of them.
+- The app starts faster, uses less memory in chats with many photos, and shows the running window when you open it again.
+- The chat stays where you scrolled when older messages load.
+
 ## 0.1.0-alpha.7 - 2026-12-12
 
 - Zoom the whole window with Ctrl and +, - or 0, or in Settings.
 - Drag the edge of the chat list to make it wider or narrower. Double-click the edge for the normal width.
 - A chat list that you drag small enough shows only pictures. Ctrl+Shift+B switches between the two.
-- "Start minimized" only applies when you log in to your computer. Opening Kwebbel yourself always shows the window.
+- "Start minimized" only applies when you log in to your computer. Opening Kwebbol yourself always shows the window.
 
 ## 0.1.0-alpha.6 - 2026-12-12
 
@@ -16,7 +25,7 @@
 
 ## 0.1.0-alpha.5 - 2026-12-12
 
-- Choose your microphone in Settings. Kwebbel uses it for calls and voice notes.
+- Choose your microphone in Settings. Kwebbol uses it for calls and voice notes.
 - Test your microphone with a live level, and listen back to yourself.
 - Test your camera with a live picture.
 
@@ -41,7 +50,7 @@
 - The window has its own minimize, maximize and close buttons, also when your desktop hides title bars.
 - The tray icon is redrawn as the mint chat bubble.
 - Received messages have a visible bubble in the Sand theme.
-- This page lists the changes and compares Kwebbel with WhatsApp.
+- This page lists the changes and compares Kwebbol with WhatsApp.
 
 ## 0.1.0-alpha.1 - 2026-12-12
 
@@ -50,4 +59,4 @@
 - Search the full history of the open chat.
 - Older messages load while you scroll.
 - Messages are shown as bubbles.
-- Kwebbel has its own app icon.
+- Kwebbol has its own app icon.

@@ -1,4 +1,4 @@
-use kwebbel::model::HistorySync;
+use kwebbol::model::HistorySync;
 
 #[test]
 fn history_sync_stops_once_it_is_finished() {

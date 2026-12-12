@@ -10,6 +10,7 @@ pub mod files;
 pub mod images;
 pub mod model;
 mod palette;
+pub mod renamed;
 #[cfg(target_os = "linux")]
 pub mod running;
 pub mod security;
@@ -31,14 +32,14 @@ use crate::ui::app::Messenger;
 
 /**
  * @name run
- * @description Starts Kwebbel, or prints the version when asked to with --version.
+ * @description Starts Kwebbol, or prints the version when asked to with --version.
  *
  * @example
- * kwebbel::run();
+ * kwebbol::run();
  */
 pub fn run() {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
-        println!("Kwebbel {}", env!("CARGO_PKG_VERSION"));
+        println!("Kwebbol {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     #[cfg(target_os = "linux")]
@@ -49,25 +50,27 @@ pub fn run() {
     store::preload();
     app.run(|cx| {
         init(cx);
+        renamed::move_settings();
         let settings = settings::load();
+        autostart::replace_former_entry(settings.start_minimized);
         palette::apply_theme(settings.theme, cx);
         ui::app::bind_shortcuts(&settings, cx);
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         let icon = Arc::new(
-            image::load_from_memory(include_bytes!("../assets/kwebbel.png"))
-                .expect("valid Kwebbel application icon")
+            image::load_from_memory(include_bytes!("../assets/kwebbol.png"))
+                .expect("valid Kwebbol application icon")
                 .to_rgba8(),
         );
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("Kwebbel".into()),
+                title: Some("Kwebbol".into()),
                 ..Default::default()
             }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(560.))),
             window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("kwebbel".into()),
+            app_id: Some("kwebbol".into()),
             icon: Some(icon),
             ..Default::default()
         };

@@ -92,7 +92,7 @@ pub(crate) fn open_microphone(
         .then(|| host.input_devices().ok()?.find(|device| device.id().is_ok_and(|id| id.id() == microphone)))
         .flatten();
     if chosen.is_none() && !microphone.is_empty() {
-        report("Your chosen microphone is not connected, so Kwebbel uses the system default".to_string());
+        report("Your chosen microphone is not connected, so Kwebbol uses the system default".to_string());
     }
     let device = chosen
         .or_else(|| host.default_input_device())

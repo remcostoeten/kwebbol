@@ -162,7 +162,7 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("kwebbel")
+    base.join("kwebbol")
 }
 
 /**
@@ -201,6 +201,30 @@ fn prepare(db: &Connection, path: &Path) -> rusqlite::Result<()> {
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     secure_sidecars(path)
+}
+
+/**
+ * @name follow_media_folder
+ * @description Points stored photos, files and profile pictures at the folder they were moved to. Runs once per move.
+ *
+ * @example
+ * follow_media_folder(&db, Path::new("/home/me/.cache/old"), Path::new("/home/me/.cache/new"))?;
+ */
+pub fn follow_media_folder(db: &Connection, old: &Path, new: &Path) -> rusqlite::Result<()> {
+    let (old, new) = (format!("{}/", old.display()), format!("{}/", new.display()));
+    if meta(db, "media_folder").as_deref() == Some(new.as_str()) {
+        return Ok(());
+    }
+    for (table, column) in [("messages", "local_path"), ("chats", "avatar")] {
+        db.execute(
+            &format!(
+                "UPDATE {table} SET {column} = ?2 || substr({column}, length(?1) + 1)
+                 WHERE substr({column}, 1, length(?1)) = ?1"
+            ),
+            params![old, new],
+        )?;
+    }
+    set_meta(db, "media_folder", &new)
 }
 
 /**

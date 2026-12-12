@@ -9,6 +9,8 @@ use hkdf::Hkdf;
 use rusqlite::{Connection, params};
 use sha2::Sha256;
 
+const APP_NAME: &str = "Kwebbol";
+const FORMER_NAME: &str = "Kwebbel";
 const MEDIA_MAGIC: &[u8; 8] = b"KWEBENC1";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 static DATA_KEY: OnceLock<[u8; 32]> = OnceLock::new();
@@ -33,28 +35,85 @@ pub fn data_key() -> io::Result<[u8; 32]> {
     Ok(*DATA_KEY.get_or_init(|| key))
 }
 
+fn keyring_entry(app: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(app, "local-data-key").map_err(|error| format!("could not access the system keyring: {error}"))
+}
+
+fn read_secret(app: &str) -> Result<Option<Vec<u8>>, String> {
+    match keyring_entry(app)?.get_secret() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(format!("could not read the system keyring: {error}")),
+    }
+}
+
+/**
+ * @name stored_key
+ * @description Reads the key for local data, also under the app's former name, without creating one.
+ *
+ * @example
+ * let key = stored_key()?;
+ */
+pub(crate) fn stored_key() -> Result<Option<[u8; 32]>, String> {
+    let secret = match read_secret(APP_NAME)? {
+        Some(secret) => Some(secret),
+        None => read_secret(FORMER_NAME)?,
+    };
+    secret
+        .map(|secret| {
+            <[u8; 32]>::try_from(secret).map_err(|_| "the stored database key has an invalid length".to_string())
+        })
+        .transpose()
+}
+
 fn load_data_key() -> Result<[u8; 32], String> {
-    let entry = keyring::Entry::new("Kwebbel", "local-data-key")
-        .map_err(|error| format!("could not access the system keyring: {error}"))?;
-    let secret = match entry.get_secret() {
-        Ok(secret) => secret,
-        Err(keyring::Error::NoEntry) => {
+    let entry = keyring_entry(APP_NAME)?;
+    let store = |secret: &[u8]| {
+        entry
+            .set_secret(secret)
+            .map_err(|error| format!("could not store the database key: {error}"))
+    };
+    match stored_key()? {
+        Some(secret) => {
+            if read_secret(APP_NAME)?.is_none() {
+                store(&secret)?;
+            }
+            Ok(secret)
+        }
+        None => {
             let dir = crate::db::data_dir();
             if has_encrypted_database(&dir).map_err(|error| error.to_string())? {
                 return Err("the key for your local messages is missing from the system keyring".to_string());
             }
             let mut secret = [0; 32];
             getrandom::fill(&mut secret).map_err(|error| error.to_string())?;
-            entry
-                .set_secret(&secret)
-                .map_err(|error| format!("could not store the database key: {error}"))?;
-            secret.to_vec()
+            store(&secret)?;
+            Ok(secret)
         }
-        Err(error) => return Err(format!("could not read the system keyring: {error}")),
+    }
+}
+
+/**
+ * @name claim_database
+ * @description Opens a database that no other window is using and keeps others out until it is dropped.
+ *
+ * @example
+ * let claimed = claim_database(&path, Some(&key))?;
+ */
+pub(crate) fn claim_database(path: &Path, key: Option<&[u8; 32]>) -> io::Result<Connection> {
+    let database = if is_plaintext_database(path)? {
+        Connection::open(path).map_err(database_io_error)?
+    } else {
+        let key = key.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the key for your local messages is missing from the system keyring",
+            )
+        })?;
+        keyed_connection(path, key).map_err(database_io_error)?
     };
-    secret
-        .try_into()
-        .map_err(|_| "the stored database key has an invalid length".to_string())
+    claim_exclusively(&database)?;
+    Ok(database)
 }
 
 fn has_encrypted_database(dir: &Path) -> io::Result<bool> {
@@ -192,7 +251,7 @@ fn claim_exclusively(database: &Connection) -> io::Result<()> {
     let in_use = || {
         io::Error::new(
             io::ErrorKind::ResourceBusy,
-            "another Kwebbel window is still using it, quit that one first",
+            "another window of this app is still using it, quit that one first",
         )
     };
     let mode: String = database

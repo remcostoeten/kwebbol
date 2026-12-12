@@ -36,7 +36,7 @@ impl Launch {
 
 /**
  * @name socket_path
- * @description Where the running Kwebbel listens for a second launch, next to its messages.
+ * @description Where the running Kwebbol listens for a second launch, next to its messages.
  *
  * @example
  * let path = socket_path();
@@ -47,7 +47,7 @@ pub fn socket_path() -> PathBuf {
 
 /**
  * @name hand_over
- * @description Asks the Kwebbel that is already running to show its window. Returns false when there is none, or when it is another build.
+ * @description Asks the Kwebbol that is already running to show its window. Returns false when there is none, or when it is another build.
  *
  * @example
  * if hand_over(&socket_path(), &Launch::current()) { return; }
@@ -67,7 +67,7 @@ pub fn hand_over(socket: &Path, launch: &Launch) -> bool {
 
 /**
  * @name listen
- * @description Calls back with the activation token when the same build is launched again. Does nothing when another Kwebbel is listening.
+ * @description Calls back with the activation token when the same build is launched again. Does nothing when another Kwebbol is listening.
  *
  * @example
  * listen(&socket_path(), Launch::current().program, |token| println!("{token}"));

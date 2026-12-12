@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kwebbel::video::{Shape, is_video, prepare, read_shape};
+use kwebbol::video::{Shape, is_video, prepare, read_shape};
 
 static NEXT_FOLDER: AtomicU64 = AtomicU64::new(0);
 
@@ -11,7 +11,7 @@ struct TemporaryFolder(PathBuf);
 impl TemporaryFolder {
     fn new() -> Self {
         let sequence = NEXT_FOLDER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("kwebbel-video-{}-{sequence}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("kwebbol-video-{}-{sequence}", std::process::id()));
         std::fs::create_dir_all(root.join("media")).expect("temporary folder is created");
         Self(root)
     }

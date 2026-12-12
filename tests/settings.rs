@@ -1,19 +1,19 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kwebbel::settings::{self, SIDEBAR_NARROWEST, SIDEBAR_RAIL, SIDEBAR_WIDEST, Settings, zoom_step};
+use kwebbol::settings::{self, SIDEBAR_NARROWEST, SIDEBAR_RAIL, SIDEBAR_WIDEST, Settings, zoom_step};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn temporary_root() -> PathBuf {
     let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("kwebbel-settings-{}-{sequence}", std::process::id()))
+    std::env::temp_dir().join(format!("kwebbol-settings-{}-{sequence}", std::process::id()))
 }
 
 #[test]
 fn settings_write_round_trips_through_the_atomic_file() {
     let root = temporary_root();
-    let path = root.join("kwebbel/settings.json");
+    let path = root.join("kwebbol/settings.json");
     let mut expected = Settings::default();
     expected.large_text = true;
 
@@ -28,7 +28,7 @@ fn settings_write_round_trips_through_the_atomic_file() {
 #[test]
 fn settings_write_returns_errors_without_replacing_the_target_directory() {
     let root = temporary_root();
-    let path = root.join("kwebbel/settings.json");
+    let path = root.join("kwebbol/settings.json");
     std::fs::create_dir_all(&path).expect("target directory is created");
     std::fs::write(path.join("keep"), b"preserve").expect("target content is created");
 

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use kwebbel::devices::{camera_problem, cameras, loudness};
+use kwebbol::devices::{camera_problem, cameras, loudness};
 
 fn add_node(folder: &Path, node: &str, index: &str, name: &str) {
     let node = folder.join(node);
@@ -11,7 +11,7 @@ fn add_node(folder: &Path, node: &str, index: &str, name: &str) {
 
 #[test]
 fn cameras_are_listed_once_in_order_with_readable_names() {
-    let folder = std::env::temp_dir().join(format!("kwebbel-cameras-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("kwebbol-cameras-{}", std::process::id()));
     add_node(&folder, "video10", "0", "RotatedCam");
     add_node(&folder, "video2", "1", "Anker PowerConf C200: Anker Pow");
     add_node(&folder, "video1", "0", "Anker PowerConf C200: Anker Pow");

@@ -76,11 +76,11 @@ fn icon_color(x: f32, y: f32, alert: bool) -> Option<[f32; 3]> {
 
 impl ksni::Tray for Item {
     fn id(&self) -> String {
-        "kwebbel".into()
+        "kwebbol".into()
     }
 
     fn title(&self) -> String {
-        "Kwebbel".into()
+        "Kwebbol".into()
     }
 
     fn category(&self) -> Category {
@@ -110,7 +110,7 @@ impl ksni::Tray for Item {
             n => format!("{n} unread chats"),
         };
         ToolTip {
-            title: "Kwebbel".into(),
+            title: "Kwebbol".into(),
             description,
             ..Default::default()
         }
@@ -123,7 +123,7 @@ impl ksni::Tray for Item {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             StandardItem {
-                label: "Open Kwebbel".into(),
+                label: "Open Kwebbol".into(),
                 activate: Box::new(|tray: &mut Item| {
                     tray.send.try_send(Action::Show).ok();
                 }),
@@ -142,7 +142,7 @@ impl ksni::Tray for Item {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit Kwebbel".into(),
+                label: "Quit Kwebbol".into(),
                 activate: Box::new(|tray: &mut Item| {
                     tray.send.try_send(Action::Quit).ok();
                 }),
@@ -205,7 +205,7 @@ pub fn notify(title: String, body: String, chat: String, sound: Option<&'static 
     std::thread::spawn(move || {
         let mut notification = notify_rust::Notification::new();
         notification
-            .appname("Kwebbel")
+            .appname("Kwebbol")
             .summary(&title)
             .body(&body)
             .icon("internet-chat")

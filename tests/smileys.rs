@@ -1,4 +1,4 @@
-use kwebbel::smileys::{Draft, Replacement};
+use kwebbol::smileys::{Draft, Replacement};
 
 fn type_out(text: &str) -> Draft {
     let mut draft = Draft::default();

@@ -285,7 +285,7 @@ impl SettingsPage {
                             .min_w(px(0.))
                             .child(div().font_weight(FontWeight::MEDIUM).child("Unlink this computer"))
                             .child(div().text_size(text_px(12.5)).text_color(themed_rgb(tertiary())).child(
-                                "Removes Kwebbel from your linked devices and deletes its local messages.",
+                                "Removes Kwebbol from your linked devices and deletes its local messages.",
                             )),
                     )
                     .child(
@@ -337,8 +337,8 @@ impl Render for SettingsPage {
         let general: [(&str, &str, bool, fn(&mut Settings)); 7] = [
             ("Notifications", "Show a desktop notification for new messages.", settings.notifications, |s| s.notifications = !s.notifications),
             ("Message previews", "Show the message text in notifications.", settings.notification_previews, |s| s.notification_previews = !s.notification_previews),
-            ("Close to tray", "Closing the window keeps Kwebbel running in the tray.", settings.close_to_tray, |s| s.close_to_tray = !s.close_to_tray),
-            ("Start minimized at login", "Start Kwebbel in the tray when you log in. Opening it yourself shows the window.", settings.start_minimized, |s| s.start_minimized = !s.start_minimized),
+            ("Close to tray", "Closing the window keeps Kwebbol running in the tray.", settings.close_to_tray, |s| s.close_to_tray = !s.close_to_tray),
+            ("Start minimized at login", "Start Kwebbol in the tray when you log in. Opening it yourself shows the window.", settings.start_minimized, |s| s.start_minimized = !s.start_minimized),
             ("Download photos automatically", "Fetch photos and stickers in the open chat.", settings.auto_download_photos, |s| s.auto_download_photos = !s.auto_download_photos),
             ("Enter sends", "Off: Enter adds a line and Ctrl Enter sends.", settings.enter_sends, |s| s.enter_sends = !s.enter_sends),
             ("Convert smileys", "Turn smileys such as :-) into emoji.", settings.convert_smileys, |s| s.convert_smileys = !s.convert_smileys),
@@ -379,7 +379,7 @@ impl Render for SettingsPage {
             );
         page(
             "Settings",
-            Some(format!("Kwebbel {}", env!("CARGO_PKG_VERSION")).into()),
+            Some(format!("Kwebbol {}", env!("CARGO_PKG_VERSION")).into()),
             actions,
             &self.scroll,
             div()

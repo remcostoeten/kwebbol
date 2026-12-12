@@ -4,13 +4,13 @@ use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use kwebbel::running::{Launch, hand_over, listen};
+use kwebbol::running::{Launch, hand_over, listen};
 
 struct Socket(PathBuf);
 
 impl Socket {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("kwebbel-{name}-{}.sock", std::process::id()));
+        let path = std::env::temp_dir().join(format!("kwebbol-{name}-{}.sock", std::process::id()));
         std::fs::remove_file(&path).ok();
         Self(path)
     }

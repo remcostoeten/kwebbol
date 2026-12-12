@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::{Image, ImageFormat};
-use kwebbel::files::{PendingFile, can_paste, is_photo};
-use kwebbel::security::read_media_file;
+use kwebbol::files::{PendingFile, can_paste, is_photo};
+use kwebbol::security::read_media_file;
 
 static NEXT_FOLDER: AtomicU64 = AtomicU64::new(0);
 const KEY: [u8; 32] = [7; 32];
@@ -13,7 +13,7 @@ struct TemporaryFolder(PathBuf);
 impl TemporaryFolder {
     fn new() -> Self {
         let sequence = NEXT_FOLDER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("kwebbel-files-{}-{sequence}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("kwebbol-files-{}-{sequence}", std::process::id()));
         std::fs::create_dir_all(&root).expect("temporary folder is created");
         Self(root)
     }
@@ -26,7 +26,7 @@ impl Drop for TemporaryFolder {
 }
 
 fn logo() -> Vec<u8> {
-    include_bytes!("../assets/kwebbel.png").to_vec()
+    include_bytes!("../assets/kwebbol.png").to_vec()
 }
 
 #[test]

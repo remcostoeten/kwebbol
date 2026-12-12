@@ -39,7 +39,7 @@ const fn feature(coverage: Coverage, name: &'static str, note: &'static str) -> 
 }
 
 pub const FEATURES: &[Feature] = &[
-    feature(Coverage::Covered, "End-to-end encryption", "Kwebbel is a linked device, like WhatsApp Web."),
+    feature(Coverage::Covered, "End-to-end encryption", "Kwebbol is a linked device, like WhatsApp Web."),
     feature(Coverage::Covered, "Text messages and emoji", "Type a smiley or :name, or press Ctrl+E. Your unsent text is kept per chat until you quit."),
     feature(Coverage::Covered, "Replies", "Select a quoted message to jump to it."),
     feature(Coverage::Covered, "Edit and delete for everyone", "You can edit for 15 minutes after sending."),
@@ -48,7 +48,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "Read receipts and typing", "Both ways, including online and last seen."),
     feature(Coverage::Covered, "Pin, archive and mark as unread", "Synced with your phone."),
     feature(Coverage::Covered, "Chat with a new number", "You don't have to save the contact first."),
-    feature(Coverage::Covered, "Older messages", "Kwebbel asks your phone for them while you scroll up."),
+    feature(Coverage::Covered, "Older messages", "Kwebbol asks your phone for them while you scroll up."),
     feature(Coverage::Covered, "Notifications", "With or without the message text."),
     feature(Coverage::Covered, "Microphone choice", "Choose and test it in Settings, next to a camera test."),
     feature(Coverage::Covered, "Zoom", "Ctrl and +, - or 0. Your choice is kept."),
@@ -63,7 +63,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Partly, "Search", "Chat names, and the open chat's full history. Not all chats at once."),
     feature(Coverage::Partly, "Mute", "On or off. You can't mute for a set time."),
     feature(Coverage::Partly, "Links", "Previews show on messages you receive. Links can't be clicked."),
-    feature(Coverage::Missing, "Disappearing messages", "Messages stay in Kwebbel after their timer ends."),
+    feature(Coverage::Missing, "Disappearing messages", "Messages stay in Kwebbol after their timer ends."),
     feature(Coverage::Missing, "View once", "A photo or video that reaches this computer stays in the chat."),
     feature(Coverage::Missing, "Copy or forward a message", ""),
     feature(Coverage::Missing, "Star or pin a message", ""),

@@ -336,7 +336,7 @@ async fn session(
     let handler_calls = calls.clone();
     let bot = Bot::builder()
         .with_backend(store)
-        .with_push_name("Kwebbel")
+        .with_push_name("Kwebbol")
         .on_event(move |event, client| {
             let state = handler_state.clone();
             let inbound = handler_inbound.clone();
@@ -642,7 +642,7 @@ async fn post_status(client: &Arc<Client>, text: &str, recipients: &[String]) ->
         return Err("choose at least one person".to_string());
     }
     if !client.is_logged_in() {
-        return Err("Kwebbel is not connected to WhatsApp, try again in a moment".to_string());
+        return Err("Kwebbol is not connected to WhatsApp, try again in a moment".to_string());
     }
     client
         .status()
@@ -1067,7 +1067,7 @@ pub fn media_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("kwebbel/media")
+        .join("kwebbol/media")
 }
 
 fn ensure_private_cache_dir(path: &Path) -> std::io::Result<()> {
