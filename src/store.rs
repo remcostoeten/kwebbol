@@ -1342,6 +1342,7 @@ impl Store {
         let media = match voice.clone() {
             Some(note) => Media::Voice(note),
             None if crate::files::is_photo(path) => Media::Photo,
+            None if crate::video::is_video(path) => Media::Video { seconds: 0 },
             None => Media::File(FileInfo {
                 name: name.into(),
                 meta: SharedString::default(),
@@ -1573,6 +1574,23 @@ impl Store {
             Inbound::Synced => self.sync.finish(),
             Inbound::Me(name) => self.me = name.into(),
             Inbound::Messages(messages) => self.receive(messages, cx),
+            Inbound::FileSent {
+                chat,
+                local,
+                media,
+                video,
+            } => {
+                if let Some(chat_state) = self.chat_mut(&chat)
+                    && let Some(message) = chat_state.messages.iter_mut().find(|m| m.id == local)
+                {
+                    message.media = media;
+                    if let (Some(attachment), Some(video)) = (message.attachment.as_mut(), video) {
+                        attachment.width = video.width;
+                        attachment.height = video.height;
+                        attachment.thumb = crate::model::thumbnail(&video.frame);
+                    }
+                }
+            }
             Inbound::SendResult {
                 chat,
                 local,
