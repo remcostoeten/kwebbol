@@ -6,6 +6,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::formatting::plain;
 use crate::images::{Fit, picture};
 use crate::db::FoundMessage;
 use crate::model::{Chat, ChatId, Filter, Timestamp, local_time, today};
@@ -921,7 +922,7 @@ fn preview(chat: &Chat, draft: Option<SharedString>, unread: bool) -> Div {
     let body: SharedString = if message.text.is_empty() {
         message.media.summary().unwrap_or_default()
     } else {
-        message.text.replace('\n', " ").into()
+        plain(&message.text).replace('\n', " ").into()
     };
     let prefix = if message.sender.is_me() {
         "You: ".to_string()

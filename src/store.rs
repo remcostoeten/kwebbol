@@ -9,6 +9,7 @@ use rusqlite::Connection;
 
 use crate::db::{self, StoredMessage};
 use crate::call::CallUpdate;
+use crate::formatting::plain;
 use crate::model::{
     Attachment, Call, CallPhase, Chat, ChatId, Delivery, FileInfo, Filter, HistorySync, Media,
     Message, MessageId, Quote, Reaction, Sender, StatusPost, Transfer, VoiceNote, WireId, local_time, now,
@@ -2193,7 +2194,7 @@ impl Store {
                 let body = if message.text.is_empty() {
                     message.media.summary().map(|s| s.to_string()).unwrap_or_default()
                 } else {
-                    message.text.to_string()
+                    plain(&message.text)
                 };
                 notices.push(Notice {
                     chat: chat.id.clone(),

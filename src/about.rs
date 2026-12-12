@@ -41,6 +41,7 @@ const fn feature(coverage: Coverage, name: &'static str, note: &'static str) -> 
 pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "End-to-end encryption", "Kwebbol is a linked device, like WhatsApp Web."),
     feature(Coverage::Covered, "Text messages and emoji", "Type a smiley or :name, or press Ctrl+E. Your unsent text is kept per chat until you quit."),
+    feature(Coverage::Covered, "Bold, italic and other formatting", "Type *bold*, _italic_, ~strikethrough~ or `code`, or put ``` around a block of code."),
     feature(Coverage::Covered, "Replies", "Select a quoted message to jump to it."),
     feature(Coverage::Covered, "Copy a message", "Copies the text or caption, with its line breaks and emoji."),
     feature(Coverage::Covered, "Forward a message", "Text, photos, videos, files and voice notes, to one or more chats at once."),
@@ -69,7 +70,6 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Missing, "View once", "A photo or video that reaches this computer stays in the chat."),
     feature(Coverage::Missing, "Star or pin a message", ""),
     feature(Coverage::Missing, "Mention people", ""),
-    feature(Coverage::Missing, "Bold, italic and other formatting", "The formatting characters show as typed."),
     feature(Coverage::Missing, "Communities, channels and broadcast lists", ""),
     feature(Coverage::Missing, "Block and report", ""),
     feature(Coverage::Missing, "Edit your profile", ""),

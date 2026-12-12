@@ -12,10 +12,12 @@ use gpui_kit::component::input::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 
 use crate::emoji::{self, Emoji};
 use crate::files::{PendingFile, can_paste};
+use crate::formatting::{self, Formatted, Mark};
 use crate::images::{Fit, picture};
 use crate::links::find_links;
 use crate::model::{
@@ -1358,11 +1360,16 @@ impl Conversation {
         if !matches!(message.media, Media::None) && !message.revoked {
             body = body.child(self.render_media(&message, nest, window, cx));
         }
-        let links = if message.revoked { Vec::new() } else { find_links(&message.text) };
+        let Formatted { text: shown, marks } = if message.revoked {
+            Formatted::default()
+        } else {
+            formatting::format(&message.text)
+        };
+        let links = find_links(&shown);
         if let Some(link) = message.link.clone() {
             let target: Option<SharedString> = links
                 .first()
-                .map(|range| message.text[range.clone()].to_string().into())
+                .map(|range| shown[range.clone()].to_string().into())
                 .or_else(|| (!link.domain.is_empty()).then(|| format!("https://{}", link.domain).into()));
             let card = div()
                 .id(SharedString::from(format!("preview-{id}")))
@@ -1400,14 +1407,23 @@ impl Conversation {
                     .into_any_element(),
             )
         } else if !message.text.is_empty() {
-            let ranges = if query.is_empty() { Vec::new() } else { find_ranges(&message.text, &query) };
+            let ranges = if query.is_empty() { Vec::new() } else { find_ranges(&shown, &query) };
             let chosen = self.link_choice.filter(|(message, _)| *message == id).map(|(_, ix)| ix);
-            let styled = StyledText::new(message.text.clone())
-                .with_highlights(text_highlights(&links, &ranges, chosen, current_match));
+            let mono = Theme::global(cx).mono_font_family.clone();
+            let code: Vec<(Range<usize>, SharedString)> = marks
+                .iter()
+                .filter(|(_, mark)| *mark == Mark::Code)
+                .map(|(range, _)| (range.clone(), mono.clone()))
+                .collect();
+            let highlights = text_highlights(&links, &ranges, &marks, chosen, current_match);
+            let urls: Vec<SharedString> = links.iter().map(|range| shown[range.clone()].to_string().into()).collect();
+            let styled = StyledText::new(shown)
+                .with_highlights(highlights)
+                .with_font_family_overrides(code);
             Some(if links.is_empty() {
                 styled.into_any_element()
             } else {
-                self.render_links(&message, links.clone(), chosen, styled, cx).into_any_element()
+                self.render_links(id, links.clone(), urls, chosen, styled, cx).into_any_element()
             })
         } else {
             None
@@ -1525,17 +1541,13 @@ impl Conversation {
 
     fn render_links(
         &self,
-        message: &Message,
+        id: MessageId,
         links: Vec<Range<usize>>,
+        urls: Vec<SharedString>,
         chosen: Option<usize>,
         styled: StyledText,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let id = message.id;
-        let urls: Vec<SharedString> = links
-            .iter()
-            .map(|range| message.text[range.clone()].to_string().into())
-            .collect();
         let count = urls.len();
         let selected = chosen.unwrap_or(0).min(count - 1);
         let label = if count > 1 {
@@ -3103,6 +3115,7 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stat
 fn text_highlights(
     links: &[Range<usize>],
     matches: &[Range<usize>],
+    marks: &[(Range<usize>, Mark)],
     chosen: Option<usize>,
     current_match: bool,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
@@ -3122,7 +3135,12 @@ fn text_highlights(
         underline,
         ..Default::default()
     };
-    let mut edges: Vec<usize> = links.iter().chain(matches).flat_map(|range| [range.start, range.end]).collect();
+    let mut edges: Vec<usize> = links
+        .iter()
+        .chain(matches)
+        .chain(marks.iter().map(|(range, _)| range))
+        .flat_map(|range| [range.start, range.end])
+        .collect();
     edges.sort_unstable();
     edges.dedup();
     edges
@@ -3132,8 +3150,8 @@ fn text_highlights(
             let covers = |outer: &Range<usize>| outer.start <= range.start && range.end <= outer.end;
             let link = links.iter().position(covers);
             let hit = matches.iter().any(covers);
-            let style = match (link, hit) {
-                (None, false) => return None,
+            let mut style = match (link, hit) {
+                (None, false) => HighlightStyle::default(),
                 (None, true) => found,
                 (Some(_), true) => HighlightStyle { underline, ..found },
                 (Some(ix), false) if chosen == Some(ix) => picked,
@@ -3142,7 +3160,21 @@ fn text_highlights(
                     ..Default::default()
                 },
             };
-            Some((range, style))
+            let mut code = false;
+            for (_, mark) in marks.iter().filter(|(outer, _)| covers(outer)) {
+                match mark {
+                    Mark::Bold => style.font_weight = Some(FontWeight::BOLD),
+                    Mark::Italic => style.font_style = Some(FontStyle::Italic),
+                    Mark::Strike => {
+                        style.strikethrough = Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: None,
+                        })
+                    }
+                    Mark::Code => code = true,
+                }
+            }
+            (code || style != HighlightStyle::default()).then_some((range, style))
         })
         .collect()
 }
