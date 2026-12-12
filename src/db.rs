@@ -650,7 +650,7 @@ fn media_columns(media: &Media) -> (&'static str, String) {
     match media {
         Media::None => ("", String::new()),
         Media::Photo => ("photo", String::new()),
-        Media::Video { seconds } => ("video", seconds.to_string()),
+        Media::Video { seconds, gif } => (if *gif { "gif" } else { "video" }, seconds.to_string()),
         Media::Sticker => ("sticker", String::new()),
         Media::Voice(note) => ("voice", voice_meta(note)),
         Media::File(file) => ("file", format!("{}\u{1f}{}", file.name, file.meta)),
@@ -682,8 +682,9 @@ fn voice_from(meta: &str) -> VoiceNote {
 fn media_from(kind: &str, meta: &str) -> Media {
     match kind {
         "photo" => Media::Photo,
-        "video" => Media::Video {
+        "video" | "gif" => Media::Video {
             seconds: meta.parse().unwrap_or(0),
+            gif: kind == "gif",
         },
         "sticker" => Media::Sticker,
         "voice" => Media::Voice(voice_from(meta)),

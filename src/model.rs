@@ -147,6 +147,7 @@ pub enum Media {
     Photo,
     Video {
         seconds: u32,
+        gif: bool,
     },
     Sticker,
     Voice(VoiceNote),

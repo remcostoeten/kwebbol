@@ -54,7 +54,7 @@ fn message(text: &str, media: Media) -> Message {
 fn text_and_files_can_be_forwarded() {
     assert!(message("hello", Media::None).can_forward());
     assert!(message("", Media::Photo).can_forward());
-    assert!(message("", Media::Video { seconds: 3 }).can_forward());
+    assert!(message("", Media::Video { seconds: 3, gif: false }).can_forward());
 }
 
 #[test]

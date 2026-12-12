@@ -1741,7 +1741,10 @@ impl Store {
         let media = match voice.clone() {
             Some(note) => Media::Voice(note),
             None if crate::files::is_photo(path) => Media::Photo,
-            None if crate::video::is_video(path) => Media::Video { seconds: 0 },
+            None if crate::video::is_video(path) => Media::Video {
+                seconds: 0,
+                gif: crate::video::is_gif(path),
+            },
             None => Media::File(FileInfo {
                 name: name.into(),
                 meta: SharedString::default(),

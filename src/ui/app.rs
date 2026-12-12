@@ -583,6 +583,7 @@ impl Messenger {
                     self.conversation.update(cx, |c, cx| c.close_lightbox(window, cx));
                     true
                 }
+                "left" | "right" if self.conversation.read(cx).seeking_video(window, cx) => false,
                 "left" => {
                     self.conversation.update(cx, |c, cx| c.step_lightbox(-1, window, cx));
                     true

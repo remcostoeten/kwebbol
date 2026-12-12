@@ -7,6 +7,7 @@ pub mod emoji;
 pub mod forward;
 pub mod page;
 pub mod parts;
+pub mod player;
 pub mod recorder;
 pub mod settings;
 pub mod sidebar;

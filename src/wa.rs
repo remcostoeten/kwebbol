@@ -1207,7 +1207,10 @@ async fn send_file(
             video.seconds = Some(shown.seconds);
             video.gif_playback = Some(is_gif);
             message.video_message = MessageField::some(video);
-            Media::Video { seconds: shown.seconds }
+            Media::Video {
+                seconds: shown.seconds,
+                gif: is_gif,
+            }
         }
         ("image", _) => {
             let mut image = wa::message::ImageMessage::default();
@@ -2334,6 +2337,7 @@ fn parse(message: &wa::Message) -> Parsed {
         height = video.height.unwrap_or(0);
         Media::Video {
             seconds: video.seconds.unwrap_or(0),
+            gif: video.gif_playback.unwrap_or(false),
         }
     } else if let Some(audio) = base.audio_message.as_option() {
         content_keys = keys("audio", &audio.direct_path, &audio.media_key, &audio.file_sha256, &audio.file_enc_sha256, audio.file_length, &audio.mimetype);
