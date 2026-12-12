@@ -274,6 +274,7 @@ fn voice_notes_keep_their_waveform() {
             },
             keys: None,
             thumb: None,
+            expires: 0,
         })
         .collect();
     let connection = database.connection.as_mut().expect("database is open");
@@ -337,6 +338,7 @@ fn a_batch_keeps_its_other_writes_when_one_row_fails() {
         },
         keys: None,
         thumb: None,
+        expires: 0,
     };
 
     db::begin_batch(connection).expect("batch starts");
@@ -357,4 +359,52 @@ fn a_batch_keeps_its_other_writes_when_one_row_fails() {
     assert_eq!(texts, vec!["kept".to_string()]);
     assert!(connection.is_autocommit());
     db::end_batch(connection).expect("ending twice does nothing");
+}
+
+#[test]
+fn expired_messages_are_removed_with_their_reactions_and_timers_survive_an_upgrade() {
+    let mut database = TemporaryDatabase::new();
+    let path = database.root.join("kwebbol/messages.db");
+    database
+        .connection()
+        .execute_batch(
+            "DROP INDEX messages_by_expiry;
+             ALTER TABLE messages DROP COLUMN expires;
+             ALTER TABLE chats DROP COLUMN timer;
+             INSERT INTO chats (jid, last_ts) VALUES ('chat@s.whatsapp.net', 300);
+             PRAGMA user_version = 0;",
+        )
+        .expect("database looks like an older version");
+    drop(database.connection.take());
+    database.connection = Some(db::open(&path).expect("database reopens"));
+    let connection = database.connection();
+
+    db::set_chat_timer(connection, "chat@s.whatsapp.net", 86_400).expect("timer is stored");
+    assert_eq!(db::chat_timer(connection, "chat@s.whatsapp.net"), 86_400);
+    assert_eq!(db::chat_timer(connection, "other@s.whatsapp.net"), 0);
+    assert_eq!(db::expires_at(100, 0), 0);
+    assert_eq!(db::expires_at(100, 60), 160);
+    connection
+        .execute_batch(
+            "INSERT INTO messages (chat, wire_id, from_me, ts, text, expires, local_path)
+             VALUES ('chat@s.whatsapp.net', 'gone', 0, 100, 'old', 200, '/cache/gone.jpg'),
+                    ('chat@s.whatsapp.net', 'later', 0, 150, 'new', 400, NULL),
+                    ('chat@s.whatsapp.net', 'kept', 0, 300, 'stays', 0, NULL);
+             INSERT INTO reactions VALUES ('chat@s.whatsapp.net', 'gone', 'ann@s.whatsapp.net', 'x');",
+        )
+        .expect("messages are stored");
+
+    let gone = db::remove_expired(connection, 300).expect("expired messages are removed");
+
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].wire_id, "gone");
+    assert_eq!(gone[0].file.as_deref(), Some("/cache/gone.jpg"));
+    let left: String = connection
+        .query_row("SELECT group_concat(wire_id, ',') FROM (SELECT wire_id FROM messages ORDER BY ts)", [], |row| row.get(0))
+        .expect("messages are read");
+    assert_eq!(left, "later,kept");
+    let reactions: i64 = connection
+        .query_row("SELECT count(*) FROM reactions", [], |row| row.get(0))
+        .expect("reactions are counted");
+    assert_eq!(reactions, 0);
 }

@@ -398,9 +398,11 @@ async fn serve_commands(
                 let sent_at = chrono::Local::now().timestamp();
                 let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
                 let local_quote = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
+                let mut outgoing_message = reply_message(&text, quote.as_ref(), &me);
+                with_chat_timer(&state, &chat, &mut outgoing_message);
                 let result = match chat.parse::<Jid>() {
                     Ok(jid) => client
-                        .send_message(jid, reply_message(&text, quote.as_ref(), &me))
+                        .send_message(jid, outgoing_message)
                         .await
                         .map_err(|error| eprintln!("send failed: {error}"))
                         .ok(),
@@ -434,6 +436,7 @@ async fn serve_commands(
                     extended.context_info = MessageField::some(forwarded_context());
                     let mut message = wa::Message::default();
                     message.extended_text_message = MessageField::some(extended);
+                    with_chat_timer(&state, &chat, &mut message);
                     let result = match chat.parse::<Jid>() {
                         Ok(jid) => client
                             .send_message(jid, message)
@@ -727,7 +730,7 @@ async fn deliver_file(
 ) -> Option<String> {
     let OutgoingFile { path, name, voice, caption, context, quote } = file;
     let sent_at = chrono::Local::now().timestamp();
-    let sent = send_file(client, &chat, &path, name.as_deref(), voice, &caption, context).await;
+    let sent = send_file(client, state, &chat, &path, name.as_deref(), voice, &caption, context).await;
     let wire_id = sent.as_ref().map(|file| file.id.clone());
     if let Some(SentFile { id, media, keys, video }) = sent {
         let attachment = Attachment {
@@ -891,16 +894,24 @@ fn record_sent(
     thumb: Option<Vec<u8>>,
     sent_at: i64,
 ) -> Result<(), String> {
+    let mut state = state.lock().map_err(|_| "local storage lock unavailable".to_string())?;
     let stored = StoredMessage {
         chat: chat.to_string(),
         sender_name: String::new(),
         message,
         keys,
         thumb,
+        expires: db::expires_at(sent_at, db::chat_timer(&state.db, chat)),
     };
-    let mut state = state.lock().map_err(|_| "local storage lock unavailable".to_string())?;
     db::save_messages(&mut state.db, &[stored]).map_err(|error| error.to_string())?;
     touch_chat(&state.db, chat, sent_at).map_err(|error| error.to_string())
+}
+
+fn with_chat_timer(state: &Shared, chat: &str, message: &mut wa::Message) {
+    let timer = state.lock().map(|state| db::chat_timer(&state.db, chat)).unwrap_or(0);
+    if timer > 0 {
+        message.set_ephemeral_expiration(timer);
+    }
 }
 
 /**
@@ -998,6 +1009,7 @@ pub(crate) fn photo_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 
 async fn send_file(
     client: &Arc<Client>,
+    state: &Shared,
     chat: &str,
     path: &str,
     shown_name: Option<&str>,
@@ -1140,6 +1152,7 @@ async fn send_file(
             })
         }
     };
+    with_chat_timer(state, chat, &mut message);
     let sent = client
         .send_message(jid, message)
         .await
@@ -1403,7 +1416,7 @@ async fn handle(
             for chat in threads {
                 inbound.send(Inbound::Thread(chat)).await.ok();
             }
-            if live.unknown_chat {
+            if live.unknown_chat || live.timer_changed {
                 inbound.send(Inbound::Reload).await.ok();
             }
         }
@@ -1658,6 +1671,11 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 live.threads.push(chat);
                 continue;
             }
+            Parsed::Timer { seconds } => {
+                db::set_chat_timer(&state.db, &chat, seconds)?;
+                live.timer_changed = true;
+                continue;
+            }
             Parsed::PollVote { poll_id, payload, iv } => {
                 live.votes.push(PendingVote {
                     chat,
@@ -1706,6 +1724,10 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
         if !source.is_from_me {
             db::add_unread(&state.db, &chat, 1)?;
         }
+        if content.timer > 0 && db::chat_timer(&state.db, &chat) != content.timer {
+            db::set_chat_timer(&state.db, &chat, content.timer)?;
+            live.timer_changed = true;
+        }
         let sender_name = if source.is_from_me { String::new() } else { push_name };
         if let Some(poll) = &content.poll {
             let creator = if source.is_from_me {
@@ -1737,6 +1759,7 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
             sender_name: sender_name.clone(),
             keys: content.keys,
             thumb: content.thumb,
+            expires: db::expires_at(ts, content.timer),
             message: Message {
                 id: 0,
                 wire_id: Some(info.id.to_string().into()),
@@ -1770,6 +1793,7 @@ struct Live {
     stored: Vec<StoredMessage>,
     new_groups: Vec<String>,
     unknown_chat: bool,
+    timer_changed: bool,
     changes: Vec<Change>,
     threads: Vec<String>,
     votes: Vec<PendingVote>,
@@ -1910,6 +1934,11 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
             let from_me = key.from_me.unwrap_or(false);
             let ts = info.message_timestamp.map(|t| t as i64).unwrap_or(0);
             last_ts = Some(last_ts.unwrap_or(0).max(ts));
+            let timer = if content.timer > 0 { content.timer } else { info.ephemeral_duration.unwrap_or(0) };
+            let expires = db::expires_at(ts, timer);
+            if expires > 0 && expires <= now {
+                continue;
+            }
             let sender_raw = if group {
                 key.participant.clone().or_else(|| info.participant.clone())
             } else if from_me {
@@ -1975,6 +2004,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                 sender_name: push_name.clone(),
                 keys: content.keys,
                 thumb: content.thumb,
+                expires,
                 message: Message {
                     id: 0,
                     wire_id: Some(id.into()),
@@ -2010,6 +2040,9 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                 archived: conversation.archived,
             },
         ));
+        if let Some(seconds) = conversation.ephemeral_expiration {
+            keep(db::set_chat_timer(&state.db, &chat, seconds));
+        }
         keep(db::save_messages(&mut state.db, &stored));
         written += 1 + stored.len() + later.len();
         for change in later {
@@ -2063,6 +2096,7 @@ struct Content {
     thumb: Option<Vec<u8>>,
     width: u32,
     height: u32,
+    timer: u32,
 }
 
 enum Parsed {
@@ -2071,6 +2105,7 @@ enum Parsed {
     PollVote { poll_id: String, payload: Vec<u8>, iv: Vec<u8> },
     Edit { target: String, text: String },
     Revoke { target: String },
+    Timer { seconds: u32 },
     Skip,
 }
 
@@ -2124,6 +2159,11 @@ fn keys(
 fn parse(message: &wa::Message) -> Parsed {
     let base = message.get_base_message();
     if let Some(protocol) = base.protocol_message.as_option() {
+        if protocol.r#type.map(|kind| kind as i32) == Some(3) {
+            return Parsed::Timer {
+                seconds: protocol.ephemeral_expiration.unwrap_or(0),
+            };
+        }
         let target = protocol.key.as_option().and_then(|key| key.id.clone());
         let Some(target) = target else {
             return Parsed::Skip;
@@ -2317,5 +2357,6 @@ fn parse(message: &wa::Message) -> Parsed {
         thumb,
         width,
         height,
+        timer: base.get_ephemeral_expiration().unwrap_or(0),
     })
 }

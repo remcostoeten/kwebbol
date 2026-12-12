@@ -37,6 +37,7 @@ const PROTECT_AFTER: Duration = Duration::from_secs(3);
 const EVENT_BATCH: usize = 256;
 const SYNC_SILENT_FOR: Duration = Duration::from_secs(60);
 const AUTO_DOWNLOAD_WINDOW: usize = 40;
+const EXPIRY_CHECK: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AfterDownload {
@@ -93,6 +94,9 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
     let db = db::open_secure(path, &key).map_err(|error| error.to_string())?;
     let cache = crate::renamed::cache_folder();
     db::follow_media_folder(&db, &crate::renamed::former(&cache), &cache).map_err(|error| error.to_string())?;
+    if let Err(error) = remove_expired(&db) {
+        eprintln!("could not remove disappearing messages: {error}");
+    }
     let chats = db::load_chats(&db).map_err(|error| error.to_string())?;
     let contacts = db::load_contacts(&db).map_err(|error| error.to_string())?;
     let thread = first_chat(&chats).map(|id| {
@@ -320,6 +324,15 @@ impl Store {
 
     fn prepare_for_use(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EXPIRY_CHECK).await;
+                if this.update(cx, |store, cx| store.sweep_expired(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PREFETCH_AFTER).await;
             this.update(cx, |store, cx| {
                 for id in store.visible(Filter::All, "").into_iter().take(PREFETCHED_CHATS) {
@@ -342,6 +355,48 @@ impl Store {
             }
         })
         .detach();
+    }
+
+    fn sweep_expired(&self, cx: &mut Context<Self>) {
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        let (sender, swept) = async_channel::bounded(1);
+        crate::worker::run_later(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            sender.try_send(remove_expired(&db)).ok();
+        });
+        cx.spawn(async move |this, cx| match swept.recv().await {
+            Ok(Ok(gone)) if !gone.is_empty() => {
+                this.update(cx, |store, cx| store.forget_expired(gone, cx)).ok();
+            }
+            Ok(Err(error)) => eprintln!("could not remove disappearing messages: {error}"),
+            _ => {}
+        })
+        .detach();
+    }
+
+    fn forget_expired(&mut self, gone: Vec<(String, String)>, cx: &mut Context<Self>) {
+        let mut by_chat: HashMap<String, HashSet<String>> = HashMap::new();
+        for (chat, wire_id) in gone {
+            by_chat.entry(chat).or_default().insert(wire_id);
+        }
+        let expired = |message: &Message, wires: &HashSet<String>| {
+            message.wire_id.as_ref().is_some_and(|wire| wires.contains(wire.as_str()))
+        };
+        for (id, wires) in &by_chat {
+            if let Some(chat) = self.chat_mut(id) {
+                chat.messages.retain(|message| !expired(message, wires));
+                if chat.preview.as_ref().is_some_and(|preview| expired(preview, wires)) {
+                    chat.preview = None;
+                }
+            }
+        }
+        if self.current.as_ref().is_some_and(|current| by_chat.contains_key(current.as_str())) {
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        self.schedule_reload(false, cx);
+        self.changed(cx);
     }
 
     fn index_chats(&mut self) {
@@ -1373,6 +1428,7 @@ impl Store {
                 preview: None,
                 messages: Vec::new(),
                 loaded: true,
+                timer: 0,
             });
             self.index_chats();
         }
@@ -2339,6 +2395,21 @@ fn keep_transfer(message: &mut Message, shown: &Message) {
     {
         attachment.transfer = old.transfer;
     }
+}
+
+fn remove_expired(db: &Connection) -> Result<Vec<(String, String)>, String> {
+    let now = chrono::Local::now().timestamp();
+    let gone = db::remove_expired(db, now).map_err(|error| error.to_string())?;
+    let media = wa::media_dir();
+    Ok(gone
+        .into_iter()
+        .map(|expired| {
+            if let Some(file) = expired.file.as_deref().map(Path::new).filter(|file| file.starts_with(&media)) {
+                std::fs::remove_file(file).ok();
+            }
+            (expired.chat, expired.wire_id)
+        })
+        .collect())
 }
 
 fn protect_cache() -> std::io::Result<()> {

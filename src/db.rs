@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS poll_votes (
 );
 ";
 
-const MIGRATIONS: [&str; 16] = [
+const MIGRATIONS: [&str; 19] = [
     "ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE chats ADD COLUMN avatar TEXT",
     "ALTER TABLE chats ADD COLUMN avatar_checked INTEGER NOT NULL DEFAULT 0",
@@ -88,6 +88,9 @@ const MIGRATIONS: [&str; 16] = [
     "ALTER TABLE messages ADD COLUMN local_path TEXT",
     "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE messages ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE messages ADD COLUMN expires INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE chats ADD COLUMN timer INTEGER NOT NULL DEFAULT 0",
+    "CREATE INDEX IF NOT EXISTS messages_by_expiry ON messages (expires) WHERE expires > 0",
 ];
 
 const SCHEMA_VERSION: i32 = schema_version();
@@ -148,6 +151,13 @@ pub struct StoredMessage {
     pub message: Message,
     pub keys: Option<MediaKeys>,
     pub thumb: Option<Vec<u8>>,
+    pub expires: i64,
+}
+
+pub struct Expired {
+    pub chat: String,
+    pub wire_id: String,
+    pub file: Option<String>,
 }
 
 /**
@@ -413,6 +423,84 @@ pub fn save_chat(db: &Connection, patch: &ChatPatch) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/**
+ * @name set_chat_timer
+ * @description Saves the disappearing message timer of a chat in seconds, where 0 means off.
+ *
+ * @example
+ * set_chat_timer(&db, "31612345678@s.whatsapp.net", 604_800)?;
+ */
+pub fn set_chat_timer(db: &Connection, jid: &str, seconds: u32) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO chats (jid, timer) VALUES (?1, ?2) ON CONFLICT(jid) DO UPDATE SET timer = excluded.timer",
+        params![jid, seconds],
+    )?;
+    Ok(())
+}
+
+/**
+ * @name chat_timer
+ * @description The disappearing message timer of a chat in seconds, or 0 when it is off.
+ *
+ * @example
+ * let seconds = chat_timer(&db, "31612345678@s.whatsapp.net");
+ */
+pub fn chat_timer(db: &Connection, jid: &str) -> u32 {
+    db.query_row("SELECT timer FROM chats WHERE jid = ?1", [jid], |row| row.get(0))
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+}
+
+/**
+ * @name expires_at
+ * @description When a message with a disappearing timer is gone, in unix seconds, or 0 when it stays.
+ *
+ * @example
+ * assert_eq!(expires_at(1_000, 86_400), 87_400);
+ */
+pub fn expires_at(sent: i64, timer: u32) -> i64 {
+    if timer == 0 { 0 } else { sent + i64::from(timer) }
+}
+
+/**
+ * @name remove_expired
+ * @description Deletes the messages whose disappearing timer ended, with their reactions and polls, and returns them so their files can go too.
+ *
+ * @example
+ * let gone = remove_expired(&db, now)?;
+ */
+pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired>> {
+    let tx = db.unchecked_transaction()?;
+    let expired = {
+        let mut query = tx.prepare(
+            "SELECT chat, wire_id, local_path FROM messages WHERE expires > 0 AND expires <= ?1",
+        )?;
+        let rows = query.query_map([now], |row| {
+            Ok(Expired {
+                chat: row.get(0)?,
+                wire_id: row.get(1)?,
+                file: row.get(2)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for statement in [
+        "DELETE FROM reactions WHERE chat = ?1 AND target = ?2",
+        "DELETE FROM poll_votes WHERE chat = ?1 AND poll_id = ?2",
+        "DELETE FROM polls WHERE chat = ?1 AND wire_id = ?2",
+        "DELETE FROM messages WHERE chat = ?1 AND wire_id = ?2",
+    ] {
+        let mut delete = tx.prepare(statement)?;
+        for gone in &expired {
+            delete.execute(params![gone.chat, gone.wire_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(expired)
+}
+
 pub fn add_unread(db: &Connection, jid: &str, count: u32) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE chats SET unread = unread + ?2 WHERE jid = ?1",
@@ -456,9 +544,9 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
         let mut insert = tx.prepare_cached(
             "INSERT INTO messages (chat, wire_id, sender, sender_name, from_me, ts, text, media, media_meta,
                 quote_id, quote_sender, quote_text, link_title, link_desc, link_domain, delivery,
-                dl_path, dl_key, dl_sha, dl_enc, dl_len, dl_kind, mime, width, height, thumb, local_path)
+                dl_path, dl_key, dl_sha, dl_enc, dl_len, dl_kind, mime, width, height, thumb, local_path, expires)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
              ON CONFLICT(chat, wire_id) DO UPDATE SET
                 text = CASE WHEN messages.edited = 1 OR messages.revoked = 1 THEN messages.text ELSE excluded.text END,
                 delivery = MAX(messages.delivery, excluded.delivery),
@@ -470,7 +558,8 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
                 dl_kind = COALESCE(messages.dl_kind, excluded.dl_kind),
                 mime = COALESCE(messages.mime, excluded.mime),
                 thumb = COALESCE(messages.thumb, excluded.thumb),
-                local_path = COALESCE(messages.local_path, excluded.local_path)",
+                local_path = COALESCE(messages.local_path, excluded.local_path),
+                expires = MAX(messages.expires, excluded.expires)",
         )?;
         for stored in messages {
             let message = &stored.message;
@@ -517,6 +606,7 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
                 attachment.map(|a| a.height).unwrap_or(0),
                 stored.thumb.clone(),
                 attachment.and_then(|a| a.path.as_ref().map(|p| p.to_string())),
+                stored.expires,
             ])?;
         }
     }
@@ -714,7 +804,7 @@ fn message_from_row_at(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resu
 pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
     let mut chats_query = db.prepare_cached(&format!(
         "SELECT c.jid, COALESCE(NULLIF(c.name, ''), chat_names.name, ''), c.is_group, c.pinned,
-                c.muted, c.unread, c.archived, c.avatar, {MESSAGE_COLUMNS}
+                c.muted, c.unread, c.archived, c.avatar, c.timer, {MESSAGE_COLUMNS}
              FROM chats c
              LEFT JOIN names chat_names ON chat_names.jid = c.jid
              JOIN messages m ON m.rowid = (
@@ -734,12 +824,13 @@ pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
             row.get::<_, u32>(5)?,
             row.get::<_, bool>(6)?,
             row.get::<_, Option<String>>(7)?,
-            message_from_row_at(row, 8)?,
+            row.get::<_, u32>(8)?,
+            message_from_row_at(row, 9)?,
         ))
     })?;
     let mut chats = Vec::new();
     for row in rows {
-        let (jid, name, group, pinned, muted, unread, archived, avatar, preview) = row?;
+        let (jid, name, group, pinned, muted, unread, archived, avatar, timer, preview) = row?;
         let name = if name.is_empty() {
             phone_label(&jid)
         } else {
@@ -769,6 +860,7 @@ pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
             preview: Some(preview),
             messages: Vec::new(),
             loaded: false,
+            timer,
         });
     }
     Ok(chats)

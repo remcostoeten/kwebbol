@@ -1,4 +1,4 @@
-use kwebbol::model::{Delivery, HistorySync, Media, Message, Sender, now};
+use kwebbol::model::{Delivery, HistorySync, Media, Message, Sender, now, timer_label};
 
 #[test]
 fn history_sync_stops_once_it_is_finished() {
@@ -66,4 +66,13 @@ fn unsent_deleted_and_empty_messages_cannot_be_forwarded() {
     let mut deleted = message("hello", Media::None);
     deleted.revoked = true;
     assert!(!deleted.can_forward());
+}
+
+#[test]
+fn disappearing_timers_read_as_whatsapp_shows_them() {
+    assert_eq!(timer_label(86_400), "24 hours");
+    assert_eq!(timer_label(604_800), "7 days");
+    assert_eq!(timer_label(7_776_000), "90 days");
+    assert_eq!(timer_label(3_600), "1 hour");
+    assert_eq!(timer_label(90), "2 minutes");
 }
