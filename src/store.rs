@@ -1,0 +1,1962 @@
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gpui_kit::{Context, EventEmitter, SharedString};
+use rusqlite::Connection;
+
+use crate::db::{self, StoredMessage};
+use crate::call::CallUpdate;
+use crate::model::{
+    Attachment, Call, CallPhase, Chat, ChatId, Delivery, FileInfo, Filter, HistorySync, Media,
+    Message, MessageId, Quote, Reaction, Sender, StatusPost, Transfer, VoiceNote, WireId, local_time, now,
+};
+use crate::settings::{self, Settings};
+use crate::wa::{self, Bridge, Command, Inbound, QuoteTarget};
+
+const NOTIFY_WITHIN_SECONDS: i64 = 120;
+
+pub struct Notice {
+    pub chat: ChatId,
+    pub title: String,
+    pub body: String,
+}
+
+pub enum StoreEvent {
+    Incoming(Vec<Notice>),
+    Ringing(Notice),
+}
+
+const RELOAD_AFTER: Duration = Duration::from_millis(400);
+const SYNC_SILENT_FOR: Duration = Duration::from_secs(60);
+const AUTO_DOWNLOAD_WINDOW: usize = 40;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AfterDownload {
+    Show,
+    Open,
+    Play,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Link {
+    Connecting,
+    Online,
+}
+
+pub struct Store {
+    db: Option<Connection>,
+    db_path: PathBuf,
+    bridge: Bridge,
+    chats: Vec<Chat>,
+    contacts: Vec<(String, String, i64)>,
+    contacts_revision: u64,
+    current: Option<ChatId>,
+    thread_revision: u64,
+    thread_generations: HashMap<ChatId, u64>,
+    refresh_generations: HashMap<ChatId, u64>,
+    loading_older: std::collections::HashSet<ChatId>,
+    loading_newer: std::collections::HashSet<ChatId>,
+    next_id: MessageId,
+    drafts: HashMap<ChatId, SharedString>,
+    linked: bool,
+    qr: Option<SharedString>,
+    link: Link,
+    sync: HistorySync,
+    me: SharedString,
+    reload_pending: bool,
+    after_download: HashMap<WireId, AfterDownload>,
+    play_request: Option<(MessageId, SharedString)>,
+    settings: Settings,
+    error: Option<SharedString>,
+    closed: Option<SharedString>,
+    startup: Option<(async_channel::Sender<Inbound>, async_channel::Receiver<Command>)>,
+    call: Option<Call>,
+    status_post: StatusPost,
+    reload_generation: u64,
+    pending_history_response: bool,
+    history_requested: std::collections::HashSet<ChatId>,
+    history_exhausted: std::collections::HashSet<ChatId>,
+    newer_exhausted: std::collections::HashSet<ChatId>,
+}
+
+impl EventEmitter<StoreEvent> for Store {}
+
+impl Store {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let db_path = db::data_dir().join("messages.db");
+        let (inbound_tx, inbound_rx) = async_channel::unbounded();
+        let (bridge, command_rx) = wa::command_channel();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = inbound_rx.recv().await {
+                if this.update(cx, |store, cx| store.apply(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let mut store = Self {
+            db: None,
+            db_path,
+            bridge,
+            chats: Vec::new(),
+            contacts: Vec::new(),
+            contacts_revision: 0,
+            current: None,
+            thread_revision: 0,
+            thread_generations: HashMap::new(),
+            refresh_generations: HashMap::new(),
+            loading_older: Default::default(),
+            loading_newer: Default::default(),
+            next_id: 0,
+            drafts: HashMap::new(),
+            linked: false,
+            qr: None,
+            link: Link::Connecting,
+            sync: HistorySync::default(),
+            me: SharedString::default(),
+            reload_pending: false,
+            after_download: HashMap::new(),
+            play_request: None,
+            settings: settings::load(),
+            error: None,
+            closed: None,
+            startup: Some((inbound_tx, command_rx)),
+            call: None,
+            status_post: StatusPost::Draft,
+            reload_generation: 0,
+            pending_history_response: false,
+            history_requested: Default::default(),
+            history_exhausted: Default::default(),
+            newer_exhausted: Default::default(),
+        };
+        store.open_database(cx);
+        store
+    }
+
+    /**
+     * @name open_database
+     * @description Opens the local messages in the background and then connects to WhatsApp. Call it again to retry after a failure.
+     *
+     * @example
+     * store.open_database(cx);
+     */
+    pub fn open_database(&mut self, cx: &mut Context<Self>) {
+        self.closed = None;
+        cx.notify();
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let initialized = cx
+                .background_executor()
+                .spawn(async move {
+                    let key = crate::security::data_key().map_err(|error| error.to_string())?;
+                    let db = db::open_secure(&db_path, &key).map_err(|error| error.to_string())?;
+                    let chats = db::load_chats(&db).map_err(|error| error.to_string())?;
+                    let contacts = db::load_contacts(&db).map_err(|error| error.to_string())?;
+                    let linked = db::is_linked(&db);
+                    let me = db::meta(&db, "me_jid").unwrap_or_default();
+                    Ok::<_, String>((db, chats, contacts, linked, me))
+                })
+                .await;
+            let opened = this.update(cx, |store, cx| store.initialize(initialized, cx)).unwrap_or(false);
+            if !opened {
+                return;
+            }
+            let protected = cx.background_executor().spawn(async move { protect_cache() }).await;
+            if let Err(error) = protected {
+                this.update(cx, |store, cx| {
+                    store.report_error(format!("Could not encrypt your downloaded media: {error}"), cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn initialize(
+        &mut self,
+        initialized: Result<(Connection, Vec<Chat>, Vec<(String, String, i64)>, bool, String), String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let opened = initialized.is_ok();
+        match initialized {
+            Ok((db, chats, contacts, linked, me)) => {
+                self.db = Some(db);
+                self.chats = chats;
+                self.contacts = contacts;
+                self.contacts_revision = self.contacts_revision.wrapping_add(1);
+                self.linked = linked;
+                self.me = me.into();
+                self.current = self.visible(Filter::All, "").first().cloned();
+                self.thread_revision = self.thread_revision.wrapping_add(1);
+                if let Some(id) = self.current.clone() {
+                    self.load_thread(&id, cx);
+                }
+                if let Some((inbound, commands)) = self.startup.take() {
+                    wa::start(inbound, commands);
+                }
+            }
+            Err(error) => {
+                eprintln!("could not open the message database: {error}");
+                self.closed = Some(format!("Reason: {error}").into());
+            }
+        }
+        cx.notify();
+        opened
+    }
+
+    /**
+     * @name closed
+     * @description Says why the local messages could not be opened, if they could not.
+     *
+     * @example
+     * if let Some(reason) = store.closed() { println!("{reason}"); }
+     */
+    pub fn closed(&self) -> Option<&SharedString> {
+        self.closed.as_ref()
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /**
+     * @name preview_settings
+     * @description Changes settings on screen without writing the file, for changes that follow the pointer.
+     *
+     * @example
+     * store.preview_settings(|settings| settings.drag_sidebar(400.), cx);
+     */
+    pub fn preview_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        change(&mut self.settings);
+        cx.notify();
+    }
+
+    pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        let started_minimized = self.settings.start_minimized;
+        change(&mut self.settings);
+        if let Err(error) = settings::save(&self.settings) {
+            self.error = Some(format!("Could not save settings: {error}").into());
+        }
+        if self.settings.start_minimized != started_minimized
+            && let Err(error) = crate::autostart::sync(self.settings.start_minimized)
+        {
+            self.error = Some(format!("Could not change what starts at login: {error}").into());
+        }
+        cx.notify();
+    }
+
+    /**
+     * @name error
+     * @description Returns the current user-visible application error, if one is active.
+     *
+     * @example
+     * if let Some(error) = store.error() { println!("{error}"); }
+     */
+    pub fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
+    }
+
+    /**
+     * @name clear_error
+     * @description Clears the current user-visible application error.
+     *
+     * @example
+     * store.clear_error(cx);
+     */
+    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        cx.notify();
+    }
+
+    /**
+     * @name report_error
+     * @description Shows an operation failure in the application's alert banner.
+     *
+     * @example
+     * store.report_error("Could not save the file", cx);
+     */
+    pub fn report_error(&mut self, error: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.error = Some(error.into());
+        cx.notify();
+    }
+
+    pub fn linked(&self) -> bool {
+        self.linked
+    }
+
+    /**
+     * @name call
+     * @description The call that is ringing or running, if there is one.
+     *
+     * @example
+     * if let Some(call) = store.call() { println!("{}", call.chat); }
+     */
+    pub fn call(&self) -> Option<&Call> {
+        self.call.as_ref()
+    }
+
+    /**
+     * @name start_call
+     * @description Calls the person in the open chat. Does nothing in groups or during another call.
+     *
+     * @example
+     * store.start_call(cx);
+     */
+    pub fn start_call(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.current().filter(|chat| !chat.group && self.call.is_none()) else {
+            return;
+        };
+        self.bridge.send(Command::StartCall {
+            chat: chat.id.to_string(),
+            microphone: self.settings.microphone.clone(),
+        });
+        cx.notify();
+    }
+
+    /**
+     * @name answer_call
+     * @description Answers the ringing call with audio.
+     *
+     * @example
+     * store.answer_call(cx);
+     */
+    pub fn answer_call(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.call.as_mut()
+            && let CallPhase::Ringing { call_id, .. } = &call.phase
+        {
+            self.bridge.send(Command::AcceptCall {
+                call_id: call_id.clone(),
+                microphone: self.settings.microphone.clone(),
+            });
+            call.phase = CallPhase::Connecting;
+            cx.notify();
+        }
+    }
+
+    /**
+     * @name end_call
+     * @description Declines a ringing call or hangs up the current one.
+     *
+     * @example
+     * store.end_call(cx);
+     */
+    pub fn end_call(&mut self, cx: &mut Context<Self>) {
+        let Some(call) = self.call.take() else {
+            return;
+        };
+        self.bridge.send(match call.phase {
+            CallPhase::Ringing { call_id, .. } => Command::RejectCall { call_id },
+            _ => Command::EndCall,
+        });
+        cx.notify();
+    }
+
+    /**
+     * @name toggle_call_mute
+     * @description Mutes or unmutes the microphone in the current call.
+     *
+     * @example
+     * store.toggle_call_mute(cx);
+     */
+    pub fn toggle_call_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.call.as_mut() {
+            call.muted = !call.muted;
+            self.bridge.send(Command::SetCallMuted(call.muted));
+            cx.notify();
+        }
+    }
+
+    /**
+     * @name status_post
+     * @description How far the last status post got.
+     *
+     * @example
+     * let sending = *store.status_post() == StatusPost::Sending;
+     */
+    pub fn status_post(&self) -> &StatusPost {
+        &self.status_post
+    }
+
+    /**
+     * @name post_status
+     * @description Posts a text status that only the given contacts can see.
+     *
+     * @example
+     * store.post_status("On holiday".into(), vec!["31612345678@s.whatsapp.net".into()], cx);
+     */
+    pub fn post_status(&mut self, text: String, recipients: Vec<String>, cx: &mut Context<Self>) {
+        if self.status_post == StatusPost::Sending {
+            return;
+        }
+        self.status_post = StatusPost::Sending;
+        self.bridge.send(Command::SendStatus { text, recipients });
+        cx.notify();
+    }
+
+    /**
+     * @name reset_status_post
+     * @description Clears the result of the last status post, unless it is still being sent.
+     *
+     * @example
+     * store.reset_status_post(cx);
+     */
+    pub fn reset_status_post(&mut self, cx: &mut Context<Self>) {
+        if self.status_post != StatusPost::Sending {
+            self.status_post = StatusPost::Draft;
+            cx.notify();
+        }
+    }
+
+    fn apply_call(&mut self, update: CallUpdate, cx: &mut Context<Self>) {
+        match update {
+            CallUpdate::Ringing { call_id, chat, video } => {
+                let title = self.chat_label(&chat);
+                let chat = ChatId::from(chat);
+                self.call = Some(Call {
+                    chat: chat.clone(),
+                    phase: CallPhase::Ringing { call_id, video },
+                    muted: false,
+                });
+                cx.emit(StoreEvent::Ringing(Notice {
+                    chat,
+                    title: title.to_string(),
+                    body: if video { "Incoming video call" } else { "Incoming voice call" }.to_string(),
+                }));
+            }
+            CallUpdate::Calling { chat } => {
+                self.call = Some(Call {
+                    chat: chat.into(),
+                    phase: CallPhase::Calling,
+                    muted: false,
+                });
+            }
+            CallUpdate::Connected => {
+                if let Some(call) = self.call.as_mut() {
+                    call.phase = CallPhase::Connected(Instant::now());
+                }
+            }
+            CallUpdate::Muted(muted) => {
+                if let Some(call) = self.call.as_mut() {
+                    call.muted = muted;
+                }
+            }
+            CallUpdate::Ended => self.call = None,
+        }
+    }
+
+    /**
+     * @name chat_label
+     * @description The name to show for a chat or contact, falling back to the phone number.
+     *
+     * @example
+     * let name = store.chat_label("31612345678@s.whatsapp.net");
+     */
+    pub fn chat_label(&self, id: &str) -> SharedString {
+        if let Some(chat) = self.chat(id) {
+            return chat.name.clone();
+        }
+        self.contacts
+            .iter()
+            .find(|(jid, name, _)| jid == id && !name.is_empty())
+            .map(|(_, name, _)| SharedString::from(name))
+            .unwrap_or_else(|| crate::model::phone_label(id).into())
+    }
+
+    pub fn qr(&self) -> Option<&SharedString> {
+        self.qr.as_ref()
+    }
+
+    pub fn link(&self) -> Link {
+        self.link
+    }
+
+    pub fn syncing(&self) -> Option<Option<u32>> {
+        self.sync.running()
+    }
+
+    pub fn me(&self) -> &SharedString {
+        &self.me
+    }
+
+    /**
+     * @name database_path
+     * @description The path used by background database readers.
+     *
+     * @example
+     * let path = store.database_path();
+     */
+    pub fn database_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /**
+     * @name thread_revision
+     * @description A revision that changes when the visible thread row structure changes.
+     *
+     * @example
+     * let revision = store.thread_revision();
+     */
+    pub fn thread_revision(&self) -> u64 {
+        self.thread_revision
+    }
+
+    /**
+     * @name contacts_revision
+     * @description A revision that changes when the cached contacts change.
+     *
+     * @example
+     * let revision = store.contacts_revision();
+     */
+    pub fn contacts_revision(&self) -> u64 {
+        self.contacts_revision
+    }
+
+    pub fn current_id(&self) -> Option<&ChatId> {
+        self.current.as_ref()
+    }
+
+    pub fn current(&self) -> Option<&Chat> {
+        self.current.as_ref().and_then(|id| self.chat(id))
+    }
+
+    pub fn chat(&self, id: &str) -> Option<&Chat> {
+        self.chats.iter().find(|chat| chat.id.as_ref() == id)
+    }
+
+    fn chat_mut(&mut self, id: &str) -> Option<&mut Chat> {
+        self.chats.iter_mut().find(|chat| chat.id.as_ref() == id)
+    }
+
+    pub fn draft(&self, id: &str) -> Option<&SharedString> {
+        self.drafts.get(id)
+    }
+
+    pub fn chat_count(&self) -> usize {
+        self.chats.len()
+    }
+
+    pub fn unread_chats(&self) -> usize {
+        self.chats.iter().filter(|chat| chat.unread > 0 && !chat.archived).count()
+    }
+
+    pub fn group_chats(&self) -> usize {
+        self.chats.iter().filter(|chat| chat.group && !chat.archived).count()
+    }
+
+    pub fn visible(&self, filter: Filter, query: &str) -> Vec<ChatId> {
+        let query = query.trim().to_lowercase();
+        let mut chats: Vec<&Chat> = self
+            .chats
+            .iter()
+            .filter(|chat| query.is_empty() || chat.name.to_lowercase().contains(&query))
+            .filter(|chat| match filter {
+                Filter::All => !chat.archived,
+                Filter::Groups => chat.group && !chat.archived,
+                Filter::Unread => {
+                    !chat.archived && (chat.unread > 0 || self.current.as_ref() == Some(&chat.id))
+                }
+                Filter::Archived => chat.archived,
+            })
+            .collect();
+        chats.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.last_at().cmp(&a.last_at())));
+        chats.into_iter().map(|chat| chat.id.clone()).collect()
+    }
+
+    fn assign_ids(&mut self, messages: &mut [Message]) {
+        for message in messages {
+            self.next_id += 1;
+            message.id = self.next_id;
+        }
+    }
+
+    fn load_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.db.is_none() || self.chat(id).is_none() {
+            return;
+        }
+        let id = id.to_string();
+        let query_id = id.clone();
+        let path = self.db_path.clone();
+        let generation = self.next_thread_generation(&id);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = db::open_reader(&path).map_err(|error| error.to_string())?;
+                    db::load_thread(&db, &query_id, db::THREAD_LIMIT).map_err(|error| error.to_string())
+                })
+                .await;
+            this.update(cx, |store, cx| store.apply_thread_load(id, generation, result, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn next_thread_generation(&mut self, id: &str) -> u64 {
+        let generation = self.thread_generations.entry(id.into()).or_default();
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+
+    fn next_refresh_generation(&mut self, id: &str) -> u64 {
+        let generation = self.refresh_generations.entry(id.into()).or_default();
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+
+    fn apply_thread_load(
+        &mut self,
+        id: String,
+        generation: u64,
+        result: Result<Vec<Message>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thread_generations.get(id.as_str()) != Some(&generation) {
+            return;
+        }
+        let mut messages = match result {
+            Ok(messages) => messages,
+            Err(error) => {
+                eprintln!("could not load chat history: {error}");
+                return;
+            }
+        };
+        let loaded_ids: std::collections::HashSet<String> = messages
+            .iter()
+            .filter_map(|message| message.wire_id.as_ref().map(ToString::to_string))
+            .collect();
+        if let Some(chat) = self.chat(&id) {
+            messages.extend(
+                chat.messages
+                    .iter()
+                    .filter(|message| {
+                        message.wire_id.as_ref().is_none_or(|wire| !loaded_ids.contains(wire.as_ref()))
+                    })
+                    .cloned(),
+            );
+        }
+        self.assign_ids(&mut messages);
+        if let Some(chat) = self.chat_mut(&id) {
+            chat.messages = messages;
+            chat.loaded = true;
+        }
+        self.newer_exhausted.remove(id.as_str());
+        if self.current.as_deref() == Some(id.as_str()) {
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        self.auto_download(&id);
+        cx.notify();
+    }
+
+    /**
+     * @name seek_message
+     * @description Loads a bounded conversation page around a stored message.
+     *
+     * @example
+     * store.seek_message("wire-id".into(), cx);
+     */
+    pub fn seek_message(&mut self, wire_id: String, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        if self.db.is_none() {
+            return;
+        }
+        let path = self.db_path.clone();
+        let query_id = id.to_string();
+        let generation = self.next_thread_generation(&id);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = db::open_reader(&path).map_err(|error| error.to_string())?;
+                    db::load_thread_around(&db, &query_id, &wire_id, 40, 40)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            this.update(cx, |store, cx| store.apply_seek(id, generation, result, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn apply_seek(
+        &mut self,
+        id: ChatId,
+        generation: u64,
+        result: Result<Vec<Message>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thread_generations.get(id.as_str()) != Some(&generation) {
+            return;
+        }
+        let mut messages = match result {
+            Ok(messages) => messages,
+            Err(error) => {
+                eprintln!("could not jump to the selected message: {error}");
+                return;
+            }
+        };
+        if messages.is_empty() {
+            return;
+        }
+        if let Some(chat) = self.chat(&id) {
+            messages.extend(chat.messages.iter().filter(|message| message.wire_id.is_none()).cloned());
+        }
+        self.assign_ids(&mut messages);
+        if let Some(chat) = self.chat_mut(&id) {
+            chat.messages = messages;
+            chat.loaded = true;
+        }
+        self.newer_exhausted.remove(&id);
+        if self.current.as_ref() == Some(&id) {
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        self.auto_download(&id);
+        cx.notify();
+    }
+
+    fn refresh_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat(id).filter(|chat| chat.loaded) else {
+            self.load_thread(id, cx);
+            return;
+        };
+        let wire_ids: Vec<String> = chat
+            .messages
+            .iter()
+            .filter_map(|message| message.wire_id.as_ref().map(ToString::to_string))
+            .collect();
+        if wire_ids.is_empty() {
+            return;
+        }
+        let id = id.to_string();
+        let path = self.db_path.clone();
+        let query_id = id.clone();
+        let generation = self.next_refresh_generation(&id);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = db::open_reader(&path).map_err(|error| error.to_string())?;
+                    db::load_messages(&db, &query_id, &wire_ids).map_err(|error| error.to_string())
+                })
+                .await;
+            this.update(cx, |store, cx| store.apply_thread_refresh(id, generation, result, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn apply_thread_refresh(
+        &mut self,
+        id: String,
+        generation: u64,
+        result: Result<Vec<Message>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refresh_generations.get(id.as_str()) != Some(&generation) {
+            return;
+        }
+        let refreshed = match result {
+            Ok(messages) => messages
+                .into_iter()
+                .filter_map(|message| {
+                    let wire = message.wire_id.as_ref()?.to_string();
+                    Some((wire, message))
+                })
+                .collect::<HashMap<_, _>>(),
+            Err(error) => {
+                eprintln!("could not refresh the open chat: {error}");
+                return;
+            }
+        };
+        if let Some(chat) = self.chat_mut(&id) {
+            for message in &mut chat.messages {
+                let Some(wire) = message.wire_id.as_ref() else {
+                    continue;
+                };
+                if let Some(mut updated) = refreshed.get(wire.as_ref()).cloned() {
+                    updated.id = message.id;
+                    *message = updated;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn auto_download(&mut self, id: &str) {
+        if !self.settings.auto_download_photos {
+            return;
+        }
+        let wanted: Vec<(WireId, MessageId)> = self
+            .chat(id)
+            .map(|chat| {
+                chat.messages
+                    .iter()
+                    .rev()
+                    .take(AUTO_DOWNLOAD_WINDOW)
+                    .filter(|m| matches!(m.media, Media::Photo | Media::Sticker))
+                    .filter(|m| {
+                        m.attachment
+                            .as_ref()
+                            .is_some_and(|a| a.path.is_none() && a.transfer == Transfer::Idle)
+                    })
+                    .filter_map(|m| Some((m.wire_id.clone()?, m.id)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (_, message) in wanted {
+            self.download(message, AfterDownload::Show);
+        }
+    }
+
+    pub fn take_play_request(&mut self) -> Option<(MessageId, SharedString)> {
+        self.play_request.take()
+    }
+
+    pub fn download(&mut self, message: MessageId, after: AfterDownload) {
+        let Some(chat_id) = self.current.clone() else {
+            return;
+        };
+        let Some(chat) = self.chat_mut(&chat_id) else {
+            return;
+        };
+        let Some(found) = chat.messages.iter_mut().find(|m| m.id == message) else {
+            return;
+        };
+        let Some(wire_id) = found.wire_id.clone() else {
+            return;
+        };
+        let name = match &found.media {
+            Media::File(file) => Some(file.name.to_string()),
+            _ => None,
+        };
+        let Some(attachment) = found.attachment.as_mut() else {
+            return;
+        };
+        if let Some(path) = attachment.path.clone() {
+            self.finish(message, after, path);
+            return;
+        }
+        if attachment.transfer == Transfer::Loading {
+            self.after_download.insert(wire_id, after);
+            return;
+        }
+        attachment.transfer = Transfer::Loading;
+        self.after_download.insert(wire_id.clone(), after);
+        self.bridge.send(Command::Download {
+            chat: chat_id.to_string(),
+            wire_id: wire_id.to_string(),
+            name,
+        });
+    }
+
+    fn finish(&mut self, message: MessageId, after: AfterDownload, path: SharedString) {
+        match after {
+            AfterDownload::Show => {}
+            AfterDownload::Open => {
+                if let Err(error) = open_path(&path) {
+                    self.error = Some(error.into());
+                }
+            }
+            AfterDownload::Play => self.play_request = Some((message, path)),
+        }
+    }
+
+    pub fn open(&mut self, id: ChatId, draft: SharedString, cx: &mut Context<Self>) {
+        if self.current.as_ref() != Some(&id) {
+            if let Some(previous) = self.current.clone() {
+                if draft.trim().is_empty() {
+                    self.drafts.remove(&previous);
+                } else {
+                    self.drafts.insert(previous, draft);
+                }
+            }
+            self.current = Some(id.clone());
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        if self.chat(&id).is_some_and(|chat| !chat.loaded) {
+            self.load_thread(&id, cx);
+        }
+        self.mark_read(&id);
+        self.bridge.send(Command::Watch { chat: id.to_string() });
+        cx.notify();
+    }
+
+    pub fn archived_count(&self) -> usize {
+        self.chats.iter().filter(|chat| chat.archived).count()
+    }
+
+    /**
+     * @name has_visible_chats
+     * @description Checks whether the unarchived chat list contains any chat.
+     *
+     * @example
+     * let has_chats = store.has_visible_chats();
+     */
+    pub fn has_visible_chats(&self) -> bool {
+        self.chats.iter().any(|chat| !chat.archived)
+    }
+
+    pub fn load_older(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        if self.db.is_none()
+            || self.loading_older.contains(&id)
+            || self.history_requested.contains(&id)
+            || !self.history_requested.is_empty()
+            || self.history_exhausted.contains(&id)
+        {
+            return;
+        }
+        self.load_older_page(id, false, cx);
+    }
+
+    fn load_older_page(&mut self, id: ChatId, server_response: bool, cx: &mut Context<Self>) {
+        let Some(anchor) = self
+            .chat(&id)
+            .and_then(|chat| chat.messages.iter().find_map(|message| message.wire_id.as_ref()))
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+        self.loading_older.insert(id.clone());
+        let path = self.db_path.clone();
+        let query_id = id.to_string();
+        let query_anchor = anchor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = db::open_reader(&path).map_err(|error| error.to_string())?;
+                    db::load_thread_before(&db, &query_id, &query_anchor, db::THREAD_LIMIT)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            this.update(cx, |store, cx| store.apply_older(id, anchor, result, server_response, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn apply_older(
+        &mut self,
+        id: ChatId,
+        anchor: String,
+        result: Result<Vec<Message>, String>,
+        server_response: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading_older.remove(&id);
+        let mut older = match result {
+            Ok(messages) => messages,
+            Err(error) => {
+                eprintln!("could not load older messages: {error}");
+                return;
+            }
+        };
+        if older.is_empty() {
+            if server_response {
+                self.history_exhausted.insert(id);
+            } else if self.history_requested.insert(id.clone()) {
+                self.bridge.send(Command::FetchOlder { chat: id.to_string() });
+            }
+            return;
+        }
+        self.history_requested.remove(&id);
+        self.assign_ids(&mut older);
+        let Some(chat) = self.chat_mut(&id) else {
+            return;
+        };
+        let current_anchor = chat.messages.iter().find_map(|message| message.wire_id.as_ref());
+        if current_anchor.is_none_or(|wire| wire.as_ref() != anchor) {
+            return;
+        }
+        older.append(&mut chat.messages);
+        chat.messages = older;
+        if self.current.as_ref() == Some(&id) {
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    /**
+     * @name load_newer
+     * @description Loads the next stored page after the visible chat messages.
+     *
+     * @example
+     * store.load_newer(cx);
+     */
+    pub fn load_newer(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        if self.db.is_none() || self.loading_newer.contains(&id) || self.newer_exhausted.contains(&id) {
+            return;
+        }
+        let Some(anchor) = self
+            .chat(&id)
+            .and_then(|chat| chat.messages.iter().rev().find_map(|message| message.wire_id.as_ref()))
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+        self.loading_newer.insert(id.clone());
+        let path = self.db_path.clone();
+        let query_id = id.to_string();
+        let query_anchor = anchor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = db::open_reader(&path).map_err(|error| error.to_string())?;
+                    db::load_thread_after(&db, &query_id, &query_anchor, db::THREAD_LIMIT)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            this.update(cx, |store, cx| store.apply_newer(id, anchor, result, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn apply_newer(
+        &mut self,
+        id: ChatId,
+        anchor: String,
+        result: Result<Vec<Message>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading_newer.remove(&id);
+        let mut newer = match result {
+            Ok(messages) => messages,
+            Err(error) => {
+                eprintln!("could not load newer messages: {error}");
+                return;
+            }
+        };
+        if newer.is_empty() {
+            self.newer_exhausted.insert(id);
+            return;
+        }
+        self.assign_ids(&mut newer);
+        let Some(chat) = self.chat_mut(&id) else {
+            return;
+        };
+        let current_anchor = chat.messages.iter().rev().find_map(|message| message.wire_id.as_ref());
+        if current_anchor.is_none_or(|wire| wire.as_ref() != anchor) {
+            return;
+        }
+        let mut pending = Vec::new();
+        chat.messages.retain(|message| {
+            if message.wire_id.is_none() {
+                pending.push(message.clone());
+                false
+            } else {
+                true
+            }
+        });
+        chat.messages.append(&mut newer);
+        chat.messages.append(&mut pending);
+        if self.current.as_ref() == Some(&id) {
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    pub fn set_typing(&mut self, typing: bool) {
+        if let Some(id) = &self.current {
+            self.bridge.send(Command::Typing {
+                chat: id.to_string(),
+                typing,
+            });
+        }
+    }
+
+    pub fn toggle_archive(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        let mut archived = false;
+        if let Some(chat) = self.chat_mut(&id) {
+            chat.archived = !chat.archived;
+            archived = chat.archived;
+        }
+        self.bridge.send(Command::Archive {
+            chat: id.to_string(),
+            archived,
+        });
+        cx.notify();
+    }
+
+    pub fn logout(&mut self) {
+        self.bridge.send(Command::Logout);
+    }
+
+    pub fn start_chat(&mut self, jid: String, name: String, cx: &mut Context<Self>) -> ChatId {
+        let id: ChatId = jid.clone().into();
+        if self.chat(&jid).is_none() {
+            let label = if name.is_empty() { crate::model::phone_label(&jid) } else { name };
+            self.chats.push(Chat {
+                id: id.clone(),
+                initials: crate::model::initials(&label),
+                tint: crate::model::tint_for(&jid),
+                name: label.into(),
+                group: jid.ends_with("@g.us"),
+                status: crate::model::phone_label(&jid).into(),
+                pinned: false,
+                muted: false,
+                unread: 0,
+                typing: false,
+                archived: false,
+                avatar: None,
+                presence: None,
+                preview: None,
+                messages: Vec::new(),
+                loaded: true,
+            });
+        }
+        cx.notify();
+        id
+    }
+
+    /**
+     * @name contacts
+     * @description Searches the in-memory contact index for names or phone numbers.
+     *
+     * @example
+     * let matches = store.contacts("lot");
+     */
+    pub fn contacts(&self, query: &str) -> Vec<(String, String)> {
+        let query = query.trim().to_lowercase();
+        let mut contacts: Vec<&(String, String, i64)> = self
+            .contacts
+            .iter()
+            .filter(|(jid, name, _)| {
+                query.is_empty() || name.to_lowercase().contains(&query) || jid.to_lowercase().contains(&query)
+            })
+            .collect();
+        contacts.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        contacts
+            .into_iter()
+            .take(40)
+            .map(|(jid, name, _)| (jid.clone(), name.clone()))
+            .collect()
+    }
+
+    pub fn edit(&mut self, message: MessageId, text: SharedString, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.current.clone() else {
+            return;
+        };
+        let text: SharedString = text.trim().to_string().into();
+        if text.is_empty() {
+            return;
+        }
+        let Some(chat) = self.chat_mut(&chat_id) else {
+            return;
+        };
+        let Some(found) = chat.messages.iter_mut().find(|m| m.id == message && m.sender.is_me()) else {
+            return;
+        };
+        let Some(wire_id) = found.wire_id.clone() else {
+            return;
+        };
+        found.text = text.clone();
+        found.edited = true;
+        self.bridge.send(Command::Edit {
+            chat: chat_id.to_string(),
+            wire_id: wire_id.to_string(),
+            text: text.to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn delete(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.current.clone() else {
+            return;
+        };
+        let Some(chat) = self.chat_mut(&chat_id) else {
+            return;
+        };
+        let Some(found) = chat.messages.iter_mut().find(|m| m.id == message && m.sender.is_me()) else {
+            return;
+        };
+        let Some(wire_id) = found.wire_id.clone() else {
+            return;
+        };
+        found.revoked = true;
+        found.text = SharedString::default();
+        found.media = Media::None;
+        found.attachment = None;
+        self.bridge.send(Command::Revoke {
+            chat: chat_id.to_string(),
+            wire_id: wire_id.to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn take_draft(&mut self, id: &str) -> SharedString {
+        self.drafts.remove(id).unwrap_or_default()
+    }
+
+    fn mark_read(&mut self, id: &str) {
+        let Some(chat) = self.chat_mut(id) else {
+            return;
+        };
+        if chat.unread == 0 {
+            return;
+        }
+        let unread = chat.unread as usize;
+        let items: Vec<(String, Option<String>)> = chat
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| !m.sender.is_me())
+            .take(unread)
+            .filter_map(|m| {
+                let wire = m.wire_id.as_ref()?.to_string();
+                let sender = chat.group.then(|| m.sender_jid.as_ref().map(|s| s.to_string())).flatten();
+                Some((wire, sender))
+            })
+            .collect();
+        chat.unread = 0;
+        let flags = (chat.pinned, chat.muted);
+        if !items.is_empty() {
+            self.bridge.send(Command::MarkRead {
+                chat: id.to_string(),
+                items,
+            });
+        }
+        if let Some(db) = self.db.as_ref() {
+            db::set_flags(db, id, flags.0, flags.1, 0).ok();
+        }
+    }
+
+    fn persist_flags(&mut self, id: &str) {
+        if let (Some(db), Some(chat)) = (self.db.as_ref(), self.chat(id))
+            && let Err(error) = db::set_flags(db, id, chat.pinned, chat.muted, chat.unread)
+        {
+            self.error = Some(format!("Could not save this chat's settings: {error}").into());
+        }
+    }
+
+    pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        let mut pinned = false;
+        if let Some(chat) = self.chat_mut(&id) {
+            chat.pinned = !chat.pinned;
+            pinned = chat.pinned;
+        }
+        self.persist_flags(&id);
+        self.bridge.send(Command::Pin {
+            chat: id.to_string(),
+            pinned,
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        let mut muted = false;
+        if let Some(chat) = self.chat_mut(&id) {
+            chat.muted = !chat.muted;
+            muted = chat.muted;
+        }
+        self.persist_flags(&id);
+        self.bridge.send(Command::Mute {
+            chat: id.to_string(),
+            muted,
+        });
+        cx.notify();
+    }
+
+    pub fn mark_unread(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        if let Some(chat) = self.chat_mut(&id) {
+            chat.unread = chat.unread.max(1);
+        }
+        self.persist_flags(&id);
+        self.bridge.send(Command::MarkUnread { chat: id.to_string() });
+        cx.notify();
+    }
+
+    pub fn send(&mut self, text: SharedString, reply: Option<MessageId>, cx: &mut Context<Self>) -> bool {
+        let text: SharedString = text.trim().to_string().into();
+        let Some(chat_id) = self.current.clone() else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        self.next_id += 1;
+        let local = self.next_id;
+        let Some(chat) = self.chat_mut(&chat_id) else {
+            return false;
+        };
+        let quoted = reply.and_then(|id| chat.messages.iter().find(|m| m.id == id)).and_then(|m| {
+            let text = if m.text.is_empty() {
+                m.media.summary().unwrap_or_default()
+            } else {
+                m.text.clone()
+            };
+            Some((
+                QuoteTarget {
+                    wire_id: m.wire_id.as_ref()?.to_string(),
+                    participant: if m.sender.is_me() {
+                        None
+                    } else {
+                        m.sender_jid.as_ref().map(|j| j.to_string())
+                    },
+                    text: text.to_string(),
+                },
+                Quote {
+                    target: m.wire_id.clone(),
+                    sender: m.sender.clone(),
+                    text,
+                },
+            ))
+        });
+        let (quote_target, local_quote) = match quoted {
+            Some((target, quote)) => (Some(target), Some(quote)),
+            None => (None, None),
+        };
+        chat.messages.push(Message {
+            id: local,
+            wire_id: None,
+            sender: Sender::Me,
+            sender_jid: None,
+            sent_at: now(),
+            text: text.clone(),
+            media: Media::None,
+            link: None,
+            quote: local_quote,
+            delivery: Delivery::Pending,
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+        });
+        self.thread_revision = self.thread_revision.wrapping_add(1);
+        self.drafts.remove(&chat_id);
+        self.bridge.send(Command::Send {
+            chat: chat_id.to_string(),
+            text: text.to_string(),
+            local,
+            quote: quote_target,
+        });
+        cx.notify();
+        true
+    }
+
+    pub fn send_file(&mut self, chat_id: &ChatId, path: &Path, voice: Option<VoiceNote>, cx: &mut Context<Self>) -> bool {
+        let mime = wa::mime_for(path);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let media = match voice.clone() {
+            Some(note) => Media::Voice(note),
+            None if matches!(mime, "image/jpeg" | "image/png" | "image/webp") => Media::Photo,
+            None => Media::File(FileInfo {
+                name: name.into(),
+                meta: SharedString::default(),
+            }),
+        };
+        self.next_id += 1;
+        let local = self.next_id;
+        let path_text = path.to_string_lossy().to_string();
+        let Some(chat) = self.chat_mut(chat_id) else {
+            return false;
+        };
+        chat.messages.push(Message {
+            id: local,
+            wire_id: None,
+            sender: Sender::Me,
+            sender_jid: None,
+            sent_at: now(),
+            text: SharedString::default(),
+            media,
+            link: None,
+            quote: None,
+            delivery: Delivery::Pending,
+            attachment: Some(Attachment {
+                width: 0,
+                height: 0,
+                thumb: None,
+                path: Some(path_text.clone().into()),
+                transfer: Transfer::Idle,
+            }),
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+        });
+        self.thread_revision = self.thread_revision.wrapping_add(1);
+        self.bridge.send(Command::SendFile {
+            chat: chat_id.to_string(),
+            path: path_text,
+            voice,
+            local,
+        });
+        cx.notify();
+        true
+    }
+
+    pub fn retry(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.current.clone() else {
+            return;
+        };
+        let Some(chat) = self.chat_mut(&chat_id) else {
+            return;
+        };
+        let Some(found) = chat
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message && m.delivery == Delivery::Failed && m.wire_id.is_none())
+        else {
+            return;
+        };
+        found.delivery = Delivery::Pending;
+        let command = match (&found.media, found.attachment.as_ref().and_then(|a| a.path.clone())) {
+            (Media::None, _) => Command::Send {
+                chat: chat_id.to_string(),
+                text: found.text.to_string(),
+                local: message,
+                quote: None,
+            },
+            (media, Some(path)) => Command::SendFile {
+                chat: chat_id.to_string(),
+                path: path.to_string(),
+                voice: match media {
+                    Media::Voice(note) => Some(note.clone()),
+                    _ => None,
+                },
+                local: message,
+            },
+            _ => return,
+        };
+        self.bridge.send(command);
+        cx.notify();
+    }
+
+    pub fn react(&mut self, message: MessageId, emoji: &str, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.current.clone() else {
+            return;
+        };
+        let Some(chat) = self.chat_mut(&chat_id) else {
+            return;
+        };
+        let Some(found) = chat.messages.iter_mut().find(|m| m.id == message) else {
+            return;
+        };
+        let Some(wire_id) = found.wire_id.clone() else {
+            return;
+        };
+        let removing = found.reactions.iter().any(|r| r.mine && r.emoji.as_ref() == emoji);
+        for reaction in found.reactions.iter_mut().filter(|r| r.mine) {
+            reaction.count = reaction.count.saturating_sub(1);
+            reaction.mine = false;
+        }
+        found.reactions.retain(|r| r.count > 0);
+        if !removing {
+            match found.reactions.iter_mut().find(|r| r.emoji.as_ref() == emoji) {
+                Some(reaction) => {
+                    reaction.count += 1;
+                    reaction.mine = true;
+                }
+                None => found.reactions.push(Reaction {
+                    emoji: emoji.to_string().into(),
+                    count: 1,
+                    mine: true,
+                }),
+            }
+        }
+        self.bridge.send(Command::React {
+            chat: chat_id.to_string(),
+            wire_id: wire_id.to_string(),
+            emoji: if removing { String::new() } else { emoji.to_string() },
+        });
+        cx.notify();
+    }
+
+    pub fn vote(&mut self, message: MessageId, option: usize, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.current.clone() else {
+            return;
+        };
+        let Some(chat) = self.chat_mut(&chat_id) else {
+            return;
+        };
+        let Some(found) = chat.messages.iter_mut().find(|m| m.id == message) else {
+            return;
+        };
+        let Some(wire_id) = found.wire_id.clone() else {
+            return;
+        };
+        let Media::Poll(poll) = &mut found.media else {
+            return;
+        };
+        let was_mine = poll.options.get(option).is_some_and(|o| o.mine);
+        if !poll.multiple {
+            for other in poll.options.iter_mut().filter(|o| o.mine) {
+                other.mine = false;
+                other.votes = other.votes.saturating_sub(1);
+            }
+        }
+        if let Some(choice) = poll.options.get_mut(option) {
+            if was_mine && poll.multiple {
+                choice.mine = false;
+                choice.votes = choice.votes.saturating_sub(1);
+            } else if !was_mine {
+                choice.mine = true;
+                choice.votes += 1;
+            }
+        }
+        let selected: Vec<String> = poll
+            .options
+            .iter()
+            .filter(|o| o.mine)
+            .map(|o| o.name.to_string())
+            .collect();
+        self.bridge.send(Command::Vote {
+            chat: chat_id.to_string(),
+            poll_id: wire_id.to_string(),
+            options: selected,
+        });
+        cx.notify();
+    }
+
+    fn apply(&mut self, event: Inbound, cx: &mut Context<Self>) {
+        match event {
+            Inbound::Qr(code) => {
+                self.linked = false;
+                self.qr = Some(code.into());
+            }
+            Inbound::Linked => {
+                self.linked = true;
+                self.qr = None;
+            }
+            Inbound::Connecting => self.link = Link::Connecting,
+            Inbound::Online => {
+                self.link = Link::Online;
+                self.bridge.send(Command::FetchAvatars);
+                if let Some(id) = &self.current {
+                    self.bridge.send(Command::Watch { chat: id.to_string() });
+                }
+            }
+            Inbound::Presence { chat, text } => {
+                if let Some(chat) = self.chat_mut(&chat) {
+                    chat.presence = text.map(SharedString::from);
+                }
+            }
+            Inbound::Avatar { chat, path } => {
+                if let Some(chat) = self.chat_mut(&chat) {
+                    chat.avatar = Some(path.into());
+                }
+            }
+            Inbound::LoggedOut => {
+                self.linked = false;
+                self.qr = None;
+                self.chats.clear();
+                self.contacts.clear();
+                self.contacts_revision = self.contacts_revision.wrapping_add(1);
+                self.current = None;
+                self.drafts.clear();
+                self.call = None;
+                self.status_post = StatusPost::Draft;
+                self.sync.finish();
+                self.history_requested.clear();
+                self.history_exhausted.clear();
+                self.newer_exhausted.clear();
+                self.thread_revision = self.thread_revision.wrapping_add(1);
+            }
+            Inbound::Syncing(progress) => {
+                let turn = self.sync.update(progress);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SYNC_SILENT_FOR).await;
+                    this.update(cx, |store, cx| {
+                        store.sync.give_up(turn);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            Inbound::Synced => self.sync.finish(),
+            Inbound::Me(name) => self.me = name.into(),
+            Inbound::Messages(messages) => self.receive(messages, cx),
+            Inbound::SendResult {
+                chat,
+                local,
+                wire_id,
+                sent_at,
+            } => {
+                let mut changed = false;
+                if let Some(chat_state) = self.chat_mut(&chat)
+                    && let Some(message) = chat_state.messages.iter_mut().find(|m| m.id == local)
+                {
+                    message.sent_at = local_time(sent_at);
+                    changed = true;
+                    match wire_id {
+                        Some(id) => {
+                            message.wire_id = Some(id.into());
+                            message.delivery = message.delivery.max_with(Delivery::Sent);
+                        }
+                        None => message.delivery = Delivery::Failed,
+                    }
+                }
+                if changed && self.current.as_deref() == Some(chat.as_str()) {
+                    self.thread_revision = self.thread_revision.wrapping_add(1);
+                }
+            }
+            Inbound::Receipt { chat, ids, delivery } => {
+                if let Some(chat) = self.chat_mut(&chat) {
+                    let matches = |m: &Message| {
+                        m.sender.is_me()
+                            && m.wire_id.as_ref().is_some_and(|w| ids.iter().any(|id| id == w.as_ref()))
+                    };
+                    for message in chat.messages.iter_mut().filter(|m| matches(m)) {
+                        message.delivery = message.delivery.max_with(delivery);
+                    }
+                    if let Some(preview) = chat.preview.as_mut().filter(|m| matches(m)) {
+                        preview.delivery = preview.delivery.max_with(delivery);
+                    }
+                }
+            }
+            Inbound::Typing { chat, typing } => {
+                let changed = self.chat(&chat).is_some_and(|chat| chat.typing != typing);
+                if let Some(chat) = self.chat_mut(&chat) {
+                    chat.typing = typing;
+                }
+                if changed && self.current.as_deref() == Some(chat.as_str()) {
+                    self.thread_revision = self.thread_revision.wrapping_add(1);
+                }
+            }
+            Inbound::Reload => self.schedule_reload(false, cx),
+            Inbound::History => self.schedule_reload(true, cx),
+            Inbound::Error(message) => {
+                self.error = Some(message.into());
+                cx.notify();
+            }
+            Inbound::Call(update) => self.apply_call(update, cx),
+            Inbound::StatusPosted(posted) => {
+                self.status_post = match posted {
+                    Ok(people) => StatusPost::Posted(people),
+                    Err(error) => StatusPost::Failed(error.into()),
+                };
+            }
+            Inbound::Thread(chat) => {
+                if self.chat(&chat).is_some_and(|c| c.loaded) {
+                    self.refresh_thread(&chat, cx);
+                }
+            }
+            Inbound::Changed(changes) => {
+                for change in changes {
+                    if let Some(chat) = self.chat_mut(&change.chat) {
+                        let targets = chat
+                            .messages
+                            .iter_mut()
+                            .chain(chat.preview.as_mut())
+                            .filter(|m| m.wire_id.as_deref() == Some(change.wire_id.as_str()));
+                        for message in targets {
+                            if change.revoked {
+                                message.revoked = true;
+                                message.text = SharedString::default();
+                                message.media = Media::None;
+                                message.attachment = None;
+                                message.link = None;
+                                message.quote = None;
+                            } else if let Some(text) = &change.text {
+                                message.edited = true;
+                                message.text = text.clone().into();
+                            }
+                        }
+                    }
+                }
+            }
+            Inbound::Downloaded { chat, wire_id, path } => {
+                let after = self.after_download.remove(wire_id.as_str());
+                let mut finished = None;
+                if let Some(chat) = self.chat_mut(&chat)
+                    && let Some(message) = chat
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.wire_id.as_deref() == Some(wire_id.as_str()))
+                    && let Some(attachment) = message.attachment.as_mut()
+                {
+                    match path {
+                        Some(path) => {
+                            let path = SharedString::from(path);
+                            attachment.path = Some(path.clone());
+                            attachment.transfer = Transfer::Idle;
+                            finished = Some((message.id, path));
+                        }
+                        None => attachment.transfer = Transfer::Failed,
+                    }
+                }
+                if let (Some((message, path)), Some(after)) = (finished, after) {
+                    self.finish(message, after, path);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn receive(&mut self, messages: Vec<StoredMessage>, cx: &mut Context<Self>) {
+        let current = self.current.clone();
+        let mut read_now = Vec::new();
+        let mut notices = Vec::new();
+        let mut current_thread_changed = false;
+        let fresh_after = chrono::Local::now().timestamp() - NOTIFY_WITHIN_SECONDS;
+        for stored in messages {
+            self.next_id += 1;
+            self.newer_exhausted.remove(stored.chat.as_str());
+            let mut message = stored.message;
+            message.id = self.next_id;
+            let is_current = current.as_deref() == Some(stored.chat.as_str());
+            let Some(chat) = self.chat_mut(&stored.chat) else {
+                self.schedule_reload(false, cx);
+                continue;
+            };
+            if chat.typing && is_current {
+                current_thread_changed = true;
+            }
+            chat.typing = false;
+            let last_loaded_wire = chat.messages.iter().rev().find_map(|item| item.wire_id.as_ref());
+            let tail_loaded = chat
+                .preview
+                .as_ref()
+                .and_then(|preview| preview.wire_id.as_ref())
+                .is_none_or(|preview_wire| Some(preview_wire) == last_loaded_wire);
+            let duplicate = message.wire_id.as_ref().is_some_and(|wire| {
+                chat.messages
+                    .iter()
+                    .rev()
+                    .take(80)
+                    .any(|m| m.wire_id.as_ref() == Some(wire))
+            });
+            if duplicate {
+                continue;
+            }
+            if !message.sender.is_me() {
+                if is_current {
+                    read_now.push(stored.chat.clone());
+                }
+                chat.unread += 1;
+            }
+            if !message.sender.is_me()
+                && !chat.muted
+                && crate::model::unix_seconds(message.sent_at) >= fresh_after
+            {
+                let title = if chat.group {
+                    format!("{} · {}", message.sender.label(), chat.name)
+                } else {
+                    chat.name.to_string()
+                };
+                let body = if message.text.is_empty() {
+                    message.media.summary().map(|s| s.to_string()).unwrap_or_default()
+                } else {
+                    message.text.to_string()
+                };
+                notices.push(Notice {
+                    chat: chat.id.clone(),
+                    title,
+                    body,
+                });
+            }
+            chat.preview = Some(message.clone());
+            if chat.loaded && tail_loaded {
+                chat.messages.push(message);
+                current_thread_changed |= is_current;
+            }
+        }
+        read_now.dedup();
+        for chat in read_now {
+            self.mark_read(&chat);
+        }
+        if let Some(id) = current {
+            self.auto_download(&id);
+        }
+        if current_thread_changed {
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        if !notices.is_empty() {
+            cx.emit(StoreEvent::Incoming(notices));
+        }
+    }
+
+    fn schedule_reload(&mut self, history_response: bool, cx: &mut Context<Self>) {
+        self.pending_history_response |= history_response;
+        if self.reload_pending {
+            return;
+        }
+        self.reload_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RELOAD_AFTER).await;
+            this.update(cx, |store, cx| {
+                store.reload_pending = false;
+                let history_response = std::mem::take(&mut store.pending_history_response);
+                store.reload(history_response, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn reload(&mut self, history_response: bool, cx: &mut Context<Self>) {
+        if self.db.is_none() {
+            return;
+        }
+        self.reload_generation = self.reload_generation.wrapping_add(1);
+        let generation = self.reload_generation;
+        let path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = db::open_reader(&path).map_err(|error| error.to_string())?;
+                    let chats = db::load_chats(&db).map_err(|error| error.to_string())?;
+                    let contacts = db::load_contacts(&db).map_err(|error| error.to_string())?;
+                    Ok::<_, String>((chats, contacts))
+                })
+                .await;
+            this.update(cx, |store, cx| {
+                if store.reload_generation == generation {
+                    store.apply_reload(result, history_response, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_reload(
+        &mut self,
+        result: Result<(Vec<Chat>, Vec<(String, String, i64)>), String>,
+        history_response: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let history_chats: std::collections::HashSet<ChatId> = if history_response {
+            self.history_requested.drain().collect()
+        } else {
+            Default::default()
+        };
+        let (chats, contacts) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("could not reload the chat list: {error}");
+                return;
+            }
+        };
+        let mut previous: HashMap<ChatId, Chat> = std::mem::replace(&mut self.chats, chats)
+            .into_iter()
+            .map(|chat| (chat.id.clone(), chat))
+            .collect();
+        for chat in &mut self.chats {
+            if let Some(old) = previous.remove(&chat.id) {
+                chat.typing = old.typing;
+                chat.presence = old.presence;
+                chat.messages = old.messages;
+                chat.loaded = old.loaded;
+            }
+        }
+        if self.contacts != contacts {
+            self.contacts = contacts;
+            self.contacts_revision = self.contacts_revision.wrapping_add(1);
+        }
+        let previous_current = self.current.clone();
+        if let Some(id) = self.current.clone()
+            && self.chat(&id).is_none()
+            && let Some(chat) = previous.remove(&id)
+        {
+            self.chats.push(chat);
+        }
+        if self.current.is_none() {
+            self.current = self.visible(Filter::All, "").first().cloned();
+        }
+        if self.current != previous_current {
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+        if let Some(id) = self.current.clone() {
+            let was_loaded = self.chat(&id).is_some_and(|chat| chat.loaded);
+            if history_chats.contains(&id) {
+                self.load_older_page(id.clone(), true, cx);
+            } else if was_loaded {
+                self.refresh_thread(&id, cx);
+            } else {
+                self.load_thread(&id, cx);
+            }
+            self.mark_read(&id);
+        }
+        let current = self.current.clone();
+        for id in history_chats.into_iter().filter(|id| current.as_ref() != Some(id)) {
+            self.load_older_page(id, true, cx);
+        }
+    }
+}
+
+fn protect_cache() -> std::io::Result<()> {
+    let key = crate::security::data_key()?;
+    let media = wa::media_dir();
+    crate::security::migrate_media_cache(&media.with_file_name("avatars"), &key)?;
+    crate::security::migrate_media_cache(&media, &key)?;
+    let opened = opened_files_dir();
+    if opened.exists() {
+        std::fs::remove_dir_all(opened)?;
+    }
+    Ok(())
+}
+
+fn opened_files_dir() -> PathBuf {
+    std::env::temp_dir().join("kwebbel/open")
+}
+
+/**
+ * @name open_path
+ * @description Opens a downloaded file or a URL with the desktop's default application.
+ *
+ * @example
+ * open_path("/home/me/.cache/kwebbel/media/scan.pdf")?;
+ */
+pub fn open_path(target: &str) -> Result<(), String> {
+    if target.starts_with("https://") || target.starts_with("http://") {
+        return open_externally(target);
+    }
+    let path = Path::new(target);
+    let unreadable = |error: std::io::Error| format!("Could not open this file: {error}");
+    let key = crate::security::data_key().map_err(unreadable)?;
+    let bytes = crate::security::read_media_file(path, &key).map_err(unreadable)?;
+    let directory = opened_files_dir();
+    crate::security::secure_media_directory(&directory).map_err(unreadable)?;
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).map_err(|error| format!("Could not open this file: {error}"))?;
+    let extension = path.extension().unwrap_or_default();
+    let file = directory.join(format!(
+        "open-{}-{}.{}",
+        std::process::id(),
+        random.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        extension.to_string_lossy()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(&file).map_err(unreadable)?;
+    output.write_all(&bytes).map_err(unreadable)?;
+    open_externally(&file)
+}
+
+fn open_externally(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not start xdg-open: {error}"))
+}
