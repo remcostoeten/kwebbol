@@ -160,6 +160,7 @@ pub enum Media {
         number: SharedString,
     },
     Poll(PollInfo),
+    ViewOnce(SharedString),
 }
 
 #[derive(Clone, Debug)]
@@ -375,13 +376,14 @@ impl Media {
             Media::Location { .. } => Some("Location".into()),
             Media::Contact { name, .. } => Some(format!("Contact: {name}").into()),
             Media::Poll(poll) => Some(format!("Poll: {}", poll.question).into()),
+            Media::ViewOnce(label) => Some(label.clone()),
         }
     }
 
     pub fn icon(&self) -> Option<&'static str> {
         match self {
             Media::None => None,
-            Media::Photo | Media::Video { .. } | Media::Sticker => Some("photo"),
+            Media::Photo | Media::Video { .. } | Media::Sticker | Media::ViewOnce(_) => Some("photo"),
             Media::Voice(_) => Some("mic"),
             Media::File(_) | Media::Contact { .. } | Media::Poll(_) => Some("doc"),
             Media::Location { .. } => Some("place"),

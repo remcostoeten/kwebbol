@@ -653,6 +653,7 @@ fn media_columns(media: &Media) -> (&'static str, String) {
         Media::Location { lat, lng } => ("location", format!("{lat},{lng}")),
         Media::Contact { name, number } => ("contact", format!("{name}\u{1f}{number}")),
         Media::Poll(poll) => ("poll", poll.question.to_string()),
+        Media::ViewOnce(label) => ("view_once", label.to_string()),
     }
 }
 
@@ -709,6 +710,7 @@ fn media_from(kind: &str, meta: &str) -> Media {
             options: Vec::new(),
             multiple: false,
         }),
+        "view_once" => Media::ViewOnce(meta.to_string().into()),
         _ => Media::None,
     }
 }
