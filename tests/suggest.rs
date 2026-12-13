@@ -31,6 +31,7 @@ fn a_filter_lists_matching_values() {
     assert_eq!(inserts("to:"), ["Lotte"]);
     assert_eq!(inserts("has:ph"), ["photo"]);
     assert_eq!(inserts("is:un"), ["unanswered"]);
+    assert_eq!(inserts("is:st"), ["starred"]);
     assert_eq!(inserts("sort:"), ["newest", "oldest"]);
     assert!(inserts("in:\"Family chat\"").is_empty());
     assert!(inserts("file:invoice").is_empty());

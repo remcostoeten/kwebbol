@@ -127,6 +127,7 @@ pub struct LinkPreview {
     pub title: SharedString,
     pub description: SharedString,
     pub domain: SharedString,
+    pub thumb: Option<Arc<Image>>,
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +226,7 @@ pub struct Message {
     pub revoked: bool,
     pub reactions: Vec<Reaction>,
     pub mentions: Vec<Mention>,
+    pub starred: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,6 +280,7 @@ pub struct Chat {
     pub messages: Vec<Message>,
     pub loaded: bool,
     pub timer: u32,
+    pub muted_until: Option<i64>,
 }
 
 impl Chat {

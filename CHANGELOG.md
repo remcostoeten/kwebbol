@@ -16,15 +16,22 @@
 - Open the first nine chats with Shift+1 to Shift+9. Escape moves from the message field to the chat list.
 - Copy a message, or forward it to one or more chats.
 - Links in messages open in your browser.
+- Links you send get a preview with a title, description and picture. You can remove it before sending or turn it off in Settings.
 - Bold, italic and other WhatsApp formatting shows as in WhatsApp.
 - Mention people in groups.
 - React with any emoji.
+- Star messages, and find them with is:starred in Ctrl+K. Pin a message above the chat for 24 hours, 7 days or 30 days.
 - Pause, skip and speed up voice notes.
 - Videos and GIFs play inside the app.
 - Disappearing messages are removed when their timer ends.
 - Messages stay unread while the window is not active.
 - View-once photos and videos show a note to open them on your phone.
 - Calls connect again.
+- Mute a chat for 8 hours, a week or always. The chat menu shows when the mute ends.
+- Change the timer of disappearing messages in the chat menu.
+- Block or report someone from the chat menu.
+- Make a poll with 2 to 12 options and one or more answers. The plus next to the message field opens a menu for it.
+- Send a contact, or a location from its coordinates or a map link.
 
 ## 0.1.0-alpha.7 - 2026-12-12
 

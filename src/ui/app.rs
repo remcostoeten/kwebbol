@@ -18,10 +18,14 @@ use crate::settings::{SIDEBAR_NARROWEST, SIDEBAR_RAIL, SIDEBAR_WIDEST, Settings,
 use crate::store::{Link, Store, StoreEvent};
 use crate::tray::{Action, Announcement, Snapshot, Tray};
 use crate::ui::about::{About, AboutClosed};
+use crate::ui::attach::{AttachChoice, CardClosed};
 use crate::ui::call::CallBar;
-use crate::ui::conversation::{Conversation, ForwardMessage};
+use crate::ui::contact::ContactSheet;
+use crate::ui::conversation::{Conversation, ForwardMessage, OpenCard};
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
+use crate::ui::location::LocationSheet;
 use crate::ui::parts::{text_button, window_button};
+use crate::ui::poll::PollSheet;
 use crate::ui::settings::{SettingsEvent, SettingsPage};
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
 use crate::ui::status::{StatusClosed, StatusComposer};
@@ -85,6 +89,7 @@ pub struct Messenger {
     new_chat_targets: Vec<(String, String)>,
     new_chat_contacts_revision: u64,
     _subscriptions: Vec<Subscription>,
+    card: Option<(AnyView, Subscription)>,
 }
 
 /**
@@ -237,6 +242,9 @@ impl Messenger {
             cx.subscribe_in(&conversation, window, |this, _, event: &ForwardMessage, window, cx| {
                 this.open_forward(event.0, window, cx);
             }),
+            cx.subscribe_in(&conversation, window, |this, _, event: &OpenCard, window, cx| {
+                this.open_card(event.0, window, cx);
+            }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
@@ -301,6 +309,7 @@ impl Messenger {
             new_chat_targets: Vec::new(),
             new_chat_contacts_revision: contacts_revision,
             _subscriptions: subscriptions,
+            card: None,
         }
     }
 
@@ -550,7 +559,10 @@ impl Messenger {
             SettingsEvent::Changed => {
                 let enter_sends = this.store.read(cx).settings().enter_sends;
                 this.conversation
-                    .update(cx, |conversation, cx| conversation.set_enter_sends(enter_sends, cx));
+                    .update(cx, |conversation, cx| {
+                        conversation.set_enter_sends(enter_sends, cx);
+                        conversation.follow_link(cx);
+                    });
                 this.remeasure(window, cx);
             }
         });
@@ -607,6 +619,45 @@ impl Messenger {
         cx.notify();
     }
 
+    fn open_card(&mut self, choice: AttachChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.store.read(cx).current_id().cloned() else {
+            return;
+        };
+        let store = self.store.clone();
+        self.card = match choice {
+            AttachChoice::File => None,
+            AttachChoice::Poll => {
+                let sheet = cx.new(|cx| PollSheet::new(store, chat, window, cx));
+                let closed = cx.subscribe_in(&sheet, window, Self::on_card_closed);
+                Some((sheet.into(), closed))
+            }
+            AttachChoice::Contact => {
+                let sheet = cx.new(|cx| ContactSheet::new(store, chat, window, cx));
+                let closed = cx.subscribe_in(&sheet, window, Self::on_card_closed);
+                Some((sheet.into(), closed))
+            }
+            AttachChoice::Location => {
+                let sheet = cx.new(|cx| LocationSheet::new(store, chat, window, cx));
+                let closed = cx.subscribe_in(&sheet, window, Self::on_card_closed);
+                Some((sheet.into(), closed))
+            }
+        };
+        cx.notify();
+    }
+
+    fn on_card_closed<T: 'static>(&mut self, _: &Entity<T>, event: &CardClosed, window: &mut Window, cx: &mut Context<Self>) {
+        if event.sent {
+            self.conversation.update(cx, |c, cx| c.show_newest(cx));
+        }
+        self.close_card(window, cx);
+    }
+
+    fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.card = None;
+        self.conversation.update(cx, |c, cx| c.focus_composer(window, cx));
+        cx.notify();
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.read(cx).settings().sidebar_collapsed {
             self.change_sidebar(|settings| settings.sidebar_collapsed = false, cx);
@@ -638,6 +689,7 @@ impl Messenger {
             || self.new_chat.is_some()
             || self.status.is_some()
             || self.forward.is_some()
+            || self.card.is_some()
             || self.conversation.read(cx).lightbox_open()
             || self.conversation.read(cx).emoji_open();
         if busy {
@@ -650,6 +702,7 @@ impl Messenger {
 
     fn open_chat(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         self.page = None;
+        self.card = None;
         self.conversation
             .update(cx, |conversation, cx| conversation.open(id, window, cx));
         cx.notify();
@@ -738,6 +791,10 @@ impl Messenger {
             self.close_forward(window, cx);
             return;
         }
+        if self.card.is_some() {
+            self.close_card(window, cx);
+            return;
+        }
         if self.new_chat.take().is_some() {
             self.conversation.update(cx, |c, cx| c.focus_composer(window, cx));
             cx.notify();
@@ -745,6 +802,12 @@ impl Messenger {
         }
         if self.page.is_some() {
             self.close_page(window, cx);
+            return;
+        }
+        if self.conversation.update(cx, |c, cx| c.close_pin_menu(window, cx))
+            || self.conversation.update(cx, |c, cx| c.leave_chat_menu(window, cx))
+            || self.conversation.update(cx, |c, cx| c.close_attach(window, cx))
+        {
             return;
         }
         if self.conversation.update(cx, |c, cx| c.cancel_compose(window, cx)) {
@@ -766,6 +829,9 @@ impl Messenger {
         if self.sidebar.read(cx).has_query(cx) {
             self.sidebar
                 .update(cx, |sidebar, cx| sidebar.clear_search(window, cx));
+            return;
+        }
+        if !in_search && !in_list && self.conversation.update(cx, |c, cx| c.remove_link_preview(cx)) {
             return;
         }
         if in_search || in_list {
@@ -1172,6 +1238,9 @@ impl Render for Messenger {
             el.child(deferred(composer).with_priority(3))
         })
         .when_some(self.forward.as_ref().map(|(sheet, _)| sheet.clone()), |el, sheet| {
+            el.child(deferred(sheet).with_priority(3))
+        })
+        .when_some(self.card.as_ref().map(|(sheet, _)| sheet.clone()), |el, sheet| {
             el.child(deferred(sheet).with_priority(3))
         })
         .child(self.call_bar.clone())

@@ -103,6 +103,7 @@ pub enum State {
     Deleted,
     Unanswered,
     Failed,
+    Starred,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -734,6 +735,9 @@ impl Filter {
                 "m.from_me = 0 AND NOT EXISTS (SELECT 1 FROM messages reply
                  WHERE reply.chat = m.chat AND reply.from_me = 1 AND reply.ts >= m.ts)",
             ),
+            Filter::Is(State::Starred) => {
+                sql.push("(m.chat, m.wire_id) IN (SELECT chat, wire_id FROM stars WHERE starred = 1)")
+            }
             Filter::Longer(seconds) => {
                 sql.push("m.media IN ('voice', 'video') AND CAST(m.media_meta AS INTEGER) > ");
                 sql.bind(Value::Integer(i64::from(*seconds)));
@@ -768,6 +772,7 @@ impl Filter {
             Filter::Is(State::Deleted) => "deleted".into(),
             Filter::Is(State::Unanswered) => "without an answer".into(),
             Filter::Is(State::Failed) => "that failed to send".into(),
+            Filter::Is(State::Starred) => "with a star".into(),
             Filter::Longer(seconds) => format!("longer than {}", length(*seconds)),
         }
     }
@@ -1109,7 +1114,7 @@ fn filter(
             Key::File => "part of a file name",
             Key::Before | Key::After | Key::On | Key::During => "a date",
             Key::At => "a time",
-            Key::Is => "edited, deleted, unanswered or failed",
+            Key::Is => "edited, deleted, unanswered, failed or starred",
             Key::Longer => "a length such as 2m",
             Key::Sort => "newest or oldest",
         };
@@ -1154,7 +1159,8 @@ fn filter(
             "deleted" => State::Deleted,
             "unanswered" => State::Unanswered,
             "failed" => State::Failed,
-            _ => return Err(unknown("Try edited, deleted, unanswered or failed.")),
+            "starred" => State::Starred,
+            _ => return Err(unknown("Try edited, deleted, unanswered, failed or starred.")),
         }),
         Key::Longer => Filter::Longer(seconds(&lower).ok_or_else(|| unknown("Use a length such as 2m or 90s."))?),
         Key::Sort => {

@@ -140,6 +140,7 @@ fn filters_read_their_values() {
     assert_eq!(node("file:.pdf"), filter(Filter::File("pdf".into())));
     assert_eq!(node("is:edited"), filter(Filter::Is(State::Edited)));
     assert_eq!(node("is:unanswered"), filter(Filter::Is(State::Unanswered)));
+    assert_eq!(node("is:starred"), filter(Filter::Is(State::Starred)));
     assert_eq!(node("longer:2m"), filter(Filter::Longer(120)));
     assert_eq!(node("longer:1m30s"), filter(Filter::Longer(90)));
     assert_eq!(node("longer:45"), filter(Filter::Longer(45)));

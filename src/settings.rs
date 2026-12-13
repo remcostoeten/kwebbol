@@ -25,6 +25,7 @@ pub struct Settings {
     pub recent_searches: bool,
     pub recent_emoji: Vec<String>,
     pub shortcuts: BTreeMap<String, String>,
+    pub link_previews: bool,
 }
 
 impl Default for Settings {
@@ -47,6 +48,7 @@ impl Default for Settings {
             recent_searches: true,
             recent_emoji: Vec::new(),
             shortcuts: BTreeMap::new(),
+            link_previews: true,
         }
     }
 }

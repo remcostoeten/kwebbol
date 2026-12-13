@@ -1,0 +1,173 @@
+use whatsapp_rust::prelude::*;
+
+use crate::model::{Media, PollInfo, PollOption};
+
+pub const FEWEST_OPTIONS: usize = 2;
+pub const MOST_OPTIONS: usize = 12;
+const LONGEST_QUESTION: usize = 255;
+const LONGEST_OPTION: usize = 100;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PollProblem {
+    NoQuestion,
+    LongQuestion,
+    FewOptions,
+    ManyOptions,
+    LongOption,
+    Duplicate(String),
+}
+
+impl PollProblem {
+    /**
+     * @name message
+     * @description Says what has to change before the poll can be sent.
+     *
+     * @example
+     * let help = PollProblem::NoQuestion.message();
+     */
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoQuestion => "Write a question first.".to_string(),
+            Self::LongQuestion => format!("Use at most {LONGEST_QUESTION} characters for the question."),
+            Self::FewOptions => "Write at least two options.".to_string(),
+            Self::ManyOptions => format!("Use at most {MOST_OPTIONS} options."),
+            Self::LongOption => format!("Use at most {LONGEST_OPTION} characters for an option."),
+            Self::Duplicate(option) => format!("\"{option}\" is in the list twice. Change one of them."),
+        }
+    }
+}
+
+/**
+ * @name new_poll
+ * @description Turns what was typed into a poll. Empty options are left out, and the problem is returned when it cannot be sent.
+ *
+ * @example
+ * let poll = new_poll("Dinner?", &["Pizza".into(), "Soup".into()], false)?;
+ */
+pub fn new_poll(question: &str, options: &[String], multiple: bool) -> Result<PollInfo, PollProblem> {
+    let question = clean(question);
+    let options: Vec<String> = options.iter().map(|option| clean(option)).filter(|option| !option.is_empty()).collect();
+    if let Some(option) = options.iter().enumerate().find_map(|(ix, option)| options[..ix].contains(option).then_some(option)) {
+        return Err(PollProblem::Duplicate(option.clone()));
+    }
+    if question.is_empty() {
+        return Err(PollProblem::NoQuestion);
+    }
+    if question.chars().count() > LONGEST_QUESTION {
+        return Err(PollProblem::LongQuestion);
+    }
+    if options.iter().any(|option| option.chars().count() > LONGEST_OPTION) {
+        return Err(PollProblem::LongOption);
+    }
+    if options.len() < FEWEST_OPTIONS {
+        return Err(PollProblem::FewOptions);
+    }
+    if options.len() > MOST_OPTIONS {
+        return Err(PollProblem::ManyOptions);
+    }
+    Ok(PollInfo {
+        question: question.into(),
+        options: options
+            .into_iter()
+            .map(|name| PollOption {
+                name: name.into(),
+                votes: 0,
+                mine: false,
+            })
+            .collect(),
+        multiple,
+    })
+}
+
+fn clean(text: &str) -> String {
+    text.split(char::is_control).collect::<Vec<_>>().join(" ").trim().to_string()
+}
+
+/**
+ * @name selectable
+ * @description How many options a voter may choose, as WhatsApp writes it. Zero means any number.
+ *
+ * @example
+ * let count = selectable(&poll);
+ */
+pub fn selectable(poll: &PollInfo) -> u32 {
+    if poll.multiple { 0 } else { 1 }
+}
+
+/**
+ * @name vcard
+ * @description Writes a contact card that opens as a WhatsApp contact on the other side.
+ *
+ * @example
+ * let card = vcard("Lotte Bakker", "+31612345678");
+ */
+pub fn vcard(name: &str, number: &str) -> String {
+    let name = escape(name);
+    let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+    format!(
+        "BEGIN:VCARD\nVERSION:3.0\nN:;{name};;;\nFN:{name}\nTEL;type=CELL;type=VOICE;waid={digits}:+{digits}\nEND:VCARD"
+    )
+}
+
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.trim().chars() {
+        match c {
+            '\\' | ',' | ';' => escaped.extend(['\\', c]),
+            '\n' => escaped.push_str("\\n"),
+            c if c.is_control() => {}
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+/**
+ * @name card_message
+ * @description Builds the WhatsApp message for a poll, contact or location. The secret lets the members of the chat vote.
+ *
+ * @example
+ * let message = card_message(&Media::Location { lat: 52.37, lng: 4.89 }, &secret);
+ */
+pub fn card_message(media: &Media, secret: &[u8; 32]) -> Option<wa::Message> {
+    let mut message = wa::Message::default();
+    match media {
+        Media::Poll(poll) => {
+            let mut created = wa::message::PollCreationMessage::default();
+            created.name = Some(poll.question.to_string());
+            created.options = poll
+                .options
+                .iter()
+                .map(|option| {
+                    let mut choice = wa::message::poll_creation_message::Option::default();
+                    choice.option_name = Some(option.name.to_string());
+                    choice
+                })
+                .collect();
+            created.selectable_options_count = Some(selectable(poll));
+            created.poll_content_type = Some(wa::message::PollContentType::TEXT);
+            if poll.multiple {
+                message.poll_creation_message = MessageField::some(created);
+            } else {
+                message.poll_creation_message_v3 = MessageField::some(created);
+            }
+            let mut context = wa::MessageContextInfo::default();
+            context.message_secret = Some(secret.to_vec());
+            message.message_context_info = MessageField::some(context);
+        }
+        Media::Contact { name, number } => {
+            let mut contact = wa::message::ContactMessage::default();
+            contact.display_name = Some(name.to_string());
+            contact.vcard = Some(vcard(name, number));
+            message.contact_message = MessageField::some(contact);
+        }
+        Media::Location { lat, lng } => {
+            let mut location = wa::message::LocationMessage::default();
+            location.degrees_latitude = Some(*lat);
+            location.degrees_longitude = Some(*lng);
+            message.location_message = MessageField::some(location);
+        }
+        _ => return None,
+    }
+    Some(message)
+}
