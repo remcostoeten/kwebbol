@@ -63,10 +63,11 @@ pub struct Shortcut {
 
 pub const MAIN_KEY: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
 
-pub const SHORTCUTS: [Shortcut; 29] = [
+pub const SHORTCUTS: [Shortcut; 30] = [
     Shortcut { name: "quit", label: "Quit Kwebbol", default: "ctrl-q" },
     Shortcut { name: "hide", label: "Close the window to the tray", default: "ctrl-w" },
-    Shortcut { name: "search", label: "Search chats", default: "ctrl-k" },
+    Shortcut { name: "search", label: "Search the chat list", default: "/" },
+    Shortcut { name: "palette", label: "Search everything and run commands", default: "ctrl-k" },
     Shortcut { name: "save_search", label: "Save this search", default: "ctrl-s" },
     Shortcut { name: "find", label: "Search in this chat", default: "ctrl-f" },
     Shortcut { name: "next_chat", label: "Next chat", default: "alt-down" },

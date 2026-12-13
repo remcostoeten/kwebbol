@@ -9,10 +9,11 @@
 - Type a smiley such as :-) or a name such as :laugh for an emoji. Ctrl+E opens a searchable list of all of them.
 - The app starts faster, uses less memory in chats with many photos, and shows the running window when you open it again.
 - The chat stays where you scrolled when older messages load.
-- Search all chats at once with Ctrl+K, with filters for chat, person, kind and date.
+- Press Ctrl+K for a palette that opens chats, finds messages and runs commands such as muting a chat or changing the theme.
+- Narrow messages in the palette with filters for chat, person, kind and date. Press / for a plain search in the chat list.
 - Pick filters from a list instead of typing them. Press Ctrl+K twice to see them all.
 - Search results show the matching words and how many there are, and load more while you scroll.
-- Save a search with Ctrl+S, and find your last searches in an empty search field.
+- Save a search with Ctrl+S, and find your last searches in the palette.
 - Open the first nine chats with Shift+1 to Shift+9. Escape moves from the message field to the chat list.
 - Copy a message, or forward it to one or more chats.
 - Links in messages open in your browser.

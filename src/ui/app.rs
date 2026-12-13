@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::component::{FocusTrapElement, TitleBar, window_paddings};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 
+use crate::commands::Command;
 use crate::model::{Filter, MessageId};
 use crate::palette::px;
 use crate::palette::*;
@@ -20,6 +21,7 @@ use crate::tray::{Action, Announcement, Snapshot, Tray};
 use crate::ui::about::{About, AboutClosed};
 use crate::ui::attach::{AttachChoice, CardClosed};
 use crate::ui::call::CallBar;
+use crate::ui::command_palette::{CommandPalette, PaletteEvent};
 use crate::ui::contact::ContactSheet;
 use crate::ui::conversation::{Conversation, ForwardMessage, OpenCard};
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
@@ -32,7 +34,7 @@ use crate::ui::status::{StatusClosed, StatusComposer};
 
 actions!(
     kwebbol,
-    [Quit, Hide, Search, SaveSearch, Find, NextChat, PreviousChat, Attach, OpenEmoji, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
+    [Quit, Hide, Search, OpenPalette, SaveSearch, Find, NextChat, PreviousChat, Attach, OpenEmoji, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
 );
 
 const ZOOM_IN_KEYS: [&str; 3] = if cfg!(target_os = "macos") {
@@ -90,6 +92,9 @@ pub struct Messenger {
     new_chat_contacts_revision: u64,
     _subscriptions: Vec<Subscription>,
     card: Option<(AnyView, Subscription)>,
+    palette: Option<(Entity<CommandPalette>, Subscription)>,
+    palette_open: bool,
+    before_palette: Option<FocusHandle>,
 }
 
 /**
@@ -103,7 +108,7 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
     let actions: [(&str, Box<dyn gpui_kit::Action>); 20] = [
         ("quit", Box::new(Quit)),
         ("hide", Box::new(Hide)),
-        ("search", Box::new(Search)),
+        ("palette", Box::new(OpenPalette)),
         ("save_search", Box::new(SaveSearch)),
         ("find", Box::new(Find)),
         ("next_chat", Box::new(NextChat)),
@@ -130,6 +135,13 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
     if settings.shortcut("zoom_out") == defaults.shortcut("zoom_out") {
         bindings.extend(ZOOM_OUT_KEYS.map(|keys| KeyBinding::new(keys, ZoomOut, None)));
     }
+    let outside_text = KeyBindingContextPredicate::parse("!Input").ok().map(Rc::new);
+    let search = settings.shortcut("search");
+    let types_text = !["ctrl-", "alt-", "cmd-", "super-"].iter().any(|held| search.contains(held));
+    match KeyBinding::load(&search, Box::new(Search), outside_text.clone().filter(|_| types_text), false, None, cx) {
+        Ok(binding) => bindings.push(binding),
+        Err(_) => eprintln!("ignoring shortcut \"{search}\" for search: not a valid keystroke"),
+    }
     for (name, action) in actions {
         let keys = settings.shortcut(name);
         match KeyBinding::load(&keys, action, None, false, None, cx) {
@@ -148,7 +160,6 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
         Box::new(OpenChat8),
         Box::new(OpenChat9),
     ];
-    let outside_text = KeyBindingContextPredicate::parse("!Input").ok().map(Rc::new);
     for (place, action) in chats.into_iter().enumerate() {
         let name = format!("chat_{}", place + 1);
         let keys = settings.shortcut(&name);
@@ -307,6 +318,9 @@ impl Messenger {
             new_chat_contacts_revision: contacts_revision,
             _subscriptions: subscriptions,
             card: None,
+            palette: None,
+            palette_open: false,
+            before_palette: None,
         }
     }
 
@@ -390,6 +404,7 @@ impl Messenger {
                 self.status = None;
                 self.forward = None;
                 self.card = None;
+                self.palette_open = false;
                 if self.store.read(cx).linked() {
                     self.open_new_chat(window, cx);
                 } else {
@@ -508,6 +523,7 @@ impl Messenger {
             SidebarEvent::NewStatus => self.open_status(window, cx),
             SidebarEvent::Settings => self.toggle_settings(window, cx),
             SidebarEvent::Search => self.focus_search(window, cx),
+            SidebarEvent::Palette => self.open_palette(window, cx),
         }
     }
 
@@ -600,6 +616,7 @@ impl Messenger {
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
         if matches!(self.page, Some((Page::Settings(_), _))) {
             self.close_page(window, cx);
             return;
@@ -623,6 +640,7 @@ impl Messenger {
     }
 
     fn toggle_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
         if matches!(self.page, Some((Page::About(_), _))) {
             self.close_page(window, cx);
             return;
@@ -710,7 +728,130 @@ impl Messenger {
         cx.notify();
     }
 
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sheet_open() || self.conversation.read(cx).lightbox_open() {
+            return;
+        }
+        let mut text = None;
+        if !self.palette_open {
+            let sidebar = self.sidebar.read(cx);
+            text = Some(sidebar.query(cx)).filter(|text| !text.trim().is_empty());
+            let had_menu = self.conversation.update(cx, |c, cx| c.close_menu(cx));
+            self.before_palette = window.focused(cx).filter(|_| !had_menu);
+            self.palette_open = true;
+        }
+        let palette = match &self.palette {
+            Some((palette, _)) => palette.clone(),
+            None => {
+                let palette = cx.new(|cx| CommandPalette::new(self.store.clone(), window, cx));
+                let events = cx.subscribe_in(&palette, window, Self::on_palette);
+                self.palette = Some((palette.clone(), events));
+                palette
+            }
+        };
+        palette.update(cx, |palette, cx| palette.show(text.as_deref(), window, cx));
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        match self.before_palette.take() {
+            Some(focus) => window.focus(&focus, cx),
+            None => self.conversation.update(cx, |c, cx| c.focus_composer(window, cx)),
+        }
+        cx.notify();
+    }
+
+    fn on_palette(
+        &mut self,
+        _: &Entity<CommandPalette>,
+        event: &PaletteEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        match event {
+            PaletteEvent::Closed => {}
+            PaletteEvent::Open(id) => self.open_chat(id.clone(), window, cx),
+            PaletteEvent::OpenMessage(id, wire_id) => {
+                self.open_chat(id.clone(), window, cx);
+                self.conversation
+                    .update(cx, |conversation, cx| conversation.show_message(wire_id.clone(), cx));
+            }
+            PaletteEvent::StartChat(jid, name) => self.start_chat(jid.clone(), name.clone(), window, cx),
+            PaletteEvent::Run(command) => self.run_command(*command, window, cx),
+        }
+    }
+
+    fn run_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        match command {
+            Command::NewChat => self.open_new_chat(window, cx),
+            Command::Search => self.focus_search(window, cx),
+            Command::Find => {
+                self.page = None;
+                self.conversation.update(cx, |c, cx| c.open_find(window, cx));
+            }
+            Command::SendFile => {
+                self.page = None;
+                self.conversation.update(cx, |c, cx| c.pick_file(window, cx));
+            }
+            Command::SendPoll => self.open_card(AttachChoice::Poll, window, cx),
+            Command::SendContact => self.open_card(AttachChoice::Contact, window, cx),
+            Command::SendLocation => self.open_card(AttachChoice::Location, window, cx),
+            Command::Emoji => {
+                self.page = None;
+                self.conversation.update(cx, |c, cx| c.toggle_emoji(window, cx));
+            }
+            Command::Voice => {
+                self.page = None;
+                self.conversation.update(cx, |c, cx| c.start_recording(window, cx));
+            }
+            Command::Mute => self.store.update(cx, |store, cx| store.toggle_mute(cx)),
+            Command::Pin => self.store.update(cx, |store, cx| store.toggle_pin(cx)),
+            Command::Archive => self.store.update(cx, |store, cx| store.toggle_archive(cx)),
+            Command::MarkUnread => self.store.update(cx, |store, cx| store.mark_unread(cx)),
+            Command::NewStatus => self.open_status(window, cx),
+            Command::Settings if matches!(self.page, Some((Page::Settings(_), _))) => {}
+            Command::Settings => self.toggle_settings(window, cx),
+            Command::Theme => {
+                self.store.update(cx, |store, cx| {
+                    store.update_settings(
+                        |settings| {
+                            settings.theme = match settings.theme {
+                                ColorTheme::Sand => ColorTheme::Midnight,
+                                ColorTheme::Midnight => ColorTheme::Sand,
+                            }
+                        },
+                        cx,
+                    )
+                });
+                apply_theme(self.store.read(cx).settings().theme, cx);
+                self.remeasure(window, cx);
+            }
+            Command::Sidebar => {
+                self.change_sidebar(|settings| settings.sidebar_collapsed = !settings.sidebar_collapsed, cx)
+            }
+            Command::ZoomIn => self.set_zoom(|zoom| zoom_step(zoom, true), window, cx),
+            Command::ZoomOut => self.set_zoom(|zoom| zoom_step(zoom, false), window, cx),
+            Command::ZoomReset => self.set_zoom(|_| 100, window, cx),
+            Command::About if matches!(self.page, Some((Page::About(_), _))) => {}
+            Command::About => self.toggle_about(window, cx),
+            Command::Hide => window.minimize_window(),
+            Command::Quit => cx.quit(),
+        }
+        cx.notify();
+    }
+
+    fn sheet_open(&self) -> bool {
+        self.new_chat.is_some() || self.status.is_some() || self.forward.is_some() || self.card.is_some()
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sheet_open() || self.conversation.read(cx).lightbox_open() {
+            return;
+        }
+        self.palette_open = false;
         if self.store.read(cx).settings().sidebar_collapsed {
             self.change_sidebar(|settings| settings.sidebar_collapsed = false, cx);
         }
@@ -738,10 +879,8 @@ impl Messenger {
 
     fn open_chat_at(&mut self, place: usize, window: &mut Window, cx: &mut Context<Self>) {
         let busy = self.page.is_some()
-            || self.new_chat.is_some()
-            || self.status.is_some()
-            || self.forward.is_some()
-            || self.card.is_some()
+            || self.palette_open
+            || self.sheet_open()
             || self.conversation.read(cx).lightbox_open()
             || self.conversation.read(cx).emoji_open();
         if busy {
@@ -755,6 +894,7 @@ impl Messenger {
     fn open_chat(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         self.page = None;
         self.card = None;
+        self.palette_open = false;
         self.conversation
             .update(cx, |conversation, cx| conversation.open(id, window, cx));
         cx.notify();
@@ -804,6 +944,16 @@ impl Messenger {
             return;
         }
 
+        if self.palette_open
+            && !modifiers.modified()
+            && matches!(key, "up" | "down")
+            && let Some((palette, _)) = &self.palette
+        {
+            palette.update(cx, |palette, cx| palette.move_cursor(key == "down", cx));
+            cx.stop_propagation();
+            return;
+        }
+
         let in_search = self.sidebar.read(cx).search_focused(window, cx);
         let in_list = self.sidebar.read(cx).list_focused(window);
 
@@ -818,15 +968,7 @@ impl Messenger {
         if in_list && key == "enter" {
             let keep = modifiers.secondary(cx);
             self.sidebar
-                .update(cx, |sidebar, cx| sidebar.open_cursor_or_first(keep, window, cx));
-            cx.stop_propagation();
-            return;
-        }
-
-        if in_list
-            && matches!(key, "backspace" | "delete")
-            && self.sidebar.update(cx, |sidebar, cx| sidebar.forget_cursor(cx))
-        {
+                .update(cx, |sidebar, cx| sidebar.open_cursor_or_first(keep, cx));
             cx.stop_propagation();
             return;
         }
@@ -835,6 +977,10 @@ impl Messenger {
             return;
         }
         cx.stop_propagation();
+        if self.palette_open {
+            self.close_palette(window, cx);
+            return;
+        }
         if self.status.is_some() {
             self.close_status(window, cx);
             return;
@@ -895,6 +1041,7 @@ impl Messenger {
     }
 
     fn open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name or phone number with country code"));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
             match event {
@@ -1242,15 +1389,17 @@ impl Render for Messenger {
             };
         }
         root.on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
+        .on_action(cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette(window, cx)))
         .on_action(cx.listener(|this, _: &SaveSearch, window, cx| {
-            this.sidebar.update(cx, |sidebar, cx| sidebar.save_search(window, cx));
+            if let Some((palette, _)) = this.palette.as_ref().filter(|_| this.palette_open) {
+                palette.update(cx, |palette, cx| palette.save_search(window, cx));
+            }
         }))
         .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
             this.change_sidebar(|settings| settings.sidebar_collapsed = !settings.sidebar_collapsed, cx);
         }))
         .on_action(cx.listener(|this, _: &Find, window, cx| {
-            this.page = None;
-            this.conversation.update(cx, |c, cx| c.open_find(window, cx));
+            this.run_command(Command::Find, window, cx);
         }))
         .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
         .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
@@ -1264,16 +1413,13 @@ impl Render for Messenger {
         .on_action(cx.listener(|this, _: &OpenChat8, window, cx| this.open_chat_at(7, window, cx)))
         .on_action(cx.listener(|this, _: &OpenChat9, window, cx| this.open_chat_at(8, window, cx)))
         .on_action(cx.listener(|this, _: &Attach, window, cx| {
-            this.page = None;
-            this.conversation.update(cx, |c, cx| c.pick_file(window, cx));
+            this.run_command(Command::SendFile, window, cx);
         }))
         .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
-            this.page = None;
-            this.conversation.update(cx, |c, cx| c.toggle_emoji(window, cx));
+            this.run_command(Command::Emoji, window, cx);
         }))
         .on_action(cx.listener(|this, _: &Voice, window, cx| {
-            this.page = None;
-            this.conversation.update(cx, |c, cx| c.start_recording(window, cx));
+            this.run_command(Command::Voice, window, cx);
         }))
         .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
             this.store.update(cx, |store, cx| store.toggle_mute(cx));
@@ -1295,6 +1441,10 @@ impl Render for Messenger {
         .when_some(self.card.as_ref().map(|(sheet, _)| sheet.clone()), |el, sheet| {
             el.child(deferred(sheet).with_priority(3))
         })
+        .when_some(
+            self.palette.as_ref().filter(|_| self.palette_open).map(|(palette, _)| palette.clone()),
+            |el, palette| el.child(deferred(palette).with_priority(3)),
+        )
         .child(self.call_bar.clone())
         .child(
             div()

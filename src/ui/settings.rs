@@ -281,7 +281,7 @@ impl SettingsPage {
             .child(self.setting_row(
                 index,
                 "Recent searches",
-                "Show your last searches in an empty search field. Off removes them.",
+                "Show your last searches before you type in the palette. Off removes them.",
                 on,
                 |settings| settings.recent_searches = !settings.recent_searches,
                 cx,
@@ -449,7 +449,14 @@ impl Render for SettingsPage {
     }
 }
 
-fn keystroke_label(keys: &str) -> String {
+/**
+ * @name keystroke_label
+ * @description A shortcut the way it is printed on the keys.
+ *
+ * @example
+ * assert_eq!(keystroke_label("ctrl-k"), "Ctrl K");
+ */
+pub fn keystroke_label(keys: &str) -> String {
     let (held, minus) = match keys.strip_suffix("--") {
         Some(held) => (held, true),
         None => (keys, false),

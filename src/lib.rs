@@ -4,6 +4,7 @@ pub mod autostart;
 mod call;
 pub mod call_audio;
 pub mod cards;
+pub mod commands;
 pub mod db;
 pub mod devices;
 pub mod emoji;

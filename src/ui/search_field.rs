@@ -20,8 +20,7 @@ use crate::ui::parts::{icon, kbd, pressable, text_button};
 
 pub enum SearchFieldEvent {
     Changed,
-    Focused,
-    Enter { keep: bool },
+    Enter,
 }
 
 struct Picker {
@@ -46,11 +45,11 @@ impl EventEmitter<SearchFieldEvent> for SearchField {}
 
 impl SearchField {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats and messages"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats, messages and commands"));
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| match event {
             InputEvent::Change => this.on_change(cx),
-            InputEvent::PressEnter { secondary, .. } => cx.emit(SearchFieldEvent::Enter { keep: *secondary }),
-            InputEvent::Focus => cx.emit(SearchFieldEvent::Focused),
+            InputEvent::PressEnter { .. } => cx.emit(SearchFieldEvent::Enter),
+            InputEvent::Focus => {}
             InputEvent::Blur => {
                 this.picker = None;
                 cx.notify();
@@ -557,7 +556,7 @@ impl Render for SearchField {
                             .child(
                                 Input::new(&self.input)
                                     .appearance(false)
-                                    .aria_label("Search chats and messages")
+                                    .aria_label("Search chats, messages and commands")
                                     .text_size(text_px(13.5))
                                     .token(|token, _, _| label_view(token)),
                             ),
