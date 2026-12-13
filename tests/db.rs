@@ -86,6 +86,10 @@ fn account_cleanup_removes_all_account_rows() {
             [],
         )
         .expect("poll vote is stored");
+    connection
+        .execute("INSERT INTO searches (text, used) VALUES ('private', 1)", [])
+        .expect("search is stored");
+    insert_message(connection, "waiting", 2, "not indexed yet");
     db::set_meta(connection, "me_jid", "me").expect("account metadata is stored");
 
     db::clear_account(connection).expect("account cleanup succeeds");
@@ -98,6 +102,9 @@ fn account_cleanup_removes_all_account_rows() {
         "reactions",
         "polls",
         "poll_votes",
+        "searches",
+        "search_queue",
+        "message_search_docsize",
         "meta",
     ] {
         let count = connection
@@ -153,6 +160,7 @@ fn search_across_chats_returns_the_newest_matches_with_their_chat_and_sender() {
     connection
         .execute_batch(
             "INSERT INTO names (jid, name, rank) VALUES ('ann@s.whatsapp.net', 'Ann', 2);
+             INSERT INTO chats (jid, last_ts) VALUES ('ann@s.whatsapp.net', 10), ('team@g.us', 40);
              INSERT INTO messages (chat, wire_id, sender, from_me, ts, text)
              VALUES ('ann@s.whatsapp.net', 'a1', 'ann@s.whatsapp.net', 0, 10, 'Lunch at noon?'),
                     ('team@g.us', 'g1', '', 1, 20, 'No lunch today'),
@@ -164,7 +172,7 @@ fn search_across_chats_returns_the_newest_matches_with_their_chat_and_sender() {
 
     let today = NaiveDate::from_ymd_opt(2026, 3, 18).expect("valid date");
     let lunch = search::parse(" LUNCH ").expect("search parses");
-    let found = db::search_all_messages(connection, &lunch, today, 10).expect("search succeeds");
+    let found = db::search_all_messages(connection, &lunch, today, None, 10).expect("search succeeds");
 
     let ids: Vec<_> = found.iter().map(|found| (found.chat.as_str(), found.wire_id.as_str())).collect();
     assert_eq!(ids, vec![("team@g.us", "g1"), ("ann@s.whatsapp.net", "a1")]);
@@ -172,9 +180,9 @@ fn search_across_chats_returns_the_newest_matches_with_their_chat_and_sender() {
     assert_eq!(found[1].sender, Sender::Contact("Ann".into()));
     assert_eq!(found[1].ts, 10);
     assert_eq!(found[1].text, "Lunch at noon?");
-    assert_eq!(db::search_all_messages(connection, &lunch, today, 1).expect("search succeeds").len(), 1);
+    assert_eq!(db::search_all_messages(connection, &lunch, today, None, 1).expect("search succeeds").len(), 1);
     let blank = search::parse("  ").expect("search parses");
-    assert!(db::search_all_messages(connection, &blank, today, 10).expect("search succeeds").is_empty());
+    assert!(db::search_all_messages(connection, &blank, today, None, 10).expect("search succeeds").is_empty());
 }
 
 fn local(year: i32, month: u32, day: u32, hour: u32) -> i64 {
@@ -200,7 +208,7 @@ fn set(db: &Connection, wire_id: &str, column: &str, value: &dyn rusqlite::ToSql
 fn find(db: &Connection, text: &str) -> Vec<String> {
     let today = NaiveDate::from_ymd_opt(2026, 3, 18).expect("valid date");
     let query = search::parse(text).expect("search parses");
-    db::search_all_messages(db, &query, today, 50)
+    db::search_all_messages(db, &query, today, None, 50)
         .expect("search succeeds")
         .into_iter()
         .map(|found| found.wire_id)
@@ -243,6 +251,15 @@ fn searches_with_filters_find_the_right_messages() {
     set(db, "l4", "media_meta", &"150\u{1f}0a0b");
     set(db, "l5", "revoked", &1);
 
+    check_filters(db);
+    index(&database, 3);
+    check_filters(db);
+    index(&database, 100);
+    assert_eq!(waiting(db), 0);
+    check_filters(db);
+}
+
+fn check_filters(db: &Connection) {
     assert_eq!(find(db, "dinner"), ["f3", "f2"]);
     assert_eq!(find(db, "CAFE"), ["f2"]);
     assert_eq!(find(db, "\"see you tomorrow\""), ["l3"]);
@@ -255,6 +272,7 @@ fn searches_with_filters_find_the_right_messages() {
     assert_eq!(find(db, "-in:family -in:work"), ["l4", "l3", "l2", "l1"]);
     assert_eq!(find(db, "in:lotte"), ["l4", "l3", "l2", "l1"]);
     assert_eq!(find(db, "in:612345"), ["l4", "l3", "l2", "l1"]);
+    assert!(find(db, "in:\"Team 6\"").is_empty());
     assert_eq!(find(db, "in:groups -in:archived"), ["f3", "f2", "f1", "f4"]);
     assert_eq!(find(db, "in:private"), ["l4", "l3", "l2", "l1"]);
     assert_eq!(find(db, "in:pinned in:unread"), ["l4", "l3", "l2", "l1"]);
@@ -276,6 +294,131 @@ fn searches_with_filters_find_the_right_messages() {
     assert_eq!(find(db, "dinner sort:oldest"), ["f2", "f3"]);
     assert_eq!(find(db, "100%"), ["l1"]);
     assert_eq!(find(db, "\"it's\" OR \"50%\""), Vec::<String>::new());
+}
+
+fn index(database: &TemporaryDatabase, count: usize) -> usize {
+    let path = database.root.join("kwebbol/messages.db");
+    let mut connection = db::open(&path).expect("database opens");
+    db::index_messages(&mut connection, count).expect("messages are indexed")
+}
+
+fn waiting(db: &Connection) -> i64 {
+    db.query_row("SELECT COUNT(*) FROM search_queue", [], |row| row.get(0))
+        .expect("queue can be read")
+}
+
+fn add_chat(db: &Connection) {
+    db.execute("INSERT INTO chats (jid, name, last_ts) VALUES ('chat@s.whatsapp.net', 'Chat', 1)", [])
+        .expect("chat is stored");
+}
+
+#[test]
+fn the_index_follows_new_edited_deleted_and_expired_messages() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_chat(db);
+    for (ix, text) in ["first dinner", "second dinner", "third dinner", "fourth dinner"].iter().enumerate() {
+        insert_message(db, &format!("m{ix}"), 100 + ix as i64, text);
+    }
+    assert_eq!(index(&database, 2), 2);
+    assert_eq!(waiting(db), 2);
+    assert_eq!(find(db, "dinner"), ["m3", "m2", "m1", "m0"]);
+    assert_eq!(index(&database, 10), 2);
+    assert_eq!(find(db, "dinner"), ["m3", "m2", "m1", "m0"]);
+
+    db::apply_edit(db, "chat@s.whatsapp.net", "m3", "lunch instead").expect("message is edited");
+    db::apply_revoke(db, "chat@s.whatsapp.net", "m2").expect("message is deleted");
+    set(db, "m1", "expires", &500);
+    assert_eq!(db::remove_expired(db, 600).expect("expired messages go").len(), 1);
+    for _ in 0..2 {
+        assert_eq!(find(db, "dinner"), ["m0"]);
+        assert_eq!(find(db, "lunch"), ["m3"]);
+        index(&database, 10);
+    }
+    let indexed: i64 = db
+        .query_row("SELECT COUNT(*) FROM message_search_docsize", [], |row| row.get(0))
+        .expect("index can be read");
+    assert_eq!(indexed, 2);
+}
+
+#[test]
+fn short_words_accents_and_quotes_match_in_the_index() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_chat(db);
+    insert_message(db, "a", 1, "Ga je mee naar Café \"Zó\"?");
+    insert_message(db, "b", 2, "Straße 5");
+    index(&database, 10);
+    assert_eq!(find(db, "je"), ["a"]);
+    assert_eq!(find(db, "5"), ["b"]);
+    assert_eq!(find(db, "cafe"), ["a"]);
+    assert_eq!(find(db, "STRASSE"), ["b"]);
+    assert_eq!(find(db, "mee -je"), Vec::<String>::new());
+    assert_eq!(find(db, "cafe OR 5"), ["b", "a"]);
+    assert_eq!(find(db, "fé"), ["a"]);
+}
+
+#[test]
+fn a_database_from_the_previous_version_is_indexed() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_chat(db);
+    db.execute_batch(
+        "DROP TRIGGER search_added; DROP TRIGGER search_changed; DROP TRIGGER search_removed;
+         DROP TABLE message_search; DROP TABLE search_queue; DROP TABLE searches;
+         DROP INDEX messages_by_date; PRAGMA user_version = 1;",
+    )
+    .expect("the database looks like an older one");
+    insert_message(db, "old", 1, "an old message");
+    assert_eq!(index(&database, 10), 1);
+    assert_eq!(find(db, "old"), ["old"]);
+    db.pragma_update(None, "user_version", 2).expect("version is changed");
+    assert_eq!(index(&database, 10), 0);
+    assert!(db::load_searches(db).expect("searches load").is_empty());
+}
+
+#[test]
+fn results_come_in_pages_and_are_counted() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_chat(db);
+    for ix in 0..25 {
+        insert_message(db, &format!("m{ix:02}"), 1000 + ix / 3, "the same words");
+        if ix == 12 {
+            index(&database, 100);
+        }
+    }
+    let today = NaiveDate::from_ymd_opt(2026, 3, 18).expect("valid date");
+    for text in ["same", "in:chat", "same sort:oldest"] {
+        let query = search::parse(text).expect("search parses");
+        let all = db::search_all_messages(db, &query, today, None, 100).expect("search succeeds");
+        assert_eq!(all.len(), 25);
+        assert_eq!(db::count_messages(db, &query, today).expect("count succeeds"), 25);
+        let mut paged = Vec::new();
+        loop {
+            let page = db::search_all_messages(db, &query, today, paged.last(), 7).expect("page loads");
+            if page.is_empty() {
+                break;
+            }
+            paged.extend(page);
+        }
+        let ids = |found: &[db::FoundMessage]| found.iter().map(|found| found.wire_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&paged), ids(&all));
+    }
+}
+
+#[test]
+fn searches_are_stored() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    let search = |text: &str, name: &str, used| db::StoredSearch {
+        text: text.into(),
+        name: name.into(),
+        used,
+    };
+    let searches = vec![search("from:lotte", "", 9), search("has:photo", "Photos", 3)];
+    db::store_searches(db, &searches).expect("searches are stored");
+    assert_eq!(db::load_searches(db).expect("searches load"), searches);
 }
 
 #[test]

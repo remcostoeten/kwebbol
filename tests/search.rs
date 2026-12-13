@@ -1,6 +1,7 @@
 use chrono::NaiveDate;
 use kwebbol::search::{
-    Content, Filter, Node, Period, Person, Place, Query, Sort, State, find_folded, fold, parse,
+    Content, Filter, Key, Node, Period, Person, Place, Query, Sort, State, excerpt, find_folded, fold, labels,
+    parse, value_at,
 };
 use rusqlite::types::Value;
 
@@ -267,11 +268,12 @@ fn capitals_and_accents_make_no_difference() {
     assert_eq!(fold("Cafe\u{301}"), "cafe");
     assert_eq!(fold("Łódź Ñandú Øre"), "lodz nandu ore");
     assert_eq!(fold("👍 ok"), "👍 ok");
-    assert_eq!(find_folded("Lunch at the Café", "CAFE"), Some(13));
-    assert_eq!(find_folded("Ça va, très bien", "tres"), Some(7));
-    assert_eq!(find_folded("Straße Ende", "ende"), Some(7));
-    assert_eq!(find_folded("Nothing here", "else"), None);
-    assert_eq!(find_folded("Anything", ""), None);
+    assert_eq!(find_folded("Lunch at the Café", &["CAFE"]), [13..18]);
+    assert_eq!(find_folded("Ça va, très bien", &["tres"]), [8..13]);
+    assert_eq!(find_folded("Straße Ende", &["ende"]), [8..12]);
+    assert!(find_folded("Nothing here", &["else"]).is_empty());
+    assert_eq!(find_folded("a banana", &["an", "nan"]), [3..7]);
+    assert!(find_folded("Anything", &[""]).is_empty());
 }
 
 #[test]
@@ -381,16 +383,99 @@ fn deleted_messages_are_left_out_unless_asked_for() {
 }
 
 #[test]
-fn the_first_term_is_the_first_wanted_word() {
+fn the_terms_are_the_wanted_words() {
+    assert_eq!(parse("-friday dinner").expect("parses").terms(), ["dinner"]);
+    assert_eq!(parse("in:work (cake OR pie)").expect("parses").terms(), ["cake", "pie"]);
+    assert!(parse("from:me").expect("parses").terms().is_empty());
+}
+
+#[test]
+fn words_of_three_characters_use_the_index() {
+    let words = |text: &str| {
+        parse(text)
+            .expect("search parses")
+            .to_sql(day(2026, 3, 18), seconds_since_epoch)
+            .and_then(|sql| sql.words)
+    };
+    assert_eq!(words("Café").as_deref(), Some("\"cafe\""));
+    assert_eq!(words("\"see you\" in:work").as_deref(), Some("(\"see you\")"));
+    assert_eq!(words("dinner to -friday").as_deref(), Some("(\"dinner\")"));
+    assert_eq!(words("dinner OR lunch").as_deref(), Some("(\"dinner\" OR \"lunch\")"));
+    assert_eq!(words("dinner OR to"), None);
+    assert_eq!(words("to"), None);
+    assert_eq!(words("from:me"), None);
+}
+
+#[test]
+fn dates_limit_the_index() {
+    let sql = parse("dinner after:2026-01-01 before:2026-03-01")
+        .expect("search parses")
+        .to_sql(day(2026, 3, 18), seconds_since_epoch)
+        .expect("search has a condition");
+    assert_eq!(sql.since, Some(seconds_since_epoch(day(2026, 1, 1))));
+    assert_eq!(sql.until, Some(seconds_since_epoch(day(2026, 3, 1))));
+    let sql = parse("dinner -after:2026-01-01")
+        .expect("search parses")
+        .to_sql(day(2026, 3, 18), seconds_since_epoch)
+        .expect("search has a condition");
+    assert_eq!((sql.since, sql.until), (None, None));
+}
+
+#[test]
+fn a_date_before_the_stored_history_is_noticed() {
+    let reaches = |text: &str| {
+        parse(text)
+            .expect("search parses")
+            .reaches_before(day(2026, 1, 10), day(2026, 3, 18))
+    };
+    assert!(reaches("dinner after:2025"));
+    assert!(reaches("before:2026-02-01"));
+    assert!(reaches("during:january"));
+    assert!(!reaches("during:last-month"));
+    assert!(!reaches("dinner"));
+    assert!(!reaches("-after:2025"));
+}
+
+#[test]
+fn finished_filters_become_labels() {
+    let shown = |text: &str| {
+        labels(text)
+            .into_iter()
+            .map(|label| (text[label.range].to_string(), label.name, label.excluded))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        parse("-friday dinner").expect("parses").first_term(),
-        Some("dinner")
+        shown("dinner -from:lotte in:\"Family chat\" has:pho"),
+        [
+            ("-from:lotte".to_string(), "not from lotte".to_string(), true),
+            ("in:\"Family chat\"".to_string(), "in Family chat".to_string(), false),
+        ]
     );
-    assert_eq!(
-        parse("in:work (cake OR pie)").expect("parses").first_term(),
-        Some("cake")
-    );
-    assert_eq!(parse("from:me").expect("parses").first_term(), None);
+    assert_eq!(shown("sort:oldest ")[0].1, "oldest first");
+    assert!(shown("has:nothing ").is_empty());
+    assert_eq!(shown("from:me in:\"Fam").len(), 1);
+}
+
+#[test]
+fn the_value_under_the_cursor_is_found() {
+    assert_eq!(value_at("dinner from:lo", 14), Some((Key::From, 12..14)));
+    assert_eq!(value_at("from:", 5), Some((Key::From, 5..5)));
+    assert_eq!(value_at("-in:\"Family ch", 14), Some((Key::In, 4..14)));
+    assert_eq!(value_at("from:lo dinner", 10), None);
+    assert_eq!(value_at("(from:lo)", 9), None);
+    assert_eq!(value_at("\"from:lo\"", 8), None);
+    assert_eq!(value_at("dinner", 3), None);
+}
+
+#[test]
+fn an_excerpt_marks_every_word() {
+    let shown = excerpt("Dinner at the Café,\nor dinner at home", &["dinner", "cafe"]);
+    assert_eq!(shown.text, "Dinner at the Café, or dinner at home");
+    let marked: Vec<&str> = shown.marks.iter().map(|range| &shown.text[range.clone()]).collect();
+    assert_eq!(marked, ["Dinner", "Café", "dinner"]);
+    let long = excerpt(&format!("{}needle", "é ".repeat(60)), &["needle"]);
+    assert!(long.text.starts_with('…'));
+    assert_eq!(&long.text[long.marks[0].clone()], "needle");
 }
 
 #[test]

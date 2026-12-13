@@ -7,7 +7,7 @@ const MINUTES_PER_DAY: u32 = 24 * 60;
 const CHAT_NAME: &str = "COALESCE(NULLIF(c.name, ''), cn.name, '')";
 const SENDER_NAME: &str = "COALESCE(NULLIF(n.name, ''), NULLIF(m.sender_name, ''), '')";
 const MINUTE_OF_DAY: &str = "(CAST(strftime('%H', m.ts, 'unixepoch', 'localtime') AS INTEGER) * 60 + CAST(strftime('%M', m.ts, 'unixepoch', 'localtime') AS INTEGER))";
-const MONTHS: [&str; 12] = [
+pub const MONTHS: [&str; 12] = [
     "january",
     "february",
     "march",
@@ -21,6 +21,9 @@ const MONTHS: [&str; 12] = [
     "november",
     "december",
 ];
+const INDEXED_LENGTH: usize = 3;
+const EXCERPT_LEAD: usize = 10;
+const EXCERPT_LENGTH: usize = 200;
 const DATE_HINT: &str = "Use a date such as 2026-03-14, today, last-week, march or 2025.";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,10 +128,26 @@ pub struct SearchError {
 pub struct Sql {
     pub clause: String,
     pub params: Vec<Value>,
+    pub words: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    pub range: Range<usize>,
+    pub name: String,
+    pub excluded: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Excerpt {
+    pub text: String,
+    pub marks: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Key {
+pub enum Key {
     In,
     From,
     To,
@@ -242,23 +261,129 @@ pub fn fold(text: &str) -> String {
 
 /**
  * @name find_folded
- * @description The character position where a word first appears in a text, ignoring capitals and accents.
+ * @description Every place where one of the words appears in a text, ignoring capitals and accents. Places that touch become one.
  *
  * @example
- * assert_eq!(find_folded("Lunch at the Café", "cafe"), Some(13));
+ * assert_eq!(find_folded("Lunch at the Café", &["cafe"]), vec![13..18]);
  */
-pub fn find_folded(text: &str, needle: &str) -> Option<usize> {
-    let needle = fold(needle);
-    if needle.is_empty() {
-        return None;
-    }
+pub fn find_folded(text: &str, words: &[&str]) -> Vec<Range<usize>> {
     let mut folded = String::with_capacity(text.len());
     let mut origin = Vec::with_capacity(text.len());
-    for (ix, ch) in text.chars().enumerate() {
+    for (at, ch) in text.char_indices() {
         folded.push_str(&fold(ch.encode_utf8(&mut [0; 4])));
-        origin.resize(folded.len(), ix);
+        origin.resize(folded.len(), at..at + ch.len_utf8());
     }
-    folded.find(&needle).map(|at| origin[at])
+    let mut found: Vec<Range<usize>> = words
+        .iter()
+        .map(|word| fold(word))
+        .filter(|word| !word.is_empty())
+        .flat_map(|word| {
+            folded
+                .match_indices(word.as_str())
+                .map(|(at, word)| origin[at].start..origin[at + word.len() - 1].end)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    found.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
+    for range in found {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/**
+ * @name excerpt
+ * @description The part of a message around the first word that was searched for, on one line, with the places of all the words in it.
+ *
+ * @example
+ * let shown = excerpt("Dinner on friday?", &["friday"]);
+ */
+pub fn excerpt(text: &str, words: &[&str]) -> Excerpt {
+    let flat = text.replace(['\n', '\r'], " ");
+    let first = find_folded(&flat, words).first().map_or(0, |range| range.start);
+    let skip = flat[..first].chars().count().saturating_sub(EXCERPT_LEAD);
+    let shown: String = flat.chars().skip(skip).take(EXCERPT_LENGTH).collect();
+    let text = if skip > 0 { format!("…{shown}") } else { shown };
+    Excerpt {
+        marks: find_folded(&text, words),
+        text,
+    }
+}
+
+/**
+ * @name labels
+ * @description The finished filters in a typed search, with what they mean in words. A filter counts as finished once something follows it.
+ *
+ * @example
+ * let shown = labels("dinner -from:lotte ");
+ */
+pub fn labels(text: &str) -> Vec<Label> {
+    let (found, _) = scan(text);
+    found
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, span))| span.end < text.len())
+        .filter_map(|(ix, (token, span))| {
+            let Token::Filter { key, value, quoted } = token else {
+                return None;
+            };
+            let mut sort = Sort::Newest;
+            let name = match filter(*key, value, *quoted, span.clone(), &mut sort).ok()? {
+                Some(filter) => filter.describe(),
+                None => sort.name().into(),
+            };
+            let minus = ix
+                .checked_sub(1)
+                .and_then(|before| found.get(before))
+                .filter(|(before, at)| *before == Token::Minus && at.end == span.start && *key != Key::Sort);
+            Some(Label {
+                range: minus.map_or(span.start, |(_, at)| at.start)..span.end,
+                name: if minus.is_some() { format!("not {name}") } else { name },
+                excluded: minus.is_some(),
+            })
+        })
+        .collect()
+}
+
+/**
+ * @name value_at
+ * @description The filter whose value the cursor is in, with the place of that value in the search, including an opening quote.
+ *
+ * @example
+ * assert_eq!(value_at("dinner from:lo", 14), Some((Key::From, 12..14)));
+ */
+pub fn value_at(text: &str, cursor: usize) -> Option<(Key, Range<usize>)> {
+    let mut at = 0;
+    while let Some(ch) = text[at..].chars().next() {
+        match ch {
+            '"' => at = closing_quote(text, at).unwrap_or(text.len()),
+            _ if ch.is_whitespace() || matches!(ch, '(' | ')' | '-') => at += ch.len_utf8(),
+            _ => {
+                let end = word_end(text, at);
+                let key = text[at..end]
+                    .split_once(':')
+                    .and_then(|(name, _)| Some((key_named(name)?, at + name.len() + 1)));
+                at = end;
+                let Some((key, start)) = key else {
+                    continue;
+                };
+                if start == end && text[end..].starts_with('"') {
+                    at = closing_quote(text, end).unwrap_or(text.len());
+                }
+                if (start..=at).contains(&cursor) {
+                    return Some((key, start..at));
+                }
+            }
+        }
+        if at > cursor {
+            return None;
+        }
+    }
+    None
 }
 
 impl Query {
@@ -279,19 +404,34 @@ impl Query {
     }
 
     /**
-     * @name first_term
-     * @description The first word or phrase the results must contain, to show it in their preview.
+     * @name terms
+     * @description The words and phrases the results contain, to mark them in their preview.
      *
      * @example
-     * assert_eq!(parse("-friday dinner")?.first_term(), Some("dinner"));
+     * assert_eq!(parse("-friday dinner")?.terms(), ["dinner"]);
      */
-    pub fn first_term(&self) -> Option<&str> {
-        self.node.as_ref().and_then(Node::first_term)
+    pub fn terms(&self) -> Vec<&str> {
+        let mut terms = Vec::new();
+        if let Some(node) = &self.node {
+            node.collect_terms(&mut terms);
+        }
+        terms
+    }
+
+    /**
+     * @name reaches_before
+     * @description Whether a date in the search asks for messages from before a day, such as the day of the oldest stored message.
+     *
+     * @example
+     * let incomplete = parse("after:2020")?.reaches_before(oldest, today());
+     */
+    pub fn reaches_before(&self, day: NaiveDate, today: NaiveDate) -> bool {
+        self.node.as_ref().is_some_and(|node| node.reaches_before(day, today))
     }
 
     /**
      * @name to_sql
-     * @description Turns the search into a WHERE clause over messages m, chats c, chat names cn and sender names n, with every typed value as a bound parameter. Dates count from today, with start_of giving the first second of a local day.
+     * @description Turns the search into a WHERE clause over messages m, chats c, chat names cn and sender names n, with every typed value as a bound parameter. Words of three or more characters also become a query for the text index, in words. Dates count from today, with start_of giving the first second of a local day.
      *
      * @example
      * let sql = parse("from:me")?.to_sql(today(), start_of_day);
@@ -301,7 +441,11 @@ impl Query {
         let mut sql = Sql {
             clause: String::new(),
             params: Vec::new(),
+            words: node.index_query(),
+            since: None,
+            until: None,
         };
+        node.limit_dates(&mut sql, today, &start_of);
         if !node.asks_deleted() {
             sql.push("m.revoked = 0 AND ");
         }
@@ -331,6 +475,15 @@ impl Query {
         match self.sort {
             Sort::Newest => format!("Messages {parts}"),
             Sort::Oldest => format!("Messages {parts}, oldest first"),
+        }
+    }
+}
+
+impl Sort {
+    fn name(self) -> &'static str {
+        match self {
+            Sort::Newest => "newest first",
+            Sort::Oldest => "oldest first",
         }
     }
 }
@@ -393,11 +546,65 @@ impl Period {
 }
 
 impl Node {
-    fn first_term(&self) -> Option<&str> {
+    fn collect_terms<'a>(&'a self, terms: &mut Vec<&'a str>) {
         match self {
-            Node::Text(text) => Some(text.as_str()),
-            Node::All(nodes) | Node::Any(nodes) => nodes.iter().find_map(Node::first_term),
+            Node::Text(text) => terms.push(text),
+            Node::All(nodes) | Node::Any(nodes) => nodes.iter().for_each(|node| node.collect_terms(terms)),
+            Node::Filter(_) | Node::Not(_) => {}
+        }
+    }
+
+    fn reaches_before(&self, day: NaiveDate, today: NaiveDate) -> bool {
+        match self {
+            Node::Filter(Filter::Before(_)) => true,
+            Node::Filter(Filter::After(period) | Filter::Within(period)) => period.days(today).0 < day,
+            Node::All(nodes) | Node::Any(nodes) => nodes.iter().any(|node| node.reaches_before(day, today)),
+            Node::Text(_) | Node::Filter(_) | Node::Not(_) => false,
+        }
+    }
+
+    fn index_query(&self) -> Option<String> {
+        match self {
+            Node::Text(text) => {
+                let text = fold(text);
+                (text.chars().count() >= INDEXED_LENGTH && !text.contains('\0'))
+                    .then(|| format!("\"{}\"", text.replace('"', "\"\"")))
+            }
+            Node::All(nodes) => {
+                let sides: Vec<String> = nodes.iter().filter_map(Node::index_query).collect();
+                (!sides.is_empty()).then(|| format!("({})", sides.join(" AND ")))
+            }
+            Node::Any(nodes) => {
+                let sides: Vec<String> = nodes.iter().map(Node::index_query).collect::<Option<_>>()?;
+                Some(format!("({})", sides.join(" OR ")))
+            }
             Node::Filter(_) | Node::Not(_) => None,
+        }
+    }
+
+    fn limit_dates(&self, sql: &mut Sql, today: NaiveDate, start_of: &dyn Fn(NaiveDate) -> i64) {
+        let (since, until) = match self {
+            Node::All(nodes) => {
+                nodes.iter().for_each(|node| {
+                    if matches!(node, Node::Filter(_)) {
+                        node.limit_dates(sql, today, start_of);
+                    }
+                });
+                return;
+            }
+            Node::Filter(Filter::Before(period)) => (None, Some(period.days(today).0)),
+            Node::Filter(Filter::After(period)) => (Some(period.days(today).0), None),
+            Node::Filter(Filter::Within(period)) => {
+                let (first, after) = period.days(today);
+                (Some(first), Some(after))
+            }
+            _ => return,
+        };
+        if let Some(since) = since.map(start_of) {
+            sql.since = Some(sql.since.map_or(since, |known| known.max(since)));
+        }
+        if let Some(until) = until.map(start_of) {
+            sql.until = Some(sql.until.map_or(until, |known| known.min(until)));
         }
     }
 
@@ -465,12 +672,20 @@ impl Filter {
 
     fn write(&self, sql: &mut Sql, today: NaiveDate, start_of: &dyn Fn(NaiveDate) -> i64) {
         match self {
-            Filter::In(Place::Chat(name)) => sql.name_matches(CHAT_NAME, "m.chat", name),
-            Filter::In(Place::Groups) => sql.push("COALESCE(c.is_group, 0) = 1"),
-            Filter::In(Place::Private) => sql.push("COALESCE(c.is_group, 0) = 0"),
-            Filter::In(Place::Archived) => sql.push("c.archived = 1"),
-            Filter::In(Place::Pinned) => sql.push("c.pinned = 1"),
-            Filter::In(Place::Unread) => sql.push("c.unread > 0"),
+            Filter::In(place) => {
+                sql.push(
+                    "m.chat IN (SELECT c.jid FROM chats c LEFT JOIN names cn ON cn.jid = c.jid WHERE ",
+                );
+                match place {
+                    Place::Chat(name) => sql.name_matches(CHAT_NAME, "c.jid", name),
+                    Place::Groups => sql.push("c.is_group = 1"),
+                    Place::Private => sql.push("c.is_group = 0"),
+                    Place::Archived => sql.push("c.archived = 1"),
+                    Place::Pinned => sql.push("c.pinned = 1"),
+                    Place::Unread => sql.push("c.unread > 0"),
+                }
+                sql.push(")");
+            }
             Filter::From(Person::Me) => sql.push("m.from_me = 1"),
             Filter::From(Person::Named(name)) => {
                 sql.push("m.from_me = 0 AND (");
@@ -619,7 +834,7 @@ impl Sql {
         let digits: String = needle.chars().filter(char::is_ascii_digit).collect();
         self.push("(");
         self.contains(name, needle);
-        if !digits.is_empty() {
+        if !digits.is_empty() && !needle.chars().any(char::is_alphabetic) {
             self.push(" OR instr(");
             self.push(jid);
             self.push(", ");
@@ -735,7 +950,19 @@ impl Parser<'_> {
 }
 
 fn tokens(text: &str) -> Result<Vec<(Token, Range<usize>)>, SearchError> {
+    match scan(text) {
+        (found, None) => Ok(found),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+fn scan(text: &str) -> (Vec<(Token, Range<usize>)>, Option<SearchError>) {
     let mut found = Vec::new();
+    let error = scan_into(text, &mut found).err();
+    (found, error)
+}
+
+fn scan_into(text: &str, found: &mut Vec<(Token, Range<usize>)>) -> Result<(), SearchError> {
     let mut at = 0;
     while let Some(ch) = text[at..].chars().next() {
         let start = at;
@@ -767,9 +994,7 @@ fn tokens(text: &str) -> Result<Vec<(Token, Range<usize>)>, SearchError> {
                 found.push((Token::Minus, start..at));
             }
             _ => {
-                let end = text[at..]
-                    .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"'))
-                    .map_or(text.len(), |len| at + len);
+                let end = word_end(text, at);
                 let word = &text[at..end];
                 at = end;
                 let filter = word
@@ -797,7 +1022,17 @@ fn tokens(text: &str) -> Result<Vec<(Token, Range<usize>)>, SearchError> {
             }
         }
     }
-    Ok(found)
+    Ok(())
+}
+
+fn word_end(text: &str, at: usize) -> usize {
+    text[at..]
+        .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"'))
+        .map_or(text.len(), |len| at + len)
+}
+
+fn closing_quote(text: &str, open: usize) -> Option<usize> {
+    text[open + 1..].find('"').map(|len| open + len + 2)
 }
 
 fn quoted(text: &str, open: usize) -> Result<(String, usize), SearchError> {
@@ -814,7 +1049,14 @@ fn key_named(name: &str) -> Option<Key> {
         .map(|(_, key)| *key)
 }
 
-fn key_name(key: Key) -> &'static str {
+/**
+ * @name key_name
+ * @description The name of a filter as it is typed, without the colon.
+ *
+ * @example
+ * assert_eq!(key_name(Key::From), "from");
+ */
+pub fn key_name(key: Key) -> &'static str {
     KEYS.iter()
         .find(|(_, known)| *known == key)
         .map_or("", |(name, _)| *name)

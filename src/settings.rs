@@ -22,6 +22,7 @@ pub struct Settings {
     pub zoom: u32,
     pub sidebar_width: Option<f32>,
     pub sidebar_collapsed: bool,
+    pub recent_searches: bool,
     pub recent_emoji: Vec<String>,
     pub shortcuts: BTreeMap<String, String>,
 }
@@ -43,6 +44,7 @@ impl Default for Settings {
             zoom: 100,
             sidebar_width: None,
             sidebar_collapsed: false,
+            recent_searches: true,
             recent_emoji: Vec::new(),
             shortcuts: BTreeMap::new(),
         }
@@ -57,10 +59,11 @@ pub struct Shortcut {
 
 pub const MAIN_KEY: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
 
-pub const SHORTCUTS: [Shortcut; 28] = [
+pub const SHORTCUTS: [Shortcut; 29] = [
     Shortcut { name: "quit", label: "Quit Kwebbol", default: "ctrl-q" },
     Shortcut { name: "hide", label: "Close the window to the tray", default: "ctrl-w" },
     Shortcut { name: "search", label: "Search chats", default: "ctrl-k" },
+    Shortcut { name: "save_search", label: "Save this search", default: "ctrl-s" },
     Shortcut { name: "find", label: "Search in this chat", default: "ctrl-f" },
     Shortcut { name: "next_chat", label: "Next chat", default: "alt-down" },
     Shortcut { name: "previous_chat", label: "Previous chat", default: "alt-up" },

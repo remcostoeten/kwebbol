@@ -9,6 +9,7 @@ pub mod page;
 pub mod parts;
 pub mod player;
 pub mod recorder;
+pub mod search_field;
 pub mod settings;
 pub mod sidebar;
 pub mod status;

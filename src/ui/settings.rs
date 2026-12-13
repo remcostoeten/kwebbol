@@ -4,6 +4,7 @@ use gpui_kit::*;
 use crate::palette::px;
 use crate::palette::*;
 use crate::settings::{SHORTCUTS, Settings, settings_path, zoom_step};
+use crate::searches;
 use crate::store::Store;
 use crate::ui::devices::DevicesPanel;
 use crate::ui::page::{heading, page, scroll_with_arrows};
@@ -51,7 +52,12 @@ impl SettingsPage {
 
     fn toggle_setting(&mut self, change: fn(&mut Settings), window: &mut Window, cx: &mut Context<Self>) {
         self.store
-            .update(cx, |store, cx| store.update_settings(change, cx));
+            .update(cx, |store, cx| {
+                store.update_settings(change, cx);
+                if !store.settings().recent_searches {
+                    store.change_searches(searches::clear_recent, cx);
+                }
+            });
         apply_theme(self.store.read(cx).settings().theme, cx);
         cx.emit(SettingsEvent::Changed);
         window.refresh();
@@ -267,6 +273,33 @@ impl SettingsPage {
             )
     }
 
+    fn render_searches(&self, on: bool, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let kept = !searches::recent(self.store.read(cx).searches(), 1).is_empty();
+        div()
+            .child(section("searches", "Searches"))
+            .child(self.setting_row(
+                index,
+                "Recent searches",
+                "Show your last searches in an empty search field. Off removes them.",
+                on,
+                |settings| settings.recent_searches = !settings.recent_searches,
+                cx,
+            ))
+            .when(on && kept, |el| {
+                el.child(
+                    div().px(px(12.)).py(px(6.)).flex().child(
+                        text_button("clear-searches", "Clear recent searches", false).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.store
+                                    .update(cx, |store, cx| store.change_searches(searches::clear_recent, cx));
+                                window.focus(&this.focus, cx);
+                            },
+                        )),
+                    ),
+                )
+            })
+    }
+
     fn render_unlink(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let confirm_unlink = self.confirm_unlink;
         div()
@@ -366,6 +399,7 @@ impl Render for SettingsPage {
                     .child(section("general", "General"))
                     .children(self.setting_rows(appearance.len(), &general, cx)),
             )
+            .child(self.render_searches(settings.recent_searches, appearance.len() + general.len(), cx))
             .child(self.devices.clone())
             .when(linked, |el| el.child(self.render_unlink(cx)));
         let shortcuts = div()

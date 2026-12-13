@@ -174,7 +174,11 @@ pub fn apply_theme(theme_choice: ColorTheme, cx: &mut App) {
     theme.colors.foreground = themed_rgb(PRIMARY).into();
     theme.colors.muted_foreground = themed_rgb(tertiary()).into();
     theme.colors.caret = themed_rgb(PRIMARY).into();
-    theme.colors.selection = themed_rgb(ACCENT).into();
+    theme.colors.selection = themed_rgb(match theme_choice {
+        ColorTheme::Sand => ACCENT,
+        ColorTheme::Midnight => WAVE,
+    })
+    .into();
     theme.colors.input = themed_rgb(FIELD).into();
     theme.colors.border = themed_rgb(LINE).into();
     theme.colors.ring = themed_rgb(FOCUS_RING).into();
