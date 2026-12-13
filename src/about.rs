@@ -56,7 +56,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "Older messages", "Kwebbol asks your phone for them while you scroll up."),
     feature(Coverage::Covered, "Notifications", "With or without the message text."),
     feature(Coverage::Covered, "Microphone choice", "Choose and test it in Settings, next to a camera test."),
-    feature(Coverage::Covered, "Search", "Find chats and messages in every chat with Ctrl+K, or in the open chat."),
+    feature(Coverage::Covered, "Search", "Find chats and messages in every chat with Ctrl+K, with filters such as from:, in: and has:, or in the open chat."),
     feature(Coverage::Covered, "Zoom", "Ctrl and +, - or 0. Your choice is kept."),
     feature(Coverage::Partly, "Calls", "One person at a time with audio. No video or group calls."),
     feature(Coverage::Partly, "Status", "Post text to contacts you pick. You can't see other people's statuses."),

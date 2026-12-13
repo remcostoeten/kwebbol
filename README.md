@@ -14,6 +14,7 @@ Kwebbol connects to WhatsApp, keeps a local message database, and displays chats
 
 - Link a WhatsApp account with the pairing QR code.
 - Search contacts and start new chats.
+- Search every chat at once, with filters for chat, sender, kind of message and date.
 - Search text across the full stored history of the open chat.
 - Send messages, files, photos and voice notes.
 - Call one person at a time with audio.
@@ -41,6 +42,23 @@ On a Mac, use `Cmd` wherever this page says `Ctrl`.
 Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. Kwebbol syncs chats after linking.
 
 Use the sidebar to select a chat or search for a contact. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
+
+Press `Ctrl+K` to search all chats. Plain words find chat names and messages that contain all of them, without minding capitals or accents. Put a phrase in quotes, put `-` in front of a word, filter or group to leave it out, and use `OR` and brackets for alternatives, as in `dinner (friday OR saturday)`. These filters narrow the messages, and the same filter twice means either one:
+
+| Filter | Values |
+| --- | --- |
+| `in:` | Part of a chat name, or `group`, `private`, `archived`, `pinned`, `unread` |
+| `from:` | Part of a name or phone number, or `me` |
+| `to:` | A person you sent messages to |
+| `has:` | `photo`, `video`, `voice`, `file`, `link`, `location`, `contact`, `poll`, `sticker`, `quote`, `reaction` |
+| `file:` | Part of a file name or an extension, such as `file:pdf` |
+| `before:` `after:` `on:` `during:` | A date such as `2026-03-14`, a month such as `2026-03` or `march`, a year, or `today`, `yesterday`, `this-week`, `last-week`, `this-month`, `last-month`, `this-year`, `last-year` |
+| `at:` | A time of day, such as `at:9` or `at:22:00-06:00` |
+| `is:` | `edited`, `deleted`, `unanswered`, `failed` |
+| `longer:` | Voice notes and videos longer than a length, such as `longer:2m` |
+| `sort:` | `newest` (default) or `oldest` |
+
+Put a value with spaces in quotes, as in `in:"Family chat"`. The line below the search field says in words what is searched, or what is wrong with the search. `Up` and `Down` move through the results, `Enter` opens the chat at that message, and `Ctrl+Enter` opens it while the search stays focused. Only messages stored on this computer are searched.
 
 Open **Settings** with the gear at the top of the chat list, or with `Ctrl+,`, to enable 20% larger text or brighter secondary text. Accessibility switches can be reached with `Tab` and toggled with `Enter` or `Space`.
 

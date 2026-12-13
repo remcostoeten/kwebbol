@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use chrono::NaiveDate;
 use kwebbol::db;
-use kwebbol::model::{Delivery, Media, Message, Sender, VoiceNote, local_time};
+use kwebbol::model::{Delivery, Media, Message, Sender, VoiceNote, local_time, unix_seconds};
+use kwebbol::search;
 use rusqlite::{Connection, params};
 
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
@@ -160,7 +162,9 @@ fn search_across_chats_returns_the_newest_matches_with_their_chat_and_sender() {
         )
         .expect("messages are stored");
 
-    let found = db::search_all_messages(connection, " LUNCH ", 10).expect("search succeeds");
+    let today = NaiveDate::from_ymd_opt(2026, 3, 18).expect("valid date");
+    let lunch = search::parse(" LUNCH ").expect("search parses");
+    let found = db::search_all_messages(connection, &lunch, today, 10).expect("search succeeds");
 
     let ids: Vec<_> = found.iter().map(|found| (found.chat.as_str(), found.wire_id.as_str())).collect();
     assert_eq!(ids, vec![("team@g.us", "g1"), ("ann@s.whatsapp.net", "a1")]);
@@ -168,8 +172,110 @@ fn search_across_chats_returns_the_newest_matches_with_their_chat_and_sender() {
     assert_eq!(found[1].sender, Sender::Contact("Ann".into()));
     assert_eq!(found[1].ts, 10);
     assert_eq!(found[1].text, "Lunch at noon?");
-    assert_eq!(db::search_all_messages(connection, "lunch", 1).expect("search succeeds").len(), 1);
-    assert!(db::search_all_messages(connection, "  ", 10).expect("search succeeds").is_empty());
+    assert_eq!(db::search_all_messages(connection, &lunch, today, 1).expect("search succeeds").len(), 1);
+    let blank = search::parse("  ").expect("search parses");
+    assert!(db::search_all_messages(connection, &blank, today, 10).expect("search succeeds").is_empty());
+}
+
+fn local(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+    let at = NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|date| date.and_hms_opt(hour, 0, 0))
+        .expect("valid time");
+    unix_seconds(at)
+}
+
+fn put(db: &Connection, chat: &str, wire_id: &str, sender: &str, ts: i64, text: &str) {
+    db.execute(
+        "INSERT INTO messages (chat, wire_id, sender, from_me, ts, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![chat, wire_id, sender, sender.is_empty(), ts, text],
+    )
+    .expect("message is stored");
+}
+
+fn set(db: &Connection, wire_id: &str, column: &str, value: &dyn rusqlite::ToSql) {
+    db.execute(&format!("UPDATE messages SET {column} = ?2 WHERE wire_id = ?1"), params![wire_id, value])
+        .expect("message is changed");
+}
+
+fn find(db: &Connection, text: &str) -> Vec<String> {
+    let today = NaiveDate::from_ymd_opt(2026, 3, 18).expect("valid date");
+    let query = search::parse(text).expect("search parses");
+    db::search_all_messages(db, &query, today, 50)
+        .expect("search succeeds")
+        .into_iter()
+        .map(|found| found.wire_id)
+        .collect()
+}
+
+#[test]
+fn searches_with_filters_find_the_right_messages() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    db.execute_batch(
+        "INSERT INTO chats (jid, name, is_group, last_ts) VALUES ('family@g.us', 'Family', 1, 1);
+         INSERT INTO chats (jid, name, is_group, archived, last_ts) VALUES ('work@g.us', 'Work', 1, 1, 1);
+         INSERT INTO chats (jid, name, pinned, unread, last_ts) VALUES ('31612345678@s.whatsapp.net', '', 1, 2, 1);
+         INSERT INTO names (jid, name, rank) VALUES ('31612345678@s.whatsapp.net', 'Lotte', 2);
+         INSERT INTO names (jid, name, rank) VALUES ('piet@s.whatsapp.net', 'Piet', 2);
+         INSERT INTO reactions (chat, target, sender, emoji) VALUES ('family@g.us', 'f2', 'x', '👍');",
+    )
+    .expect("chats are stored");
+    let lotte = "31612345678@s.whatsapp.net";
+    let piet = "piet@s.whatsapp.net";
+    put(db, "family@g.us", "f1", lotte, local(2026, 3, 10, 12), "Look at this");
+    put(db, "family@g.us", "f2", piet, local(2026, 3, 11, 12), "Dinner on friday at the Café");
+    put(db, "family@g.us", "f3", "", local(2026, 3, 12, 23), "dinner saturday?");
+    put(db, "family@g.us", "f4", "", local(2026, 3, 1, 12), "counted 1000 coins");
+    put(db, "work@g.us", "w1", piet, local(2025, 12, 20, 9), "Invoice for December");
+    put(db, "work@g.us", "w2", piet, local(2026, 2, 2, 9), "Invoice for January");
+    put(db, lotte, "l1", lotte, local(2026, 1, 15, 10), "invoice paid, 100% sure");
+    put(db, lotte, "l2", "", local(2026, 3, 10, 8), "see https://example.com");
+    put(db, lotte, "l3", "", local(2026, 3, 11, 9), "See you tomorrow");
+    put(db, lotte, "l4", lotte, local(2026, 3, 17, 7), "");
+    put(db, lotte, "l5", lotte, local(2026, 3, 16, 7), "");
+    set(db, "f1", "media", &"photo");
+    set(db, "f3", "quote_id", &"f2");
+    set(db, "w2", "media", &"file");
+    set(db, "w2", "media_meta", &"invoice-january.pdf\u{1f}PDF, 1 MB");
+    set(db, "l2", "delivery", &4);
+    set(db, "l3", "edited", &1);
+    set(db, "l4", "media", &"voice");
+    set(db, "l4", "media_meta", &"150\u{1f}0a0b");
+    set(db, "l5", "revoked", &1);
+
+    assert_eq!(find(db, "dinner"), ["f3", "f2"]);
+    assert_eq!(find(db, "CAFE"), ["f2"]);
+    assert_eq!(find(db, "\"see you tomorrow\""), ["l3"]);
+    assert_eq!(find(db, "dinner -friday"), ["f3"]);
+    assert_eq!(find(db, "dinner (friday OR saturday)"), ["f3", "f2"]);
+    assert_eq!(find(db, "in:family from:lotte has:photo"), ["f1"]);
+    assert_eq!(find(db, "invoice -in:work after:2026-01-01"), ["l1"]);
+    assert_eq!(find(db, "from:me has:link during:last-week"), ["l2"]);
+    assert_eq!(find(db, "in:family in:work"), ["f3", "f2", "f1", "f4", "w2", "w1"]);
+    assert_eq!(find(db, "-in:family -in:work"), ["l4", "l3", "l2", "l1"]);
+    assert_eq!(find(db, "in:lotte"), ["l4", "l3", "l2", "l1"]);
+    assert_eq!(find(db, "in:612345"), ["l4", "l3", "l2", "l1"]);
+    assert_eq!(find(db, "in:groups -in:archived"), ["f3", "f2", "f1", "f4"]);
+    assert_eq!(find(db, "in:private"), ["l4", "l3", "l2", "l1"]);
+    assert_eq!(find(db, "in:pinned in:unread"), ["l4", "l3", "l2", "l1"]);
+    assert_eq!(find(db, "from:lotte"), ["l4", "f1", "l1"]);
+    assert_eq!(find(db, "to:lotte"), ["l3", "l2"]);
+    assert_eq!(find(db, "has:quote"), ["f3"]);
+    assert_eq!(find(db, "has:reaction"), ["f2"]);
+    assert_eq!(find(db, "file:PDF"), ["w2"]);
+    assert_eq!(find(db, "has:voice longer:2m"), ["l4"]);
+    assert!(find(db, "longer:3m").is_empty());
+    assert_eq!(find(db, "is:edited"), ["l3"]);
+    assert_eq!(find(db, "is:failed"), ["l2"]);
+    assert_eq!(find(db, "is:deleted"), ["l5"]);
+    assert_eq!(find(db, "is:unanswered"), ["l4", "w2", "w1"]);
+    assert_eq!(find(db, "at:22:00-06:00"), ["f3"]);
+    assert_eq!(find(db, "at:9"), ["l3", "w2", "w1"]);
+    assert_eq!(find(db, "on:2026-03-11"), ["f2", "l3"]);
+    assert_eq!(find(db, "before:2026-01-01"), ["w1"]);
+    assert_eq!(find(db, "dinner sort:oldest"), ["f2", "f3"]);
+    assert_eq!(find(db, "100%"), ["l1"]);
+    assert_eq!(find(db, "\"it's\" OR \"50%\""), Vec::<String>::new());
 }
 
 #[test]
