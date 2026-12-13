@@ -9,6 +9,7 @@ use crate::palette::ColorTheme;
 #[serde(default)]
 pub struct Settings {
     pub notifications: bool,
+    pub notifications_muted_until: Option<i64>,
     pub notification_previews: bool,
     pub close_to_tray: bool,
     pub start_minimized: bool,
@@ -32,6 +33,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             notifications: true,
+            notifications_muted_until: None,
             notification_previews: true,
             close_to_tray: true,
             start_minimized: false,
@@ -172,6 +174,63 @@ impl Settings {
         self.recent_emoji.retain(|recent| recent != glyph);
         self.recent_emoji.insert(0, glyph.to_string());
         self.recent_emoji.truncate(RECENT_EMOJI);
+    }
+
+    /**
+     * @name notifications_enabled
+     * @description Whether notifications should fire at the given unix timestamp, accounting for timed mutes.
+     *
+     * @example
+     * assert!(Settings::default().notifications_enabled(1_000));
+     */
+    pub fn notifications_enabled(&self, now: i64) -> bool {
+        self.notifications && self.notifications_muted_until.is_none_or(|until| until <= now)
+    }
+
+    /**
+     * @name snooze_until
+     * @description When an active timed notification mute ends, in unix seconds.
+     *
+     * @example
+     * assert_eq!(Settings::default().snooze_until(1_000), None);
+     */
+    pub fn snooze_until(&self, now: i64) -> Option<i64> {
+        self.notifications
+            .then_some(self.notifications_muted_until)
+            .flatten()
+            .filter(|&until| until > now)
+    }
+
+    /**
+     * @name clear_expired_snooze
+     * @description Removes a finished timed notification mute and reports whether anything changed.
+     *
+     * @example
+     * let changed = settings.clear_expired_snooze(1_000);
+     */
+    pub fn clear_expired_snooze(&mut self, now: i64) -> bool {
+        if self.notifications_muted_until.is_some_and(|until| until <= now) {
+            self.notifications_muted_until = None;
+            return true;
+        }
+        false
+    }
+
+    /**
+     * @name toggle_notifications
+     * @description Turns notifications off when currently active, or turns them back on and clears any timed mute.
+     *
+     * @example
+     * settings.toggle_notifications(1_000);
+     */
+    pub fn toggle_notifications(&mut self, now: i64) {
+        if self.notifications_enabled(now) {
+            self.notifications = false;
+            self.notifications_muted_until = None;
+        } else {
+            self.notifications = true;
+            self.notifications_muted_until = None;
+        }
     }
 }
 

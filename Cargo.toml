@@ -32,7 +32,7 @@ whatsapp-rust = { version = "0.8.0", default-features = false, features = ["sign
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
 gpui_linux = { package = "gpui-pre-linux", version = "0.3.16", default-features = false }
 ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }
-notify-rust = "4.19.0"
+notify-rust = { version = "4.19.0", features = ["images_no_default_features"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.28.0", default-features = false }

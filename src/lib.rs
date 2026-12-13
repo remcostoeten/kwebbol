@@ -29,7 +29,7 @@ pub mod settings;
 pub mod smileys;
 mod store;
 pub mod suggest;
-mod tray;
+pub mod tray;
 mod ui;
 pub mod video;
 pub mod voice;

@@ -168,17 +168,18 @@ impl SettingsPage {
         &self,
         index: usize,
         title: &'static str,
-        body: &'static str,
+        body: impl Into<SharedString>,
         on: bool,
         change: fn(&mut Settings),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let body = body.into();
         let toggled = if on { Toggled::True } else { Toggled::False };
         div()
             .id(("setting", index))
             .role(Role::Switch)
             .aria_label(title)
-            .aria_description(body)
+            .aria_description(body.clone())
             .aria_toggled(toggled)
             .focusable()
             .tab_index(0)
@@ -232,7 +233,7 @@ impl SettingsPage {
         rows.iter()
             .enumerate()
             .map(|(ix, (title, body, on, change))| {
-                self.setting_row(first + ix, title, body, *on, *change, cx).into_any_element()
+                self.setting_row(first + ix, title, *body, *on, *change, cx).into_any_element()
             })
             .collect()
     }
@@ -373,8 +374,13 @@ impl Render for SettingsPage {
             ("Larger text", "Increase interface text by 20%.", settings.large_text, |s| s.large_text = !s.large_text),
             ("High contrast", "Use brighter secondary text throughout the app.", settings.high_contrast, |s| s.high_contrast = !s.high_contrast),
         ];
-        let general: [(&str, &str, bool, fn(&mut Settings)); 8] = [
-            ("Notifications", "Show a desktop notification for new messages.", settings.notifications, |s| s.notifications = !s.notifications),
+        let now = chrono::Local::now().timestamp();
+        let notifications_on = settings.notifications_enabled(now);
+        let notifications_body: SharedString = match settings.snooze_until(now) {
+            Some(until) => format!("Muted ({}). Turn on to resume now.", crate::mute::until_label(until, now)).into(),
+            None => "Show a desktop notification for new messages.".into(),
+        };
+        let general: [(&str, &str, bool, fn(&mut Settings)); 7] = [
             ("Message previews", "Show the message text in notifications.", settings.notification_previews, |s| s.notification_previews = !s.notification_previews),
             ("Close to tray", "Closing the window keeps Kwebbol running in the tray.", settings.close_to_tray, |s| s.close_to_tray = !s.close_to_tray),
             ("Start minimized at login", "Start Kwebbol in the tray when you log in. Opening it yourself shows the window.", settings.start_minimized, |s| s.start_minimized = !s.start_minimized),
@@ -398,9 +404,17 @@ impl Render for SettingsPage {
             .child(
                 div()
                     .child(section("general", "General"))
-                    .children(self.setting_rows(appearance.len(), &general, cx)),
+                    .child(self.setting_row(
+                        appearance.len(),
+                        "Notifications",
+                        notifications_body,
+                        notifications_on,
+                        |s| s.toggle_notifications(chrono::Local::now().timestamp()),
+                        cx,
+                    ))
+                    .children(self.setting_rows(appearance.len() + 1, &general, cx)),
             )
-            .child(self.render_searches(settings.recent_searches, appearance.len() + general.len(), cx))
+            .child(self.render_searches(settings.recent_searches, appearance.len() + 1 + general.len(), cx))
             .child(self.devices.clone())
             .when(linked, |el| el.child(self.render_unlink(cx)));
         let shortcuts = div()

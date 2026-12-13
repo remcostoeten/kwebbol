@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Context, EventEmitter, SharedString};
+use gpui_kit::{Context, EventEmitter, SharedString, Task};
 use rusqlite::Connection;
 
 mod chat_menu;
@@ -22,6 +22,7 @@ use crate::model::{
 };
 use crate::mute::MuteFor;
 use crate::settings::{self, Settings};
+use crate::tray::{CallState, ConnectionState, MAX_UNREAD_ITEMS, NotificationSnooze, Snapshot, UnreadChat};
 use crate::wa::{self, Bridge, Command, Inbound, QuoteTarget};
 
 mod marked;
@@ -32,6 +33,7 @@ pub struct Notice {
     pub chat: ChatId,
     pub title: String,
     pub body: String,
+    pub avatar: Option<String>,
 }
 
 pub enum StoreEvent {
@@ -202,6 +204,7 @@ pub struct Store {
     pins: HashMap<ChatId, Vec<Pin>>,
     pin_generations: HashMap<ChatId, u64>,
     menu: chat_menu::MenuState,
+    snooze_wake: Option<Task<()>>,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -285,7 +288,9 @@ impl Store {
             pins: HashMap::new(),
             pin_generations: HashMap::new(),
             menu: Default::default(),
+            snooze_wake: None,
         };
+        store.schedule_notification_snooze(cx);
         store.open_database(cx);
         store
     }
@@ -361,6 +366,7 @@ impl Store {
                 let swept = this.update(cx, |store, cx| {
                     store.drop_ended_pins(cx);
                     store.refresh_mutes(cx);
+                    store.refresh_notification_snooze(cx);
                     store.sweep_expired(cx);
                 });
                 if swept.is_err() {
@@ -532,7 +538,86 @@ impl Store {
         {
             self.error = Some(format!("Could not change what starts at login: {error}").into());
         }
+        self.schedule_notification_snooze(cx);
         self.changed(cx);
+    }
+
+    /**
+     * @name snooze_notifications
+     * @description Mutes notifications until the chosen time, or turns them off permanently.
+     *
+     * @example
+     * store.snooze_notifications(NotificationSnooze::Hour1, cx);
+     */
+    pub fn snooze_notifications(&mut self, choice: NotificationSnooze, cx: &mut Context<Self>) {
+        let now = chrono::Local::now().timestamp();
+        self.update_settings(
+            |settings| match choice {
+                NotificationSnooze::Off => {
+                    settings.notifications = false;
+                    settings.notifications_muted_until = None;
+                }
+                timed => {
+                    settings.notifications = true;
+                    settings.notifications_muted_until = timed.ends(now);
+                }
+            },
+            cx,
+        );
+    }
+
+    /**
+     * @name enable_notifications
+     * @description Turns notifications back on and clears any active timed mute.
+     *
+     * @example
+     * store.enable_notifications(cx);
+     */
+    pub fn enable_notifications(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(
+            |settings| {
+                settings.notifications = true;
+                settings.notifications_muted_until = None;
+            },
+            cx,
+        );
+    }
+
+    /**
+     * @name toggle_notifications
+     * @description Turns notifications off when active, or back on when muted or off.
+     *
+     * @example
+     * store.toggle_notifications(cx);
+     */
+    pub fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+        let now = chrono::Local::now().timestamp();
+        self.update_settings(|settings| settings.toggle_notifications(now), cx);
+    }
+
+    fn schedule_notification_snooze(&mut self, cx: &mut Context<Self>) {
+        let now = chrono::Local::now().timestamp();
+        let Some(until) = self.settings.snooze_until(now) else {
+            self.snooze_wake = None;
+            return;
+        };
+        let wait = Duration::from_secs((until - now).max(1) as u64);
+        self.snooze_wake = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |store, cx| store.refresh_notification_snooze(cx)).ok();
+        }));
+    }
+
+    pub(crate) fn refresh_notification_snooze(&mut self, cx: &mut Context<Self>) {
+        let now = chrono::Local::now().timestamp();
+        if self.settings.clear_expired_snooze(now) {
+            self.snooze_wake = None;
+            let settings = self.settings.clone();
+            self.write("Could not save settings", cx, move || {
+                settings::save_to(&settings::settings_path(), &settings).map_err(|error| error.to_string())
+            });
+            self.changed(cx);
+        }
     }
 
     fn write(
@@ -719,6 +804,10 @@ impl Store {
         match update {
             CallUpdate::Ringing { call_id, chat, video } => {
                 let title = self.chat_label(&chat);
+                let avatar = self
+                    .chat(&chat)
+                    .and_then(|chat| chat.avatar.as_ref())
+                    .map(|path| path.to_string());
                 let chat = ChatId::from(chat);
                 self.call = Some(Call {
                     chat: chat.clone(),
@@ -729,6 +818,7 @@ impl Store {
                     chat,
                     title: title.to_string(),
                     body: if video { "Incoming video call" } else { "Incoming voice call" }.to_string(),
+                    avatar,
                 }));
             }
             CallUpdate::Calling { chat } => {
@@ -845,6 +935,67 @@ impl Store {
 
     pub fn unread_chats(&self) -> usize {
         self.chats.iter().filter(|chat| chat.unread > 0 && !chat.archived).count()
+    }
+
+    /**
+     * @name tray_snapshot
+     * @description Builds the current system tray state from unmuted unread chats, call state, connection state, and notification settings.
+     *
+     * @example
+     * let snapshot = store.tray_snapshot();
+     */
+    pub fn tray_snapshot(&self) -> Snapshot {
+        let mut unread_list: Vec<&Chat> = self
+            .chats
+            .iter()
+            .filter(|chat| chat.unread > 0 && !chat.archived && !chat.muted)
+            .collect();
+        unread_list.sort_by(|a, b| b.last_at().cmp(&a.last_at()));
+        let unread = unread_list.len();
+        let unread_chats = unread_list
+            .into_iter()
+            .take(MAX_UNREAD_ITEMS)
+            .map(|chat| UnreadChat {
+                id: chat.id.to_string(),
+                name: chat.name.to_string(),
+                unread: chat.unread,
+                preview: chat.last().and_then(message_preview),
+            })
+            .collect();
+        let connection = if self.opening() {
+            ConnectionState::Connecting
+        } else if let Some(error) = &self.error {
+            ConnectionState::Error(error.to_string())
+        } else if !self.linked {
+            ConnectionState::NotLinked
+        } else if self.link == Link::Connecting {
+            ConnectionState::Connecting
+        } else if let Some(progress) = self.sync.running() {
+            ConnectionState::Syncing(progress)
+        } else {
+            ConnectionState::Online
+        };
+        let call = self.call.as_ref().map(|call| {
+            let name = self.chat_label(&call.chat).to_string();
+            match call.phase {
+                CallPhase::Ringing { video, .. } => CallState::Ringing { name, video },
+                _ => CallState::Active {
+                    name,
+                    muted: call.muted,
+                },
+            }
+        });
+        Snapshot {
+            unread,
+            unread_chats,
+            notifications: self.settings.notifications,
+            notifications_muted_until: self.settings.notifications_muted_until,
+            notification_previews: self.settings.notification_previews,
+            window_active: self.window_active,
+            linked: self.linked,
+            connection,
+            call,
+        }
     }
 
     pub fn group_chats(&self) -> usize {
@@ -2469,15 +2620,12 @@ impl Store {
                 } else {
                     chat.name.to_string()
                 };
-                let body = if message.text.is_empty() {
-                    message.media.summary().map(|s| s.to_string()).unwrap_or_default()
-                } else {
-                    plain(&message.text)
-                };
+                let body = message_preview(&message).unwrap_or_default();
                 notices.push(Notice {
                     chat: chat.id.clone(),
                     title,
                     body,
+                    avatar: chat.avatar.as_ref().map(|path| path.to_string()),
                 });
             }
             chat.preview = Some(message.clone());
@@ -2719,3 +2867,16 @@ fn quoted(chat: &Chat, reply: Option<MessageId>) -> (Option<QuoteTarget>, Option
     };
     (Some(target), Some(shown))
 }
+
+fn message_preview(message: &Message) -> Option<String> {
+    if message.revoked {
+        return Some("Message deleted".to_string());
+    }
+    let text = if message.text.is_empty() {
+        message.media.summary().map(|summary| summary.to_string()).unwrap_or_default()
+    } else {
+        plain(&message.text)
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
