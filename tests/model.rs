@@ -47,6 +47,7 @@ fn message(text: &str, media: Media) -> Message {
         revoked: false,
         reactions: Vec::new(),
         mentions: Vec::new(),
+        starred: false,
     }
 }
 

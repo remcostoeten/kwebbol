@@ -7,16 +7,24 @@ use std::time::{Duration, Instant};
 use gpui_kit::{Context, EventEmitter, SharedString};
 use rusqlite::Connection;
 
+mod chat_menu;
+
+pub use chat_menu::Report;
+
 use crate::db::{self, StoredMessage, StoredSearch};
 use crate::call::CallUpdate;
 use crate::formatting::plain;
+use crate::marked::Pin;
 use crate::mentions::wire_text;
 use crate::model::{
-    Attachment, Call, CallPhase, Chat, ChatId, Delivery, FileInfo, Filter, HistorySync, Media, Member, Mention,
+    Attachment, Call, CallPhase, Chat, ChatId, Delivery, FileInfo, Filter, HistorySync, LinkPreview, Media, Member, Mention,
     Message, MessageId, Quote, Reaction, Sender, StatusPost, Transfer, VoiceNote, WireId, local_time, now,
 };
+use crate::mute::MuteFor;
 use crate::settings::{self, Settings};
 use crate::wa::{self, Bridge, Command, Inbound, QuoteTarget};
+
+mod marked;
 
 const NOTIFY_WITHIN_SECONDS: i64 = 120;
 
@@ -61,6 +69,7 @@ struct Opened {
     linked: bool,
     me: String,
     thread: Option<(ChatId, Vec<Message>)>,
+    pins: Vec<Pin>,
 }
 
 type Opening = async_channel::Receiver<Result<Opened, String>>;
@@ -105,10 +114,17 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
         let messages = db::load_thread(&db, &id, db::FIRST_PAGE).map_err(|error| error.to_string())?;
         Ok::<_, String>((id, messages))
     });
+    let thread = thread.transpose()?;
+    let pins = match &thread {
+        Some((id, _)) => crate::marked::load_pins(&db, id, chrono::Local::now().timestamp())
+            .map_err(|error| error.to_string())?,
+        None => Vec::new(),
+    };
     Ok(Opened {
         linked: db::is_linked(&db),
         me: db::meta(&db, "me_jid").unwrap_or_default(),
-        thread: thread.transpose()?,
+        thread,
+        pins,
         searches: db::load_searches(&db).map_err(|error| error.to_string())?,
         db,
         chats,
@@ -183,6 +199,9 @@ pub struct Store {
     window_active: bool,
     read_held: bool,
     pending_receipts: HashMap<ChatId, usize>,
+    pins: HashMap<ChatId, Vec<Pin>>,
+    pin_generations: HashMap<ChatId, u64>,
+    menu: chat_menu::MenuState,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -263,6 +282,9 @@ impl Store {
             window_active: true,
             read_held: false,
             pending_receipts: HashMap::new(),
+            pins: HashMap::new(),
+            pin_generations: HashMap::new(),
+            menu: Default::default(),
         };
         store.open_database(cx);
         store
@@ -311,6 +333,7 @@ impl Store {
                         chat.messages = messages;
                         chat.loaded = true;
                     }
+                    self.pins.insert(id.clone(), opened.pins);
                     self.current = Some(id);
                 }
                 self.thread_revision = self.thread_revision.wrapping_add(1);
@@ -335,7 +358,12 @@ impl Store {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(EXPIRY_CHECK).await;
-                if this.update(cx, |store, cx| store.sweep_expired(cx)).is_err() {
+                let swept = this.update(cx, |store, cx| {
+                    store.drop_ended_pins(cx);
+                    store.refresh_mutes(cx);
+                    store.sweep_expired(cx);
+                });
+                if swept.is_err() {
                     break;
                 }
             }
@@ -869,6 +897,7 @@ impl Store {
         let path = self.db_path.clone();
         let generation = self.next_thread_generation(&id);
         self.loading_threads.insert(id.clone().into());
+        self.load_pins(&id, cx);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1040,6 +1069,7 @@ impl Store {
             .iter()
             .filter_map(|message| message.wire_id.as_ref().map(ToString::to_string))
             .collect();
+        self.load_pins(id, cx);
         if wire_ids.is_empty() {
             return;
         }
@@ -1456,6 +1486,7 @@ impl Store {
                 messages: Vec::new(),
                 loaded: true,
                 timer: 0,
+                muted_until: None,
             });
             self.index_chats();
         }
@@ -1585,6 +1616,7 @@ impl Store {
         };
         found.text = text.clone();
         found.edited = true;
+        found.link.take_if(|link| !text.contains(&*link.domain));
         self.bridge.send(Command::Edit {
             chat: chat_id.to_string(),
             wire_id: wire_id.to_string(),
@@ -1610,10 +1642,12 @@ impl Store {
         found.text = SharedString::default();
         found.media = Media::None;
         found.attachment = None;
+        found.link = None;
         self.bridge.send(Command::Revoke {
             chat: chat_id.to_string(),
             wire_id: wire_id.to_string(),
         });
+        self.forget_pin(&chat_id, &wire_id);
         self.changed(cx);
     }
 
@@ -1727,20 +1761,8 @@ impl Store {
     }
 
     pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.current.clone() else {
-            return;
-        };
-        let mut muted = false;
-        if let Some(chat) = self.chat_mut(&id) {
-            chat.muted = !chat.muted;
-            muted = chat.muted;
-        }
-        self.persist_flags(&id, cx);
-        self.bridge.send(Command::Mute {
-            chat: id.to_string(),
-            muted,
-        });
-        self.changed(cx);
+        let muted = self.current().is_some_and(|chat| chat.muted);
+        self.mute((!muted).then_some(MuteFor::Always), cx);
     }
 
     pub fn mark_unread(&mut self, cx: &mut Context<Self>) {
@@ -1760,6 +1782,7 @@ impl Store {
         text: SharedString,
         reply: Option<MessageId>,
         mentions: Vec<Member>,
+        link: Option<LinkPreview>,
         cx: &mut Context<Self>,
     ) -> bool {
         let text: SharedString = text.trim().to_string().into();
@@ -1788,7 +1811,7 @@ impl Store {
             sent_at: now(),
             text: text.clone(),
             media: Media::None,
-            link: None,
+            link: link.clone(),
             quote: local_quote,
             delivery: Delivery::Pending,
             attachment: None,
@@ -1802,6 +1825,7 @@ impl Store {
                     me: false,
                 })
                 .collect(),
+            starred: false,
         });
         self.thread_revision = self.thread_revision.wrapping_add(1);
         self.drafts.remove(&chat_id);
@@ -1811,6 +1835,7 @@ impl Store {
             local,
             quote: quote_target,
             mentions,
+            link,
         });
         self.changed(cx);
         true
@@ -1864,6 +1889,7 @@ impl Store {
             revoked: false,
             reactions: Vec::new(),
             mentions: Vec::new(),
+            starred: false,
         });
         self.thread_revision = self.thread_revision.wrapping_add(1);
         self.bridge.send(Command::SendFile {
@@ -1876,6 +1902,46 @@ impl Store {
         });
         self.changed(cx);
         true
+    }
+
+    /**
+     * @name send_card
+     * @description Sends a poll, contact or location and shows it in the chat at once.
+     *
+     * @example
+     * store.send_card(&chat, Media::Location { lat: 52.37, lng: 4.89 }, cx);
+     */
+    pub fn send_card(&mut self, chat_id: &ChatId, media: Media, cx: &mut Context<Self>) {
+        self.next_id += 1;
+        let local = self.next_id;
+        let Some(chat) = self.chat_mut(chat_id) else {
+            return;
+        };
+        chat.messages.push(Message {
+            id: local,
+            wire_id: None,
+            sender: Sender::Me,
+            sender_jid: None,
+            sent_at: now(),
+            text: SharedString::default(),
+            media: media.clone(),
+            link: None,
+            quote: None,
+            delivery: Delivery::Pending,
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            starred: false,
+        });
+        self.thread_revision = self.thread_revision.wrapping_add(1);
+        self.bridge.send(Command::SendCard {
+            chat: chat_id.to_string(),
+            media,
+            local,
+        });
+        self.changed(cx);
     }
 
     /**
@@ -1948,6 +2014,7 @@ impl Store {
                 revoked: false,
                 reactions: Vec::new(),
                 mentions: Vec::new(),
+                starred: false,
             });
             self.bridge.send(Command::Forward {
                 chat: target.to_string(),
@@ -1988,6 +2055,7 @@ impl Store {
                 local: message,
                 quote: None,
                 mentions: Vec::new(),
+                link: found.link.clone(),
             },
             (media, Some(path)) => Command::SendFile {
                 chat: chat_id.to_string(),
@@ -1998,6 +2066,11 @@ impl Store {
                 },
                 caption: found.text.to_string(),
                 quote: None,
+                local: message,
+            },
+            (media @ (Media::Poll(_) | Media::Contact { .. } | Media::Location { .. }), None) => Command::SendCard {
+                chat: chat_id.to_string(),
+                media: media.clone(),
                 local: message,
             },
             _ => return,
@@ -2134,7 +2207,8 @@ impl Store {
             | Inbound::Linked
             | Inbound::LoggedOut
             | Inbound::Messages(_)
-            | Inbound::Changed(_) => Touched::EVERYTHING,
+            | Inbound::Changed(_)
+            | Inbound::ChatMenu(_) => Touched::EVERYTHING,
         }
     }
 
@@ -2152,6 +2226,7 @@ impl Store {
             Inbound::Online => {
                 self.link = Link::Online;
                 self.bridge.send(Command::FetchAvatars);
+                self.refresh_people();
                 if let Some(id) = &self.current {
                     self.bridge.send(Command::Watch { chat: id.to_string() });
                 }
@@ -2186,6 +2261,8 @@ impl Store {
                 self.history_requested.clear();
                 self.history_exhausted.clear();
                 self.newer_exhausted.clear();
+                self.pins.clear();
+                self.menu = Default::default();
                 self.thread_revision = self.thread_revision.wrapping_add(1);
             }
             Inbound::Syncing(progress) => {
@@ -2301,8 +2378,14 @@ impl Store {
                             } else if let Some(text) = &change.text {
                                 message.edited = true;
                                 message.text = text.clone().into();
+                                message.link.take_if(|link| !text.contains(&*link.domain));
                             }
                         }
+                    }
+                    if change.revoked {
+                        self.forget_pin(&change.chat, &change.wire_id);
+                    } else if self.pins.contains_key(change.chat.as_str()) {
+                        self.load_pins(&change.chat, cx);
                     }
                 }
             }
@@ -2330,10 +2413,12 @@ impl Store {
                     self.finish(message, after, path, cx);
                 }
             }
+            Inbound::ChatMenu(answer) => self.apply_menu(answer),
         }
     }
 
     fn receive(&mut self, messages: Vec<StoredMessage>, cx: &mut Context<Self>) {
+        self.end_mutes();
         let current = self.current.clone();
         let mut read_now = Vec::new();
         let mut notices = Vec::new();

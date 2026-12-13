@@ -20,9 +20,17 @@ use whatsapp_rust::{StatusPrivacySetting, StatusSendOptions};
 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 use whatsapp_rust::wacore_binary::JidExt;
 
+mod marked;
+mod chat_menu;
+
+pub use chat_menu::{MenuAnswer, MenuRequest};
+
 use crate::call::{CallUpdate, Calls};
+use crate::cards::{card_message, selectable};
 use crate::db::{self, ChatPatch, MediaKeys, NameRank, StoredMessage};
+use crate::marked::{PinChange, PinFor, note_pin, note_star, pins_in_history, read_pin, save_pin, set_star};
 use crate::mentions::{show_names, user_of, wire_text};
+use crate::mute::{is_muted, mute_end};
 use crate::model::{
     Attachment, Delivery, FileInfo, LinkPreview, Media, Member, Mention, Message, MessageId, PollInfo, PollOption,
     Quote, Sender, Transfer, VoiceNote, local_time, phone_label, thumbnail,
@@ -73,6 +81,7 @@ pub enum Command {
         local: MessageId,
         quote: Option<QuoteTarget>,
         mentions: Vec<Member>,
+        link: Option<LinkPreview>,
     },
     FetchMembers {
         chat: String,
@@ -139,6 +148,7 @@ pub enum Command {
     Mute {
         chat: String,
         muted: bool,
+        until: Option<i64>,
     },
     StartCall {
         chat: String,
@@ -156,6 +166,22 @@ pub enum Command {
     SendStatus {
         text: String,
         recipients: Vec<String>,
+    },
+    Star {
+        chat: String,
+        wire_id: String,
+        starred: bool,
+    },
+    PinMessage {
+        chat: String,
+        wire_id: String,
+        pinned_for: Option<PinFor>,
+    },
+    ChatMenu(MenuRequest),
+    SendCard {
+        chat: String,
+        media: Media,
+        local: MessageId,
     },
 }
 
@@ -214,6 +240,7 @@ pub enum Inbound {
     Error(String),
     Call(CallUpdate),
     StatusPosted(Result<usize, String>),
+    ChatMenu(MenuAnswer),
 }
 
 #[derive(Clone)]
@@ -404,12 +431,15 @@ async fn serve_commands(
     let downloads = Arc::new(tokio::sync::Semaphore::new(3));
     while let Ok(command) = commands.recv().await {
         match command {
-            Command::Send { chat, text, local, quote, mentions } => {
+            Command::Send { chat, text, local, quote, mentions, link } => {
                 let sent_at = chrono::Local::now().timestamp();
                 let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
                 let local_quote = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
                 let (wire, mentioned) = wire_text(&text, &mentions);
                 let mut outgoing_message = reply_message(&wire, quote.as_ref(), &me, mentioned.clone());
+                if let Some(link) = &link {
+                    add_link_preview(&mut outgoing_message, &wire, link);
+                }
                 with_chat_timer(&state, &chat, &mut outgoing_message);
                 let result = match chat.parse::<Jid>() {
                     Ok(jid) => client
@@ -423,6 +453,7 @@ async fn serve_commands(
                 if let Some(id) = &wire_id {
                     let mut message = outgoing(id, sent_at, text.into(), Media::None, None);
                     message.quote = local_quote;
+                    message.link = link;
                     message.mentions = mentions
                         .iter()
                         .filter(|member| mentioned.contains(&member.jid.to_string()))
@@ -553,13 +584,13 @@ async fn serve_commands(
                     }
                 }
             }
-            Command::Mute { chat, muted } => {
+            Command::Mute { chat, muted, until } => {
                 if let Ok(jid) = chat.parse::<Jid>() {
                     let actions = client.chat_actions();
-                    let done = if muted {
-                        actions.mute_chat(&jid).await
-                    } else {
-                        actions.unmute_chat(&jid).await
+                    let done = match until {
+                        Some(end) if muted => actions.mute_chat_until(&jid, end * 1_000).await,
+                        _ if muted => actions.mute_chat(&jid).await,
+                        _ => actions.unmute_chat(&jid).await,
                     };
                     if let Err(error) = done {
                         report(&inbound, format!("Could not change mute on your other devices: {error}")).await;
@@ -703,6 +734,27 @@ async fn serve_commands(
             Command::SendStatus { text, recipients } => {
                 let posted = post_status(&client, &text, &recipients).await;
                 inbound.send(Inbound::StatusPosted(posted)).await.ok();
+            }
+            Command::Star { chat, wire_id, starred } => {
+                if let Err(error) = marked::star(&client, &state, &chat, &wire_id, starred).await {
+                    report(&inbound, format!("Could not change the star: {error}")).await;
+                }
+                inbound.send(Inbound::Thread(chat)).await.ok();
+            }
+            Command::PinMessage { chat, wire_id, pinned_for } => {
+                if let Err(error) = marked::pin(&client, &state, &chat, &wire_id, pinned_for).await {
+                    report(&inbound, format!("Could not change the pinned message: {error}")).await;
+                }
+                inbound.send(Inbound::Thread(chat)).await.ok();
+            }
+            Command::ChatMenu(request) => chat_menu::run(request, &client, &state, &inbound).await,
+            Command::SendCard { chat, media, local } => {
+                let sent_at = chrono::Local::now().timestamp();
+                let wire_id = send_card(&client, &state, &inbound, &chat, media, sent_at).await;
+                inbound
+                    .send(Inbound::SendResult { chat, local, wire_id, sent_at })
+                    .await
+                    .ok();
             }
         }
     }
@@ -982,6 +1034,7 @@ fn outgoing(
         revoked: false,
         reactions: Vec::new(),
         mentions: Vec::new(),
+        starred: false,
     }
 }
 
@@ -1432,6 +1485,7 @@ fn touch_chat(db: &Connection, chat: &str, ts: i64) -> rusqlite::Result<()> {
             unread: None,
             last_ts: Some(ts),
             archived: None,
+            muted_until: None,
         },
     )
 }
@@ -1623,7 +1677,8 @@ async fn handle(
             inbound.send(Inbound::Reload).await.ok();
         }
         Event::MuteUpdate(update) => {
-            patch_flags(&state, &update.jid, None, update.action.muted, None);
+            let until = update.action.mute_end_timestamp.and_then(mute_end);
+            patch_flags(&state, &update.jid, None, update.action.muted.map(|muted| (muted, until)), None);
             inbound.send(Inbound::Reload).await.ok();
         }
         Event::MarkChatAsReadUpdate(update) => {
@@ -1659,6 +1714,13 @@ async fn handle(
                 Err(error) => eprintln!("could not save a view once message: {error}"),
             }
         }
+        Event::StarUpdate(update) => {
+            if let Ok(state) = state.lock() {
+                let chat = normalize(&state.aliases, &update.chat_jid);
+                set_star(&state.db, &chat, &update.message_id, update.action.starred.unwrap_or(false)).ok();
+            }
+            inbound.send(Inbound::Reload).await.ok();
+        }
         _ => {}
     }
 }
@@ -1686,6 +1748,7 @@ fn view_once_placeholder(state: &mut State, info: &MessageInfo) -> rusqlite::Res
             unread: None,
             last_ts: Some(ts),
             archived: None,
+            muted_until: None,
         },
     )?;
     if !source.is_from_me {
@@ -1720,13 +1783,20 @@ fn view_once_placeholder(state: &mut State, info: &MessageInfo) -> rusqlite::Res
             revoked: false,
             reactions: Vec::new(),
             mentions: Vec::new(),
+            starred: false,
         },
     };
     db::save_messages(&mut state.db, std::slice::from_ref(&stored))?;
     Ok(Some(stored))
 }
 
-fn patch_flags(state: &Shared, jid: &Jid, pinned: Option<bool>, muted: Option<bool>, unread: Option<u32>) {
+fn patch_flags(
+    state: &Shared,
+    jid: &Jid,
+    pinned: Option<bool>,
+    muted: Option<(bool, Option<i64>)>,
+    unread: Option<u32>,
+) {
     let Ok(state) = state.lock() else {
         return;
     };
@@ -1738,10 +1808,11 @@ fn patch_flags(state: &Shared, jid: &Jid, pinned: Option<bool>, muted: Option<bo
             jid: chat,
             name: None,
             pinned,
-            muted,
+            muted: muted.map(|(muted, _)| muted),
             unread,
             last_ts: None,
             archived: None,
+            muted_until: muted.and_then(|(_, until)| until),
         },
     )
     .ok();
@@ -1769,6 +1840,7 @@ async fn name_group(client: &Arc<Client>, state: &Shared, group: &str) {
                 unread: None,
                 last_ts: None,
                 archived: None,
+                muted_until: None,
             },
         )
         .ok();
@@ -1795,6 +1867,7 @@ fn remember_alias(state: &mut State, a: &Jid, b: &Jid) -> rusqlite::Result<()> {
     let pn = pn.to_non_ad().to_string();
     if state.aliases.get(&lid) != Some(&pn) {
         db::save_alias(&state.db, &lid, &pn)?;
+        crate::marked::follow_alias(&state.db, &lid, &pn)?;
         state.aliases.insert(lid, pn);
     }
     Ok(())
@@ -1864,6 +1937,12 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 continue;
             }
             Parsed::Skip => continue,
+            Parsed::Pin { target, seconds } => {
+                let at = info.timestamp.as_secs();
+                save_pin(&state.db, &chat, &PinChange::new(target, at, seconds))?;
+                live.threads.push(chat);
+                continue;
+            }
         };
         let sender_jid = normalize(&state.aliases, &source.sender);
         let group = source.is_group;
@@ -1896,6 +1975,7 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 unread: None,
                 last_ts: Some(ts),
                 archived: None,
+                muted_until: None,
             },
         )?;
         if !source.is_from_me {
@@ -1960,6 +2040,7 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 revoked: false,
                 reactions: Vec::new(),
                 mentions,
+                starred: false,
             },
         });
     }
@@ -2085,9 +2166,9 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
             .clone()
             .or_else(|| conversation.display_name.clone())
             .filter(|n| !n.is_empty());
-        let muted = conversation
-            .mute_end_time
-            .map(|end| end as i64 > now || end == u64::MAX);
+        let mute = conversation.mute_end_time.map(|end| (end != 0, mute_end(end as i64)));
+        let muted = mute.map(|(muted, until)| is_muted(muted, until, now));
+        let muted_until = mute.and_then(|(_, until)| until);
         let mut stored = Vec::new();
         let mut later = Vec::new();
         let mut last_ts = conversation.conversation_timestamp.map(|t| t as i64);
@@ -2095,6 +2176,12 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
             let Some(info) = item.message.as_option() else {
                 continue;
             };
+            for change in pins_in_history(info) {
+                keep(note_pin(&state.db, &chat, &change));
+            }
+            if let (Some(true), Some(id)) = (info.starred, &info.key.id) {
+                keep(note_star(&state.db, &chat, id));
+            }
             let Some(message) = info.message.as_option() else {
                 continue;
             };
@@ -2205,6 +2292,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                     revoked: false,
                     reactions: Vec::new(),
                     mentions,
+                    starred: false,
                 },
             });
         }
@@ -2219,6 +2307,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                 unread: conversation.unread_count,
                 last_ts,
                 archived: conversation.archived,
+                muted_until,
             },
         ));
         if let Some(seconds) = conversation.ephemeral_expiration {
@@ -2289,6 +2378,7 @@ enum Parsed {
     Revoke { target: String },
     Timer { seconds: u32 },
     Skip,
+    Pin { target: String, seconds: u32 },
 }
 
 fn vcard_number(vcard: &str) -> String {
@@ -2388,6 +2478,9 @@ fn parse(message: &wa::Message) -> Parsed {
             (Some(poll_id), Some(payload), Some(iv)) => Parsed::PollVote { poll_id, payload, iv },
             _ => Parsed::Skip,
         };
+    }
+    if let Some((target, seconds)) = read_pin(message, None) {
+        return Parsed::Pin { target, seconds };
     }
     let secret = message
         .message_context_info
@@ -2527,6 +2620,7 @@ fn parse(message: &wa::Message) -> Parsed {
                 title: title.into(),
                 description: extended.description.clone().unwrap_or_default().into(),
                 domain: domain.into(),
+                thumb: None,
             });
         }
         if let Some(context) = extended.context_info.as_option()
@@ -2563,4 +2657,61 @@ fn parse(message: &wa::Message) -> Parsed {
         height,
         timer: base.get_ephemeral_expiration().unwrap_or(0),
     })
+}
+
+async fn send_card(
+    client: &Arc<Client>,
+    state: &Shared,
+    inbound: &ChannelSender<Inbound>,
+    chat: &str,
+    media: Media,
+    sent_at: i64,
+) -> Option<String> {
+    let jid = chat.parse::<Jid>().ok()?;
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret)
+        .map_err(|error| eprintln!("could not create a message key: {error}"))
+        .ok()?;
+    let mut message = card_message(&media, &secret)?;
+    with_chat_timer(state, chat, &mut message);
+    let sent = client
+        .send_message(jid, message)
+        .await
+        .map_err(|error| eprintln!("send failed: {error}"))
+        .ok()?;
+    let id = sent.message_id.to_string();
+    let saved = save_own_poll(state, chat, &id, &media, &secret)
+        .and_then(|()| record_sent(state, chat, outgoing(&id, sent_at, SharedString::default(), media, None), None, None, sent_at));
+    if let Err(error) = saved {
+        report(inbound, format!("Message sent but could not be saved locally: {error}")).await;
+    }
+    Some(id)
+}
+
+fn save_own_poll(state: &Shared, chat: &str, id: &str, media: &Media, secret: &[u8; 32]) -> Result<(), String> {
+    let Media::Poll(poll) = media else {
+        return Ok(());
+    };
+    let creator = state.lock().map(|state| state.me.clone()).unwrap_or_default();
+    let stored = db::StoredPoll {
+        question: poll.question.to_string(),
+        options: poll.options.iter().map(|option| option.name.to_string()).collect(),
+        selectable: selectable(poll),
+        secret: Some(secret.to_vec()),
+        creator,
+    };
+    store_locally(state, |db| db::save_poll(db, chat, id, &stored))
+}
+
+fn add_link_preview(message: &mut wa::Message, text: &str, link: &LinkPreview) {
+    let Some(address) = crate::link_preview::first_link(text) else {
+        return;
+    };
+    message.conversation = None;
+    let extended = message.extended_text_message.get_or_insert_default();
+    extended.text = Some(text.to_string());
+    extended.matched_text = Some(address.to_string());
+    extended.title = Some(link.title.to_string());
+    extended.description = (!link.description.is_empty()).then(|| link.description.to_string());
+    extended.jpeg_thumbnail = link.thumb.as_ref().map(|thumb| thumb.bytes.clone());
 }

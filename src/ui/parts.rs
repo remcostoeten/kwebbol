@@ -139,7 +139,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, size: f32, pressed: boo
         "close" => "Close",
         "search" => "Search this chat",
         "more" => "More options",
-        "plus" => "Attach a file",
+        "plus" => "Attach a file, poll, contact or location",
         "emoji" => "Choose an emoji",
         "send" => "Send message",
         "mic" => "Record a voice note",

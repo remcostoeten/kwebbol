@@ -73,11 +73,12 @@ const FILES: [(&str, &str); 6] = [
     ("Picture", "jpg"),
     ("Music", "mp3"),
 ];
-const STATES: [(&str, &str); 4] = [
+const STATES: [(&str, &str); 5] = [
     ("Edited", "edited"),
     ("Deleted", "deleted"),
     ("Without an answer", "unanswered"),
     ("Failed to send", "failed"),
+    ("Starred", "starred"),
 ];
 const PERIODS: [(&str, &str); 8] = [
     ("Today", "today"),

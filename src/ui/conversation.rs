@@ -17,6 +17,10 @@ use gpui_kit::*;
 use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 
+mod chat_menu;
+
+use chat_menu::ChatMenu;
+
 use crate::emoji::{self, Emoji};
 use crate::files::{PendingFile, can_paste};
 use crate::formatting::{self, Formatted, Mark};
@@ -35,7 +39,9 @@ use crate::store::{AfterDownload, FileDetails, Store};
 use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustration};
 
 use crate::ui::app::{NewChat, Search};
+use crate::ui::attach::{AttachChoice, AttachEvent, AttachMenu};
 use crate::ui::emoji::{EMOJI_FONT, EmojiPicker, PickerEvent};
+use crate::ui::link_preview::{LinkPreviewBar, LinkPreviewRemoved};
 use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, tick};
 use crate::ui::player::VideoPlayer;
 use crate::ui::recorder::{Recorder, RecorderEvent};
@@ -71,9 +77,13 @@ const BUBBLE_BAR_GROWTH: f32 = 20.;
 const LIGHTBOX_INK: u32 = 0xf2f2f2;
 const LIGHTBOX_QUIET: u32 = 0xb4b4b4;
 
+mod marked;
+
 type OpenRecorder = (Entity<Recorder>, Subscription);
 
 pub struct ForwardMessage(pub MessageId);
+
+pub struct OpenCard(pub AttachChoice);
 
 struct Completion {
     range: Range<usize>,
@@ -117,6 +127,7 @@ impl Playing {
 enum Menu {
     More,
     Emoji,
+    Attach,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -208,7 +219,12 @@ pub struct Conversation {
     link_choice: Option<(MessageId, usize)>,
     typing_since: Option<Instant>,
     typing_idle: Option<Task<()>>,
+    link_preview: Entity<LinkPreviewBar>,
     _subscriptions: Vec<Subscription>,
+    pin_menu: Option<MessageId>,
+    pin_focus: FocusHandle,
+    chat_menu: ChatMenu,
+    attach_menu: Entity<AttachMenu>,
 }
 
 enum Compose {
@@ -224,6 +240,8 @@ enum Compose {
 
 impl EventEmitter<ForwardMessage> for Conversation {}
 
+impl EventEmitter<OpenCard> for Conversation {}
+
 impl Conversation {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let chat_id = store.read(cx).current_id().cloned();
@@ -237,6 +255,8 @@ impl Conversation {
                 .placeholder(placeholder)
         });
         let find = cx.new(|cx| InputState::new(window, cx).placeholder("Search in this chat"));
+        let attach_menu = cx.new(AttachMenu::new);
+        let link_preview = cx.new(|_| LinkPreviewBar::default());
         let subscriptions = vec![
             cx.observe_in(&store, window, |this, store, window, cx| {
                 this.follow_store(window, cx);
@@ -262,6 +282,7 @@ impl Conversation {
                     InputEvent::Change => {
                         this.on_edit(window, cx);
                         this.on_typing(cx);
+                        this.follow_link(cx);
                         this.redraw_composer(cx);
                     }
                     InputEvent::Blur => {
@@ -284,6 +305,17 @@ impl Conversation {
                     this.step_match(if *shift { 1 } else { -1 }, cx)
                 }
                 _ => {}
+            }),
+            cx.subscribe_in(&attach_menu, window, |this, _, event: &AttachEvent, window, cx| {
+                this.close_attach(window, cx);
+                match event {
+                    AttachEvent::Picked(AttachChoice::File) => this.pick_file(window, cx),
+                    AttachEvent::Picked(choice) => cx.emit(OpenCard(*choice)),
+                    AttachEvent::Closed => {}
+                }
+            }),
+            cx.subscribe_in(&link_preview, window, |this, _, _: &LinkPreviewRemoved, window, cx| {
+                this.focus_composer(window, cx)
             }),
         ];
         let this = cx.entity();
@@ -339,7 +371,12 @@ impl Conversation {
             link_choice: None,
             typing_since: None,
             typing_idle: None,
+            link_preview,
             _subscriptions: subscriptions,
+            pin_menu: None,
+            pin_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            chat_menu: ChatMenu::new(cx),
+            attach_menu,
         };
         let weak = cx.entity().downgrade();
         conversation.list.set_scroll_handler(move |event, _, cx| {
@@ -408,7 +445,9 @@ impl Conversation {
             .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
         self.close_find(window, cx);
         self.compose = None;
+        self.follow_link(cx);
         self.confirm_delete = None;
+        self.pin_menu = None;
         self.copied = None;
         self.hovered = None;
         self.focused_message = None;
@@ -711,7 +750,30 @@ impl Conversation {
         .detach();
     }
 
+    fn toggle_attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_menu(Menu::Attach, cx);
+        if self.menu == Some(Menu::Attach) {
+            self.attach_menu.update(cx, |menu, cx| menu.focus_first(window, cx));
+        }
+    }
+
+    pub fn close_attach(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.menu != Some(Menu::Attach) {
+            return false;
+        }
+        if self.attach_menu.read(cx).has_focus(window, cx) {
+            self.focus_composer(window, cx);
+        }
+        self.close_menu(cx)
+    }
+
+    pub fn show_newest(&self, cx: &mut Context<Self>) {
+        self.list.scroll_to_end();
+        self.redraw_thread(cx);
+    }
+
     pub fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_attach(window, cx);
         let Some(chat) = self.chat_id.clone() else {
             return;
         };
@@ -795,6 +857,7 @@ impl Conversation {
                         Err(problem) => this.store.update(cx, |store, cx| store.report_error(problem, cx)),
                     }
                 }
+                this.follow_link(cx);
                 if this.chat_id.as_ref() == Some(&chat) {
                     this.focus_composer(window, cx);
                 }
@@ -819,6 +882,7 @@ impl Conversation {
         {
             files.remove(ix).discard();
         }
+        self.follow_link(cx);
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -1046,6 +1110,20 @@ impl Conversation {
         self.mentioned.clear();
         self.composer
             .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.follow_link(cx);
+    }
+
+    pub fn follow_link(&mut self, cx: &mut Context<Self>) {
+        let wanted = !self.is_editing()
+            && self.pending_files().is_empty()
+            && self.store.read(cx).settings().link_previews;
+        let text = if wanted { self.composer.read(cx).value() } else { SharedString::default() };
+        let chat = self.chat_id.clone();
+        self.link_preview.update(cx, |preview, cx| preview.follow(chat, &text, cx));
+    }
+
+    pub fn remove_link_preview(&mut self, cx: &mut Context<Self>) -> bool {
+        self.recorder.is_none() && self.link_preview.update(cx, |preview, cx| preview.remove(cx))
     }
 
     fn on_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1214,7 +1292,8 @@ impl Conversation {
         };
         let sent = if files.is_empty() {
             let mentions = std::mem::take(&mut self.mentioned);
-            self.store.update(cx, |store, cx| store.send(text, reply, mentions, cx))
+            let link = self.link_preview.update(cx, |preview, _| preview.take(&text));
+            self.store.update(cx, |store, cx| store.send(text, reply, mentions, link, cx))
         } else {
             self.send_files(files, text, reply, cx);
             true
@@ -1523,6 +1602,7 @@ impl Conversation {
             .line_height(text_px(16.))
             .text_color(themed_rgb(tertiary()))
             .when(message.edited, |el| el.child("Edited"))
+            .when(message.starred && !message.revoked, |el| el.child(icon("star-filled", 11., tertiary())))
             .child(message.sent_at.format("%H:%M").to_string())
             .when(out, |el| {
                 el.child(
@@ -1705,10 +1785,11 @@ impl Conversation {
             || self.hovered == Some(id)
             || self.focused_message == Some(id)
             || self.confirm_delete == Some(id)
-            || self.copied == Some(id);
+            || self.copied == Some(id)
+            || self.pin_menu == Some(id);
         let actions = has_actions.then(|| {
             if active {
-                self.hover_actions(&message, set, group.clone(), picker_open, cx).into_any_element()
+                self.hover_actions(&message, set, group.clone(), picker_open || self.pin_menu == Some(id), cx).into_any_element()
             } else {
                 div().flex_none().w(px(set.width())).h(px(ACTION_SIZE)).into_any_element()
             }
@@ -1771,7 +1852,11 @@ impl Conversation {
             .id(SharedString::from(format!("message-{id}")))
             .group(group)
             .role(Role::ListItem)
-            .aria_label(format!("{}: {summary}", message.sender.label()))
+            .aria_label(if message.starred && !message.revoked {
+                format!("{}: {summary}, starred", message.sender.label())
+            } else {
+                format!("{}: {summary}", message.sender.label())
+            })
             .when_some(focus, |el, focus| el.track_focus(&focus))
             .rounded(px(BUBBLE_TIGHT))
             .focus_visible(|style| style.bg(themed_rgb(ACTIVE)))
@@ -1800,6 +1885,7 @@ impl Conversation {
             )
             .children(reactions)
             .when(picker_open, |el| el.child(self.reaction_picker(id, cx)))
+            .when(self.pin_menu == Some(id), |el| el.child(self.pin_choices(id, cx)))
     }
 
     fn render_links(
@@ -1865,6 +1951,8 @@ impl Conversation {
         let ActionSet { sent, mine, copyable, forwardable, editable } = set;
         let copied = self.copied == Some(id);
         let confirming = self.confirm_delete == Some(id);
+        let starred = message.starred;
+        let on_top = message.wire_id.as_ref().is_some_and(|wire| self.store.read(cx).is_pinned(wire));
         let button = |name: &'static str, glyph: &'static str| {
             let label = match name {
                 "reply" => "Reply",
@@ -1873,6 +1961,10 @@ impl Conversation {
                 "copy" => "Copy text",
                 "forward" => "Forward",
                 "edit" => "Edit message",
+                "star" if starred => "Remove star",
+                "star" => "Star message",
+                "pin" if on_top => "Unpin message",
+                "pin" => "Pin message",
                 _ => "Delete message",
             };
             pressable(div().id(SharedString::from(format!("{name}-{id}"))), Role::Button, label)
@@ -1891,7 +1983,7 @@ impl Conversation {
             .flex()
             .flex_none()
             .gap(px(ACTION_GAP))
-            .when(!pinned && !confirming && !copied, |el| el.opacity(0.))
+            .when(!pinned && !confirming && !copied && self.focused_message != Some(id), |el| el.opacity(0.))
             .group_hover(group, |style| style.opacity(1.))
             .when(sent, |el| {
                 el.child(button("reply", "reply").on_click(cx.listener(move |this, _, window, cx| {
@@ -1912,6 +2004,14 @@ impl Conversation {
                 el.child(button("forward", "forward").on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(ForwardMessage(id));
                 })))
+            })
+            .when(sent, |el| {
+                el.child(button("star", if starred { "star-filled" } else { "star" }).on_click(cx.listener(
+                    move |this, _, _, cx| this.store.update(cx, |store, cx| store.toggle_star(id, cx)),
+                )))
+                .child(button("pin", if on_top { "unpin" } else { "pin" }).on_click(cx.listener(
+                    move |this, _, window, cx| this.change_pin(id, on_top, window, cx),
+                )))
             })
             .when(editable, |el| {
                 el.child(button("edit", "edit").on_click(cx.listener(move |this, _, window, cx| {
@@ -3027,52 +3127,49 @@ impl Conversation {
                     )
                     .child(
                         icon_button("more", "more", 18., self.menu == Some(Menu::More))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::More, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_chat_menu(window, cx))),
                     )
-                    .when(self.menu == Some(Menu::More), |el| el.child(self.more_menu(cx))),
+                    .when(self.menu == Some(Menu::More), |el| el.child(self.render_chat_menu(window, cx))),
             )
     }
 
-    fn more_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (pinned, muted, archived) = self
+    fn more_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let (pinned, archived) = self
             .store
             .read(cx)
             .current()
-            .map(|chat| (chat.pinned, chat.muted, chat.archived))
+            .map(|chat| (chat.pinned, chat.archived))
             .unwrap_or_default();
-        deferred(
-            menu_panel(cx)
-                .top(px(60.))
-                .right(px(16.))
-                .w(px(200.))
-                .child(menu_item("pin", "pin", if pinned { "Unpin chat" } else { "Pin chat" }).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.store.update(cx, |store, cx| store.toggle_pin(cx));
-                        this.close_menu(cx);
-                    }),
-                ))
+        let mute = self.mute_item(cx);
+        let timer = self.timer_item(cx);
+        let person = self.person_items(cx);
+        self.show_panel(
+            self.chat_menu_panel(window, cx)
                 .child(
-                    menu_item("mute", "mute", if muted { "Unmute" } else { "Mute notifications" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |store, cx| store.toggle_mute(cx));
-                            this.close_menu(cx);
+                    menu_item("pin", "pin", if pinned { "Unpin chat" } else { "Pin chat" })
+                        .track_focus(&self.chat_menu.first)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.store.update(cx, |store, cx| store.toggle_pin(cx));
+                            this.finish_chat_menu(window, cx);
                         })),
                 )
+                .child(mute)
                 .child(menu_item("unread", "dot", "Mark as unread").on_click(cx.listener(
-                    |this, _, _, cx| {
+                    |this, _, window, cx| {
                         this.store.update(cx, |store, cx| store.mark_unread(cx));
-                        this.close_menu(cx);
+                        this.finish_chat_menu(window, cx);
                     },
                 )))
                 .child(
                     menu_item("archive", "archive", if archived { "Unarchive chat" } else { "Archive chat" })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.store.update(cx, |store, cx| store.toggle_archive(cx));
-                            this.close_menu(cx);
+                            this.finish_chat_menu(window, cx);
                         })),
-                ),
+                )
+                .child(timer)
+                .children(person),
         )
-        .with_priority(1)
     }
 
     fn render_find(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3178,8 +3275,10 @@ impl Conversation {
         div().flex_none().pb(px(12.)).child(
             column()
                 .relative()
+                .children(self.render_blocked(cx))
                 .children(self.render_compose_bar(cx))
                 .children(self.render_pending(cx))
+                .child(self.link_preview.clone())
                 .child(
                     div()
                         .relative()
@@ -3193,9 +3292,12 @@ impl Conversation {
                         .bg(themed_rgb(BAND))
                         .children(self.picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(1)))
                         .children(self.completion.as_ref().map(|completion| name_list(completion, cx)))
+                        .when(self.menu == Some(Menu::Attach), |el| {
+                            el.child(deferred(self.attach_menu.clone()).with_priority(1))
+                        })
                         .child(
-                            icon_button("attach", "plus", 19., false)
-                                .on_click(cx.listener(|this, _, window, cx| this.pick_file(window, cx))),
+                            icon_button("attach", "plus", 19., self.menu == Some(Menu::Attach))
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_attach(window, cx))),
                         )
                         .child(div().flex_1().min_w(px(0.)).child(field))
                         .child(
@@ -3292,6 +3394,7 @@ impl Render for Conversation {
                             }))
                             .child(self.render_header(window, cx))
                             .when(self.find_open, |el| el.child(self.render_find(cx)))
+                            .children(self.render_pin(cx))
                             .child(if empty_thread {
                                 div().flex_1().min_h(px(0.)).child(self.render_empty_thread(cx)).into_any_element()
                             } else {
@@ -3371,6 +3474,7 @@ impl ActionSet {
     fn width(self) -> f32 {
         let count = [self.sent, self.sent, self.copyable, self.forwardable, self.editable, self.mine]
             .into_iter()
+            .chain([self.sent; 2])
             .filter(|shown| *shown)
             .count() as f32;
         count * ACTION_SIZE + (count - 1.).max(0.) * ACTION_GAP
