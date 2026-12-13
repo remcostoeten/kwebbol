@@ -2623,6 +2623,9 @@ impl Conversation {
                     .into_any_element()
             }
             Media::Poll(poll) => self.render_poll(id, poll, nest, cx).into_any_element(),
+            Media::ViewOnce(label) => {
+                media_card("photo", label.clone(), "Open it on your phone to see it".into(), nest).into_any_element()
+            }
         }
     }
 

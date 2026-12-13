@@ -292,6 +292,43 @@ fn voice_notes_keep_their_waveform() {
 }
 
 #[test]
+fn view_once_messages_are_stored_without_keys_or_a_thumbnail() {
+    let mut database = TemporaryDatabase::new();
+    let message = db::StoredMessage {
+        chat: "chat@s.whatsapp.net".to_string(),
+        sender_name: String::new(),
+        message: Message {
+            id: 0,
+            wire_id: Some("view-once".into()),
+            sender: Sender::Me,
+            sender_jid: None,
+            sent_at: local_time(100),
+            text: String::new().into(),
+            media: Media::ViewOnce("View once photo".into()),
+            link: None,
+            quote: None,
+            delivery: Delivery::Sent,
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+        },
+        keys: None,
+        thumb: None,
+        expires: 0,
+    };
+    let connection = database.connection.as_mut().expect("database is open");
+    db::save_messages(connection, &[message]).expect("view once message is stored");
+    let loaded = db::load_thread(connection, "chat@s.whatsapp.net", db::THREAD_LIMIT).expect("thread loads");
+    let [loaded] = loaded.as_slice() else {
+        panic!("one message is loaded");
+    };
+    assert!(matches!(&loaded.media, Media::ViewOnce(label) if label.as_ref() == "View once photo"));
+    assert!(loaded.attachment.is_none());
+}
+
+#[test]
 fn reopening_keeps_rows_and_adds_columns_that_an_older_version_lacks() {
     let mut database = TemporaryDatabase::new();
     let path = database.root.join("kwebbol/messages.db");

@@ -13,6 +13,7 @@ use whatsapp_rust::wacore::media_retry::MediaRetryResult;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::call::CallAction;
+use whatsapp_rust::types::events::UnavailableType;
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::waproto::whatsapp::message::extended_text_message::FontType;
 use whatsapp_rust::{StatusPrivacySetting, StatusSendOptions};
@@ -1645,8 +1646,84 @@ async fn handle(
         },
         Event::MissedCall(call) => calls.stop_ringing(&call.call_id),
         Event::CallEndedElsewhere(call) => calls.stop_ringing(&call.call_id),
+        Event::UndecryptableMessage(missing) if missing.unavailable_type == UnavailableType::ViewOnce => {
+            let saved = match state.lock() {
+                Ok(mut state) => view_once_placeholder(&mut state, &missing.info).map_err(|error| error.to_string()),
+                Err(_) => Err("Local storage is unavailable".to_string()),
+            };
+            match saved {
+                Ok(Some(stored)) => {
+                    inbound.send(Inbound::Messages(vec![stored])).await.ok();
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("could not save a view once message: {error}"),
+            }
+        }
         _ => {}
     }
+}
+
+fn view_once_placeholder(state: &mut State, info: &MessageInfo) -> rusqlite::Result<Option<StoredMessage>> {
+    let source = &info.source;
+    if skip_chat(&source.chat) {
+        return Ok(None);
+    }
+    let chat = normalize(&state.aliases, &source.chat);
+    let sender_jid = normalize(&state.aliases, &source.sender);
+    let push_name = if source.is_from_me { String::new() } else { info.push_name.to_string() };
+    if !push_name.is_empty() {
+        db::save_name(&state.db, &sender_jid, &push_name, NameRank::PushName)?;
+    }
+    let ts = info.timestamp.as_secs();
+    db::save_chat(
+        &state.db,
+        &ChatPatch {
+            jid: chat.clone(),
+            name: None,
+            group: source.is_group,
+            pinned: None,
+            muted: None,
+            unread: None,
+            last_ts: Some(ts),
+            archived: None,
+        },
+    )?;
+    if !source.is_from_me {
+        db::add_unread(&state.db, &chat, 1)?;
+    }
+    let expires = db::expires_at(ts, db::chat_timer(&state.db, &chat));
+    let stored = StoredMessage {
+        chat,
+        sender_name: push_name.clone(),
+        keys: None,
+        thumb: None,
+        expires,
+        message: Message {
+            id: 0,
+            wire_id: Some(info.id.to_string().into()),
+            sender: if source.is_from_me {
+                Sender::Me
+            } else if push_name.is_empty() {
+                Sender::Contact(phone_label(&sender_jid).into())
+            } else {
+                Sender::Contact(push_name.into())
+            },
+            sender_jid: Some(sender_jid.into()),
+            sent_at: local_time(ts),
+            text: SharedString::default(),
+            media: Media::ViewOnce("View once message".into()),
+            link: None,
+            quote: None,
+            delivery: if source.is_from_me { Delivery::Sent } else { Delivery::Read },
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+        },
+    };
+    db::save_messages(&mut state.db, std::slice::from_ref(&stored))?;
+    Ok(Some(stored))
 }
 
 fn patch_flags(state: &Shared, jid: &Jid, pinned: Option<bool>, muted: Option<bool>, unread: Option<u32>) {
@@ -2261,6 +2338,15 @@ fn keys(
     })
 }
 
+fn view_once_label(media: &Media) -> &'static str {
+    match media {
+        Media::Photo => "View once photo",
+        Media::Video { .. } => "View once video",
+        Media::Voice(_) => "View once voice message",
+        _ => "View once message",
+    }
+}
+
 fn parse(message: &wa::Message) -> Parsed {
     let base = message.get_base_message();
     if let Some(protocol) = base.protocol_message.as_option() {
@@ -2314,7 +2400,7 @@ fn parse(message: &wa::Message) -> Parsed {
     let mut width = 0;
     let mut height = 0;
     let caption = |value: &Option<String>| value.clone().unwrap_or_default();
-    let media = if let Some(image) = base.image_message.as_option() {
+    let mut media = if let Some(image) = base.image_message.as_option() {
         if text.is_empty() {
             text = caption(&image.caption);
         }
@@ -2420,7 +2506,7 @@ fn parse(message: &wa::Message) -> Parsed {
     } else {
         Media::None
     };
-    if text.is_empty() && matches!(media, Media::None) {
+    if text.is_empty() && matches!(media, Media::None) && !message.is_view_once() {
         return Parsed::Skip;
     }
     let mut link = None;
@@ -2453,10 +2539,21 @@ fn parse(message: &wa::Message) -> Parsed {
             ));
         }
     }
+    if message.is_view_once() {
+        text.clear();
+        link = None;
+        content_keys = None;
+        thumb = None;
+        (width, height) = (0, 0);
+        media = Media::ViewOnce(view_once_label(&media).into());
+    }
     Parsed::Content(Content {
         poll,
         text,
-        mentions: message.context_info().map(|context| context.mentioned_jid.clone()).unwrap_or_default(),
+        mentions: match media {
+            Media::ViewOnce(_) => Vec::new(),
+            _ => message.context_info().map(|context| context.mentioned_jid.clone()).unwrap_or_default(),
+        },
         media,
         link,
         quote,

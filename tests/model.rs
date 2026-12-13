@@ -61,6 +61,7 @@ fn text_and_files_can_be_forwarded() {
 fn unsent_deleted_and_empty_messages_cannot_be_forwarded() {
     assert!(!message("", Media::None).can_forward());
     assert!(!message("", Media::Sticker).can_forward());
+    assert!(!message("", Media::ViewOnce("View once photo".into())).can_forward());
     let mut unsent = message("hello", Media::None);
     unsent.wire_id = None;
     assert!(!unsent.can_forward());
