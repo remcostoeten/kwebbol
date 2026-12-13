@@ -32,7 +32,7 @@ Use the main checkout only when it is clean and no other session works in it. Ot
 git worktree add -b feat/14-copy-message ../<folder> origin/master
 ```
 
-A worktree has no build cache. A build there compiles everything again, so leave compiling to CI.
+A worktree has no build cache. A build there compiles everything again, so share the one of the main checkout with `CARGO_TARGET_DIR`.
 
 Do not stack pull requests. Merging a stacked one puts the work in its parent branch and not in `master`, which has happened here. When a ticket needs unmerged work, finish and merge that first, or take another ticket.
 
@@ -74,13 +74,17 @@ The text is a few plain sentences: what changed for someone who uses the app, ch
 
 ## 6. Merge
 
-CI takes about ten minutes. Wait for it with the pull request watch tool of your environment, or run `gh pr checks <number> --watch` in the background. Do not poll in a loop.
+CI only runs for a release tag, to save build minutes. Run the tests here once, when the change is finished:
 
-- **CI fails:** read `gh run view <id> --log-failed`, fix the cause and push again. After three failed attempts on the same problem, do one local check to see all errors at once.
+```bash
+nice -n 19 cargo test --locked -j 6
+```
+
+- **A test fails:** fix the cause and run them again.
 - **A review bot comments:** fix what is right, and answer in one line what is not. A skipped or unpaid bot does not block.
 - **`master` moved:** rebase when there are conflicts, and read the conflicting change before resolving it.
 
-Merge only when `check-and-test` is green for the latest commit:
+Merge only when the tests pass for the latest commit:
 
 ```bash
 gh pr merge <number> --squash --delete-branch --match-head-commit "$(git rev-parse HEAD)"
