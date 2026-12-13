@@ -28,7 +28,7 @@ use crate::ui::status::{StatusClosed, StatusComposer};
 
 actions!(
     kwebbol,
-    [Quit, Hide, Search, Find, NextChat, PreviousChat, Attach, OpenEmoji, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
+    [Quit, Hide, Search, SaveSearch, Find, NextChat, PreviousChat, Attach, OpenEmoji, Voice, OpenSettings, ToggleMute, TogglePin, NewChat, ToggleArchive, OpenAbout, ZoomIn, ZoomOut, ZoomReset, ToggleSidebar]
 );
 
 const ZOOM_IN_KEYS: [&str; 3] = if cfg!(target_os = "macos") {
@@ -95,10 +95,11 @@ pub struct Messenger {
  * bind_shortcuts(&settings, cx);
  */
 pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
-    let actions: [(&str, Box<dyn gpui_kit::Action>); 19] = [
+    let actions: [(&str, Box<dyn gpui_kit::Action>); 20] = [
         ("quit", Box::new(Quit)),
         ("hide", Box::new(Hide)),
         ("search", Box::new(Search)),
+        ("save_search", Box::new(SaveSearch)),
         ("find", Box::new(Find)),
         ("next_chat", Box::new(NextChat)),
         ("previous_chat", Box::new(PreviousChat)),
@@ -437,6 +438,7 @@ impl Messenger {
                 self.conversation
                     .update(cx, |conversation, cx| conversation.show_message(wire_id.clone(), cx));
             }
+            SidebarEvent::StartChat(jid, name) => self.start_chat(jid.clone(), name.clone(), window, cx),
             SidebarEvent::KeepSearch => {
                 self.sidebar
                     .update(cx, |sidebar, cx| sidebar.restore_focus(window, cx));
@@ -711,7 +713,15 @@ impl Messenger {
         if in_list && key == "enter" {
             let keep = modifiers.secondary(cx);
             self.sidebar
-                .update(cx, |sidebar, cx| sidebar.open_cursor_or_first(keep, cx));
+                .update(cx, |sidebar, cx| sidebar.open_cursor_or_first(keep, window, cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        if in_list
+            && matches!(key, "backspace" | "delete")
+            && self.sidebar.update(cx, |sidebar, cx| sidebar.forget_cursor(cx))
+        {
             cx.stop_propagation();
             return;
         }
@@ -761,6 +771,8 @@ impl Messenger {
         if in_search || in_list {
             self.conversation
                 .update(cx, |c, cx| c.focus_composer(window, cx));
+        } else if self.conversation.read(cx).composer_focused(window, cx) {
+            self.sidebar.update(cx, |sidebar, cx| sidebar.focus_list(window, cx));
         }
     }
 
@@ -1112,6 +1124,9 @@ impl Render for Messenger {
             };
         }
         root.on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
+        .on_action(cx.listener(|this, _: &SaveSearch, window, cx| {
+            this.sidebar.update(cx, |sidebar, cx| sidebar.save_search(window, cx));
+        }))
         .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
             this.change_sidebar(|settings| settings.sidebar_collapsed = !settings.sidebar_collapsed, cx);
         }))

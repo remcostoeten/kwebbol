@@ -1,13 +1,13 @@
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::NaiveDate;
 use gpui_kit::SharedString;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, ErrorCode, InterruptHandle, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
 use std::collections::HashMap;
 
@@ -19,7 +19,8 @@ use crate::model::{
     Reaction, Sender, Transfer, VoiceNote, initials, local_time, phone_label, thumbnail, tint_for,
     unix_seconds,
 };
-use crate::search::{Query, Sort, fold};
+use crate::search::{Query, Sort, Sql, fold};
+use crate::search_index;
 
 const CONNECTION_SETUP: &str = "
 PRAGMA journal_mode = WAL;
@@ -74,9 +75,33 @@ CREATE TABLE IF NOT EXISTS poll_votes (
     chat TEXT NOT NULL, poll_id TEXT NOT NULL, voter TEXT NOT NULL, hashes BLOB NOT NULL,
     PRIMARY KEY (chat, poll_id, voter)
 );
+CREATE INDEX IF NOT EXISTS messages_by_date ON messages (ts);
+CREATE TABLE IF NOT EXISTS searches (
+    text TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', used INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS search_queue (message INTEGER PRIMARY KEY);
+CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5 (
+    text, content='', contentless_delete=1, tokenize='trigram case_sensitive 1'
+);
+CREATE TRIGGER IF NOT EXISTS search_added AFTER INSERT ON messages WHEN new.text <> '' BEGIN
+    INSERT OR IGNORE INTO search_queue (message) VALUES (new.rowid);
+END;
+CREATE TRIGGER IF NOT EXISTS search_changed AFTER UPDATE OF text, ts ON messages
+WHEN old.text <> new.text OR old.ts <> new.ts BEGIN
+    DELETE FROM message_search WHERE rowid = (old.ts << 30) | old.rowid;
+    DELETE FROM search_queue WHERE message = old.rowid;
+    INSERT INTO search_queue (message) SELECT new.rowid WHERE new.text <> '';
+END;
+CREATE TRIGGER IF NOT EXISTS search_removed AFTER DELETE ON messages BEGIN
+    DELETE FROM message_search WHERE rowid = (old.ts << 30) | old.rowid;
+    DELETE FROM search_queue WHERE message = old.rowid;
+END;
 ";
 
-const MIGRATIONS: [&str; 20] = [
+const NEARBY: usize = 3000;
+const SEARCH_ROW: &str = "(s.rowid & 1073741823)";
+
+const MIGRATIONS: [&str; 21] = [
     "ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE chats ADD COLUMN avatar TEXT",
     "ALTER TABLE chats ADD COLUMN avatar_checked INTEGER NOT NULL DEFAULT 0",
@@ -97,6 +122,8 @@ const MIGRATIONS: [&str; 20] = [
     "ALTER TABLE chats ADD COLUMN timer INTEGER NOT NULL DEFAULT 0",
     "CREATE INDEX IF NOT EXISTS messages_by_expiry ON messages (expires) WHERE expires > 0",
     "ALTER TABLE messages ADD COLUMN mentions TEXT NOT NULL DEFAULT ''",
+    "INSERT OR IGNORE INTO search_queue (message) SELECT rowid FROM messages
+     WHERE text <> '' AND (ts << 30) | rowid NOT IN (SELECT id FROM message_search_docsize)",
 ];
 
 const SCHEMA_VERSION: i32 = schema_version();
@@ -200,6 +227,7 @@ pub fn open_secure(path: &Path, key: &[u8; 32]) -> rusqlite::Result<Connection> 
 fn prepare(db: &Connection, path: &Path) -> rusqlite::Result<()> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(CONNECTION_SETUP)?;
+    add_fold(db)?;
     let version: i32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != SCHEMA_VERSION {
         db.execute_batch(SCHEMA)?;
@@ -213,6 +241,20 @@ fn prepare(db: &Connection, path: &Path) -> rusqlite::Result<()> {
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     secure_sidecars(path)
+}
+
+fn add_fold(db: &Connection) -> rusqlite::Result<()> {
+    db.create_scalar_function(
+        "fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            Ok(match context.get_raw(0) {
+                ValueRef::Text(text) => Some(fold(&String::from_utf8_lossy(text))),
+                _ => None,
+            })
+        },
+    )
 }
 
 /**
@@ -256,7 +298,64 @@ pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     db.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(READER_SETUP)?;
+    add_fold(&db)?;
     Ok(db)
+}
+
+#[derive(Default)]
+struct Running {
+    cancelled: bool,
+    connection: Option<InterruptHandle>,
+}
+
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Mutex<Running>>);
+
+impl Cancel {
+    /**
+     * @name cancel
+     * @description Interrupts the read that uses this, or keeps it from starting.
+     *
+     * @example
+     * previous_search.cancel();
+     */
+    pub fn cancel(&self) {
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        running.cancelled = true;
+        if let Some(connection) = &running.connection {
+            connection.interrupt();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).cancelled
+    }
+
+    fn follow(&self, connection: Option<&Connection>) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).connection =
+            connection.map(Connection::get_interrupt_handle);
+    }
+}
+
+static READERS: Mutex<Vec<(PathBuf, Connection)>> = Mutex::new(Vec::new());
+
+fn take_reader(path: &Path) -> Result<Connection, String> {
+    let spare = {
+        let mut readers = READERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = readers.iter().position(|(opened, _)| opened == path);
+        found.map(|ix| readers.swap_remove(ix).1)
+    };
+    match spare {
+        Some(db) => Ok(db),
+        None => open_reader(path).map_err(|error| error.to_string()),
+    }
+}
+
+fn keep_reader(path: &Path, db: Connection) {
+    let mut readers = READERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if readers.len() < SPARE_READERS {
+        readers.push((path.to_path_buf(), db));
+    }
 }
 
 /**
@@ -267,22 +366,36 @@ pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
  * let chats = read(&path, |db| load_chats(db))?;
  */
 pub fn read<T>(path: &Path, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
-    static READERS: Mutex<Vec<(PathBuf, Connection)>> = Mutex::new(Vec::new());
-    let readers = || READERS.lock().unwrap_or_else(PoisonError::into_inner);
-    let spare = {
-        let mut readers = readers();
-        let found = readers.iter().position(|(opened, _)| opened == path);
-        found.map(|ix| readers.swap_remove(ix).1)
-    };
-    let db = match spare {
-        Some(db) => db,
-        None => open_reader(path).map_err(|error| error.to_string())?,
-    };
+    let db = take_reader(path)?;
     let result = query(&db).map_err(|error| error.to_string())?;
-    let mut readers = readers();
-    if readers.len() < SPARE_READERS {
-        readers.push((path.to_path_buf(), db));
+    keep_reader(path, db);
+    Ok(result)
+}
+
+/**
+ * @name read_until_cancelled
+ * @description Does the same as read, but gives nothing when the read was cancelled before it was done.
+ *
+ * @example
+ * let found = read_until_cancelled(&path, &cancel, |db| count_messages(db, &query, today()))?;
+ */
+pub fn read_until_cancelled<T>(
+    path: &Path,
+    cancel: &Cancel,
+    query: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<Option<T>, String> {
+    if cancel.is_cancelled() {
+        return Ok(None);
     }
+    let db = take_reader(path)?;
+    cancel.follow(Some(&db));
+    let result = if cancel.is_cancelled() { Ok(None) } else { query(&db).map(Some) };
+    cancel.follow(None);
+    let result = match result {
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => Ok(None),
+        other => other.map_err(|error| error.to_string()),
+    }?;
+    keep_reader(path, db);
     Ok(result)
 }
 
@@ -366,9 +479,13 @@ pub fn set_meta(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()>
 pub fn clear_account(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(
-        "DELETE FROM messages; DELETE FROM chats; DELETE FROM names; DELETE FROM aliases;
+        "DROP TRIGGER IF EXISTS search_removed;
+         INSERT INTO message_search (message_search) VALUES ('delete-all');
+         DELETE FROM search_queue; DELETE FROM searches;
+         DELETE FROM messages; DELETE FROM chats; DELETE FROM names; DELETE FROM aliases;
          DELETE FROM reactions; DELETE FROM polls; DELETE FROM poll_votes; DELETE FROM meta;",
     )?;
+    tx.execute_batch(SCHEMA)?;
     tx.commit()
 }
 
@@ -537,7 +654,9 @@ pub fn end_batch(db: &Connection) -> rusqlite::Result<()> {
     }
     db.execute_batch("COMMIT").inspect_err(|_| {
         db.execute_batch("ROLLBACK").ok();
-    })
+    })?;
+    search_index::wake();
+    Ok(())
 }
 
 pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlite::Result<()> {
@@ -614,7 +733,9 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
             ])?;
         }
     }
-    tx.commit()
+    tx.commit()?;
+    search_index::wake();
+    Ok(())
 }
 
 pub fn set_delivery(
@@ -1061,60 +1182,191 @@ fn start_of_day(day: NaiveDate) -> i64 {
     unix_seconds(day.and_hms_opt(0, 0, 0).unwrap_or_default())
 }
 
+/**
+ * @name index_messages
+ * @description Adds waiting messages to the text index, the newest first, and returns how many it took. Fewer than asked for means that none are left.
+ *
+ * @example
+ * while index_messages(&mut db, 500)? == 500 {}
+ */
+pub fn index_messages(db: &mut Connection, count: usize) -> rusqlite::Result<usize> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let waiting: Vec<(i64, i64, String)> = tx
+        .prepare_cached(
+            "SELECT (m.ts << 30) | m.rowid, m.rowid, m.text FROM messages m
+             WHERE m.rowid IN (SELECT message FROM search_queue ORDER BY message DESC LIMIT ?1) ORDER BY 1",
+        )?
+        .query_map([count as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    {
+        let mut add = tx.prepare_cached("INSERT OR REPLACE INTO message_search (rowid, text) VALUES (?1, ?2)")?;
+        let mut done = tx.prepare_cached("DELETE FROM search_queue WHERE message = ?1")?;
+        for (place, message, text) in &waiting {
+            add.execute(params![place, fold(text)])?;
+            done.execute([message])?;
+        }
+    }
+    tx.commit()?;
+    Ok(waiting.len())
+}
+
 pub struct FoundMessage {
     pub chat: String,
     pub wire_id: String,
     pub sender: Sender,
     pub ts: i64,
     pub text: String,
+    pub media: Media,
+    pub row: i64,
+}
+
+impl FoundMessage {
+    fn place(&self) -> (i64, i64) {
+        (self.ts, self.row)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Index,
+    Waiting,
+    WaitingNearby,
+    All,
+    Nearby,
+}
+
+impl Source {
+    fn everything(self) -> Self {
+        match self {
+            Source::WaitingNearby => Source::Waiting,
+            Source::Nearby => Source::All,
+            other => other,
+        }
+    }
+
+    fn tables(self) -> String {
+        let messages = match self {
+            Source::Index => format!("message_search s CROSS JOIN messages m ON m.rowid = {SEARCH_ROW}"),
+            _ => "messages m".to_string(),
+        };
+        format!(
+            "{messages}
+             CROSS JOIN chats c ON c.jid = m.chat AND c.last_ts > 0
+             LEFT JOIN names n ON n.jid = m.sender
+             LEFT JOIN names cn ON cn.jid = m.chat"
+        )
+    }
+
+    fn conditions(self, filter: &Sql) -> (String, Vec<Value>) {
+        let mut params = Vec::new();
+        let mut clause = String::new();
+        match self {
+            Source::Index => {
+                clause.push_str("s.message_search MATCH ? AND ");
+                params.push(Value::Text(filter.words.clone().unwrap_or_default()));
+                for (bound, comparison) in [(filter.since, ">="), (filter.until, "<")] {
+                    if let Some(seconds) = bound {
+                        clause.push_str(&format!("s.rowid {comparison} ? AND "));
+                        params.push(Value::Integer(seconds << 30));
+                    }
+                }
+            }
+            Source::Waiting | Source::WaitingNearby => {
+                clause.push_str("m.rowid IN (SELECT message FROM search_queue) AND ");
+            }
+            Source::All | Source::Nearby => {}
+        }
+        clause.push_str(&format!("({})", filter.clause));
+        params.extend(filter.params.iter().cloned());
+        (clause, params)
+    }
+}
+
+fn sources(filter: &Sql) -> &'static [Source] {
+    if filter.words.is_some() {
+        &[Source::Index, Source::WaitingNearby]
+    } else {
+        &[Source::Nearby]
+    }
 }
 
 /**
  * @name search_all_messages
- * @description Finds the stored messages of every chat that match a parsed search, in the order it asks for, up to a limit. Dates in the search count from today.
+ * @description Finds the stored messages of every chat that match a parsed search, in the order it asks for, up to a limit. Dates in the search count from today. Give the last message of a page to get the next one.
  *
  * @example
- * let found = search_all_messages(&db, &search::parse("dinner in:family")?, today(), 50)?;
+ * let found = search_all_messages(&db, &search::parse("dinner in:family")?, today(), None, 50)?;
  */
 pub fn search_all_messages(
     db: &Connection,
     query: &Query,
     today: NaiveDate,
-    limit: i64,
+    after: Option<&FoundMessage>,
+    limit: usize,
 ) -> rusqlite::Result<Vec<FoundMessage>> {
     let Some(filter) = query.to_sql(today, start_of_day) else {
         return Ok(Vec::new());
     };
-    db.create_scalar_function(
-        "fold",
-        1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |context| {
-            Ok(match context.get_raw(0) {
-                ValueRef::Text(text) => Some(fold(&String::from_utf8_lossy(text))),
-                _ => None,
-            })
-        },
-    )?;
-    let order = match query.sort {
-        Sort::Newest => "DESC",
-        Sort::Oldest => "ASC",
+    let snapshot = db.unchecked_transaction()?;
+    let mut found = Vec::new();
+    for source in sources(&filter) {
+        let mut part = search_source(&snapshot, *source, &filter, query.sort, after, limit)?;
+        if *source != Source::Index && part.len() < limit {
+            part = search_source(&snapshot, source.everything(), &filter, query.sort, after, limit)?;
+        }
+        found.extend(part);
+    }
+    match query.sort {
+        Sort::Newest => found.sort_by_key(|found| std::cmp::Reverse(found.place())),
+        Sort::Oldest => found.sort_by_key(FoundMessage::place),
+    }
+    found.truncate(limit);
+    Ok(found)
+}
+
+fn search_source(
+    db: &Connection,
+    source: Source,
+    filter: &Sql,
+    sort: Sort,
+    after: Option<&FoundMessage>,
+    limit: usize,
+) -> rusqlite::Result<Vec<FoundMessage>> {
+    let (order, beyond) = match sort {
+        Sort::Newest => ("DESC", "<"),
+        Sort::Oldest => ("ASC", ">"),
     };
+    let (mut clause, mut params) = source.conditions(filter);
+    let beyond = |row: &str| format!("({row}) {beyond} (?, ?)");
+    let cursor = after.map(|after| [Value::Integer(after.ts), Value::Integer(after.row)]);
+    if let Some(after) = after.filter(|_| source == Source::Index) {
+        clause.push_str(&format!(" AND s.rowid {} ?", if sort == Sort::Newest { "<" } else { ">" }));
+        params.push(Value::Integer((after.ts << 30) | after.row));
+    }
+    if let Some(cursor) = cursor.clone().filter(|_| source != Source::Index) {
+        clause.push_str(&format!(" AND {}", beyond("m.ts, m.rowid")));
+        params.extend(cursor);
+    }
+    if matches!(source, Source::Nearby | Source::WaitingNearby) {
+        let start = cursor.as_ref().map(|_| format!("WHERE {}", beyond("ts, rowid"))).unwrap_or_default();
+        clause.push_str(&format!(
+            " AND m.rowid IN (SELECT rowid FROM messages {start} ORDER BY ts {order}, rowid {order} LIMIT {NEARBY})"
+        ));
+        params.extend(cursor.into_iter().flatten());
+    }
+    let sorting = if source == Source::Index {
+        format!("s.rowid {order}")
+    } else {
+        format!("+m.ts {order}, m.rowid {order}")
+    };
+    params.push(Value::Integer(limit as i64));
     let mut statement = db.prepare(&format!(
         "SELECT m.chat, m.wire_id, m.sender, COALESCE(NULLIF(n.name, ''), NULLIF(m.sender_name, ''), ''),
-                m.from_me, m.ts, m.text
-         FROM messages m
-         LEFT JOIN names n ON n.jid = m.sender
-         LEFT JOIN chats c ON c.jid = m.chat
-         LEFT JOIN names cn ON cn.jid = m.chat
-         WHERE {} ORDER BY m.ts {order}, m.rowid {order} LIMIT ?",
-        filter.clause
+                m.from_me, m.ts, m.text, m.rowid, m.media, m.media_meta
+         FROM {} WHERE {clause} ORDER BY {sorting} LIMIT ?",
+        source.tables()
     ))?;
-    let bound = filter
-        .params
-        .into_iter()
-        .chain(std::iter::once(Value::Integer(limit)));
-    let rows = statement.query_map(params_from_iter(bound), |row| {
+    let rows = statement.query_map(params_from_iter(params), |row| {
         let sender_jid: String = row.get(2)?;
         let sender_name: String = row.get(3)?;
         let sender = if row.get::<_, bool>(4)? {
@@ -1130,9 +1382,92 @@ pub fn search_all_messages(
             sender,
             ts: row.get(5)?,
             text: row.get(6)?,
+            row: row.get(7)?,
+            media: media_from(&row.get::<_, String>(8)?, &row.get::<_, String>(9)?),
         })
     })?;
     rows.collect()
+}
+
+/**
+ * @name count_messages
+ * @description How many stored messages match a parsed search.
+ *
+ * @example
+ * let total = count_messages(&db, &search::parse("dinner")?, today())?;
+ */
+pub fn count_messages(db: &Connection, query: &Query, today: NaiveDate) -> rusqlite::Result<usize> {
+    let Some(filter) = query.to_sql(today, start_of_day) else {
+        return Ok(0);
+    };
+    let snapshot = db.unchecked_transaction()?;
+    let mut total = 0;
+    for source in sources(&filter) {
+        let (clause, params) = source.conditions(&filter);
+        total += snapshot.query_row(
+            &format!("SELECT COUNT(*) FROM {} WHERE {clause}", source.tables()),
+            params_from_iter(params),
+            |row| row.get::<_, i64>(0),
+        )?;
+    }
+    Ok(total as usize)
+}
+
+/**
+ * @name oldest_day
+ * @description The day of the oldest message stored on this computer.
+ *
+ * @example
+ * let day = oldest_day(&db)?;
+ */
+pub fn oldest_day(db: &Connection) -> rusqlite::Result<Option<NaiveDate>> {
+    let oldest: Option<i64> = db.query_row("SELECT MIN(ts) FROM messages WHERE ts > 0", [], |row| row.get(0))?;
+    Ok(oldest.map(|ts| local_time(ts).date()))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredSearch {
+    pub text: String,
+    pub name: String,
+    pub used: i64,
+}
+
+/**
+ * @name load_searches
+ * @description The recent and saved searches, the last used first.
+ *
+ * @example
+ * let searches = load_searches(&db)?;
+ */
+pub fn load_searches(db: &Connection) -> rusqlite::Result<Vec<StoredSearch>> {
+    db.prepare("SELECT text, name, used FROM searches ORDER BY used DESC, name")?
+        .query_map([], |row| {
+            Ok(StoredSearch {
+                text: row.get(0)?,
+                name: row.get(1)?,
+                used: row.get(2)?,
+            })
+        })?
+        .collect()
+}
+
+/**
+ * @name store_searches
+ * @description Replaces the recent and saved searches.
+ *
+ * @example
+ * store_searches(&db, &searches)?;
+ */
+pub fn store_searches(db: &Connection, searches: &[StoredSearch]) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute("DELETE FROM searches", [])?;
+    for search in searches {
+        tx.execute(
+            "INSERT OR REPLACE INTO searches (text, name, used) VALUES (?1, ?2, ?3)",
+            params![search.text, search.name, search.used],
+        )?;
+    }
+    tx.commit()
 }
 
 /**
@@ -1477,6 +1812,7 @@ pub fn apply_edit(db: &Connection, chat: &str, wire_id: &str, text: &str) -> rus
         "UPDATE messages SET text = ?3, edited = 1 WHERE chat = ?1 AND wire_id = ?2",
         params![chat, wire_id, text],
     )?;
+    search_index::wake();
     Ok(())
 }
 

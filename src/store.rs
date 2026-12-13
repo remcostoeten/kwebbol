@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{Context, EventEmitter, SharedString};
 use rusqlite::Connection;
 
-use crate::db::{self, StoredMessage};
+use crate::db::{self, StoredMessage, StoredSearch};
 use crate::call::CallUpdate;
 use crate::formatting::plain;
 use crate::mentions::wire_text;
@@ -57,6 +57,7 @@ struct Opened {
     db: Connection,
     chats: Vec<Chat>,
     contacts: Vec<(String, String, i64)>,
+    searches: Vec<StoredSearch>,
     linked: bool,
     me: String,
     thread: Option<(ChatId, Vec<Message>)>,
@@ -108,6 +109,7 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
         linked: db::is_linked(&db),
         me: db::meta(&db, "me_jid").unwrap_or_default(),
         thread: thread.transpose()?,
+        searches: db::load_searches(&db).map_err(|error| error.to_string())?,
         db,
         chats,
         contacts,
@@ -146,6 +148,7 @@ pub struct Store {
     positions: HashMap<ChatId, usize>,
     contacts: Vec<(String, String, i64)>,
     contacts_revision: u64,
+    searches: Vec<StoredSearch>,
     members: HashMap<ChatId, Vec<Member>>,
     current: Option<ChatId>,
     thread_revision: u64,
@@ -225,6 +228,7 @@ impl Store {
             positions: HashMap::new(),
             contacts: Vec::new(),
             contacts_revision: 0,
+            searches: Vec::new(),
             members: HashMap::new(),
             current: None,
             thread_revision: 0,
@@ -297,6 +301,7 @@ impl Store {
                 self.chats = opened.chats;
                 self.index_chats();
                 self.contacts = opened.contacts;
+                self.searches = opened.searches;
                 self.contacts_revision = self.contacts_revision.wrapping_add(1);
                 self.linked = opened.linked;
                 self.me = opened.me.into();
@@ -326,6 +331,7 @@ impl Store {
     }
 
     fn prepare_for_use(&self, cx: &mut Context<Self>) {
+        crate::search_index::start(&self.db_path);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(EXPIRY_CHECK).await;
@@ -1458,6 +1464,85 @@ impl Store {
     }
 
     /**
+     * @name searches
+     * @description The recent and saved searches, the last used first.
+     *
+     * @example
+     * let recent = searches::recent(store.searches(), 5);
+     */
+    pub fn searches(&self) -> &[StoredSearch] {
+        &self.searches
+    }
+
+    /**
+     * @name change_searches
+     * @description Changes the recent and saved searches and stores them in the encrypted database.
+     *
+     * @example
+     * store.change_searches(clear_recent, cx);
+     */
+    pub fn change_searches(&mut self, change: impl FnOnce(&mut Vec<StoredSearch>), cx: &mut Context<Self>) {
+        let before = self.searches.clone();
+        change(&mut self.searches);
+        let Some(db) = self.db.clone().filter(|_| self.searches != before) else {
+            return;
+        };
+        let searches = self.searches.clone();
+        self.write("Could not save your searches", cx, move || {
+            let db = db.lock().map_err(|_| "the message database is unavailable".to_string())?;
+            db::store_searches(&db, &searches).map_err(|error| error.to_string())
+        });
+        self.touch(Touched::LIST, cx);
+    }
+
+    /**
+     * @name private_names
+     * @description The names of the chats with one person.
+     *
+     * @example
+     * let names = store.private_names();
+     */
+    pub fn private_names(&self) -> Vec<String> {
+        self.chats_by_recency()
+            .filter(|chat| !chat.group)
+            .map(|chat| chat.name.to_string())
+            .collect()
+    }
+
+    /**
+     * @name chat_names
+     * @description The names of all chats, the most recent first.
+     *
+     * @example
+     * let names = store.chat_names();
+     */
+    pub fn chat_names(&self) -> Vec<String> {
+        self.chats_by_recency().map(|chat| chat.name.to_string()).collect()
+    }
+
+    fn chats_by_recency(&self) -> impl Iterator<Item = &Chat> {
+        let mut chats: Vec<&Chat> = self.chats.iter().collect();
+        chats.sort_by(|a, b| by_recency(a, b));
+        chats.into_iter()
+    }
+
+    /**
+     * @name people_names
+     * @description The names of people in private chats and of saved contacts, each once.
+     *
+     * @example
+     * let names = store.people_names();
+     */
+    pub fn people_names(&self) -> Vec<String> {
+        let mut known = HashSet::new();
+        self.private_names()
+            .into_iter()
+            .chain(self.contacts.iter().map(|(_, name, _)| name.clone()))
+            .filter(|name| known.insert(name.clone()))
+            .collect()
+    }
+
+    /**
      * @name contacts
      * @description Searches the in-memory contact index for names or phone numbers.
      *
@@ -2091,6 +2176,7 @@ impl Store {
                 self.chats.clear();
                 self.positions.clear();
                 self.contacts.clear();
+                self.searches.clear();
                 self.contacts_revision = self.contacts_revision.wrapping_add(1);
                 self.current = None;
                 self.drafts.clear();
