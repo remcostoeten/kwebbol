@@ -17,6 +17,7 @@ mod palette;
 mod programs;
 pub mod renamed;
 pub mod running;
+pub mod search;
 pub mod security;
 pub mod settings;
 pub mod smileys;

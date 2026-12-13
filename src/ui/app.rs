@@ -413,6 +413,10 @@ impl Messenger {
                 self.conversation
                     .update(cx, |conversation, cx| conversation.show_message(wire_id.clone(), cx));
             }
+            SidebarEvent::KeepSearch => {
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.restore_focus(window, cx));
+            }
             SidebarEvent::NewChat => self.open_new_chat(window, cx),
             SidebarEvent::NewStatus => self.open_status(window, cx),
             SidebarEvent::Settings => self.toggle_settings(window, cx),
@@ -665,8 +669,9 @@ impl Messenger {
         }
 
         if in_list && key == "enter" {
+            let keep = modifiers.secondary(cx);
             self.sidebar
-                .update(cx, |sidebar, cx| sidebar.open_cursor_or_first(cx));
+                .update(cx, |sidebar, cx| sidebar.open_cursor_or_first(keep, cx));
             cx.stop_propagation();
             return;
         }

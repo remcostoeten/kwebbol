@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use chrono::NaiveDate;
 use gpui_kit::SharedString;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use std::collections::HashMap;
@@ -16,6 +19,7 @@ use crate::model::{
     Reaction, Sender, Transfer, VoiceNote, initials, local_time, phone_label, thumbnail, tint_for,
     unix_seconds,
 };
+use crate::search::{Query, Sort, fold};
 
 const CONNECTION_SETUP: &str = "
 PRAGMA journal_mode = WAL;
@@ -1050,6 +1054,10 @@ pub fn search_messages(db: &Connection, jid: &str, query: &str) -> rusqlite::Res
     rows.collect()
 }
 
+fn start_of_day(day: NaiveDate) -> i64 {
+    unix_seconds(day.and_hms_opt(0, 0, 0).unwrap_or_default())
+}
+
 pub struct FoundMessage {
     pub chat: String,
     pub wire_id: String,
@@ -1060,24 +1068,50 @@ pub struct FoundMessage {
 
 /**
  * @name search_all_messages
- * @description Searches the stored text of every chat, newest match first, up to a limit.
+ * @description Finds the stored messages of every chat that match a parsed search, in the order it asks for, up to a limit. Dates in the search count from today.
  *
  * @example
- * let found = search_all_messages(&db, "meeting", 50)?;
+ * let found = search_all_messages(&db, &search::parse("dinner in:family")?, today(), 50)?;
  */
-pub fn search_all_messages(db: &Connection, query: &str, limit: i64) -> rusqlite::Result<Vec<FoundMessage>> {
-    let query = query.trim();
-    if query.is_empty() {
+pub fn search_all_messages(
+    db: &Connection,
+    query: &Query,
+    today: NaiveDate,
+    limit: i64,
+) -> rusqlite::Result<Vec<FoundMessage>> {
+    let Some(filter) = query.to_sql(today, start_of_day) else {
         return Ok(Vec::new());
-    }
-    let mut statement = db.prepare_cached(
+    };
+    db.create_scalar_function(
+        "fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            Ok(match context.get_raw(0) {
+                ValueRef::Text(text) => Some(fold(&String::from_utf8_lossy(text))),
+                _ => None,
+            })
+        },
+    )?;
+    let order = match query.sort {
+        Sort::Newest => "DESC",
+        Sort::Oldest => "ASC",
+    };
+    let mut statement = db.prepare(&format!(
         "SELECT m.chat, m.wire_id, m.sender, COALESCE(NULLIF(n.name, ''), NULLIF(m.sender_name, ''), ''),
                 m.from_me, m.ts, m.text
-         FROM messages m LEFT JOIN names n ON n.jid = m.sender
-         WHERE m.revoked = 0 AND instr(lower(m.text), lower(?1)) > 0
-         ORDER BY m.ts DESC, m.rowid DESC LIMIT ?2",
-    )?;
-    let rows = statement.query_map(params![query, limit], |row| {
+         FROM messages m
+         LEFT JOIN names n ON n.jid = m.sender
+         LEFT JOIN chats c ON c.jid = m.chat
+         LEFT JOIN names cn ON cn.jid = m.chat
+         WHERE {} ORDER BY m.ts {order}, m.rowid {order} LIMIT ?",
+        filter.clause
+    ))?;
+    let bound = filter
+        .params
+        .into_iter()
+        .chain(std::iter::once(Value::Integer(limit)));
+    let rows = statement.query_map(params_from_iter(bound), |row| {
         let sender_jid: String = row.get(2)?;
         let sender_name: String = row.get(3)?;
         let sender = if row.get::<_, bool>(4)? {
