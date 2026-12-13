@@ -1,12 +1,23 @@
+use std::path::Path;
+use std::sync::OnceLock;
+
 use async_channel::Sender;
 use gpui_kit::App;
 use ksni::blocking::TrayMethods;
-use ksni::menu::{CheckmarkItem, StandardItem};
+use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, Status, ToolTip};
 
-use super::{Action, Announcement, Snapshot, pixmap, unread_label};
+use super::{
+    Action, Announcement, CallState, IconState, MAX_UNREAD_ITEMS, NotificationSnooze, Snapshot,
+    cached_pixmap, chat_menu_label, escape_mnemonic,
+};
 
 const SIZES: [u32; 4] = [22, 32, 44, 64];
+const NOTIFICATION_ICON_PIXELS: u32 = 128;
+
+static ICONS_CACHE: [OnceLock<Vec<Icon>>; IconState::COUNT] =
+    [const { OnceLock::new() }; IconState::COUNT];
+static APP_NOTIFICATION_ICON: OnceLock<Option<notify_rust::Image>> = OnceLock::new();
 
 struct Item {
     snapshot: Snapshot,
@@ -27,7 +38,7 @@ impl ksni::Tray for Item {
     }
 
     fn status(&self) -> Status {
-        if self.snapshot.unread > 0 {
+        if self.snapshot.needs_attention() {
             Status::NeedsAttention
         } else {
             Status::Active
@@ -35,46 +46,204 @@ impl ksni::Tray for Item {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        icons(false)
+        cached_icons(self.snapshot.icon_state())
     }
 
     fn attention_icon_pixmap(&self) -> Vec<Icon> {
-        icons(true)
+        cached_icons(self.snapshot.icon_state())
     }
 
     fn tool_tip(&self) -> ToolTip {
+        let now = chrono::Local::now().timestamp();
         ToolTip {
             title: "Kwebbol".into(),
-            description: unread_label(self.snapshot.unread),
+            description: self.snapshot.tooltip_description(now),
             ..Default::default()
         }
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send.try_send(Action::Show).ok();
+        self.send.try_send(Action::ToggleWindow).ok();
+    }
+
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+        self.send.try_send(Action::SecondaryActivate).ok();
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
+        let now = chrono::Local::now().timestamp();
+        let mut items: Vec<MenuItem<Self>> = Vec::new();
+
+        if let Some(call) = &self.snapshot.call {
+            if let Some(status) = self.snapshot.call_status_label() {
+                items.push(
+                    StandardItem {
+                        label: escape_mnemonic(&status),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            match call {
+                CallState::Ringing { .. } => {
+                    items.push(
+                        StandardItem {
+                            label: "Answer".into(),
+                            activate: Box::new(|tray: &mut Item| {
+                                tray.send.try_send(Action::AnswerCall).ok();
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                    items.push(
+                        StandardItem {
+                            label: "Decline".into(),
+                            activate: Box::new(|tray: &mut Item| {
+                                tray.send.try_send(Action::EndCall).ok();
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+                CallState::Active { muted, .. } => {
+                    let mute_label = if *muted {
+                        "Unmute microphone"
+                    } else {
+                        "Mute microphone"
+                    };
+                    items.push(
+                        StandardItem {
+                            label: mute_label.into(),
+                            activate: Box::new(|tray: &mut Item| {
+                                tray.send.try_send(Action::ToggleCallMute).ok();
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                    items.push(
+                        StandardItem {
+                            label: "Hang up".into(),
+                            activate: Box::new(|tray: &mut Item| {
+                                tray.send.try_send(Action::EndCall).ok();
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+            }
+            items.push(MenuItem::Separator);
+        }
+
+        if let Some(status) = self.snapshot.connection.status_label() {
+            items.push(
+                StandardItem {
+                    label: escape_mnemonic(&status),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(MenuItem::Separator);
+        }
+
+        if !self.snapshot.unread_chats.is_empty() {
+            for chat in self.snapshot.unread_chats.iter().take(MAX_UNREAD_ITEMS) {
+                let id = chat.id.clone();
+                items.push(
+                    StandardItem {
+                        label: escape_mnemonic(&chat_menu_label(chat)),
+                        activate: Box::new(move |tray: &mut Item| {
+                            tray.send.try_send(Action::OpenChat(id.clone())).ok();
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(MenuItem::Separator);
+        }
+
+        let window_active = self.snapshot.window_active;
+        items.push(
             StandardItem {
-                label: "Open Kwebbol".into(),
-                activate: Box::new(|tray: &mut Item| {
-                    tray.send.try_send(Action::Show).ok();
+                label: self.snapshot.window_action_label().into(),
+                activate: Box::new(move |tray: &mut Item| {
+                    let action = if window_active { Action::Hide } else { Action::Show };
+                    tray.send.try_send(action).ok();
                 }),
                 ..Default::default()
             }
             .into(),
-            MenuItem::Separator,
+        );
+        items.push(
+            StandardItem {
+                label: "New chat".into(),
+                enabled: self.snapshot.linked,
+                activate: Box::new(|tray: &mut Item| {
+                    tray.send.try_send(Action::NewChat).ok();
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(MenuItem::Separator);
+
+        let mut notification_items: Vec<MenuItem<Self>> = Vec::new();
+        if !self.snapshot.notifications_enabled(now) {
+            notification_items.push(
+                StandardItem {
+                    label: "Turn on".into(),
+                    activate: Box::new(|tray: &mut Item| {
+                        tray.send.try_send(Action::EnableNotifications).ok();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            notification_items.push(MenuItem::Separator);
+        }
+        for choice in NotificationSnooze::ALL {
+            if choice == NotificationSnooze::Off && !self.snapshot.notifications {
+                continue;
+            }
+            notification_items.push(
+                StandardItem {
+                    label: choice.label().into(),
+                    activate: Box::new(move |tray: &mut Item| {
+                        tray.send.try_send(Action::SnoozeNotifications(choice)).ok();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(
+            SubMenu {
+                label: escape_mnemonic(&self.snapshot.notifications_menu_label(now)),
+                submenu: notification_items,
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
             CheckmarkItem {
-                label: "Notifications".into(),
-                checked: self.snapshot.notifications,
+                label: "Notification previews".into(),
+                checked: self.snapshot.notification_previews,
                 activate: Box::new(|tray: &mut Item| {
-                    tray.send.try_send(Action::ToggleNotifications).ok();
+                    tray.send.try_send(Action::ToggleNotificationPreviews).ok();
                 }),
                 ..Default::default()
             }
             .into(),
-            MenuItem::Separator,
+        );
+        items.push(MenuItem::Separator);
+
+        items.push(
             StandardItem {
                 label: "Quit Kwebbol".into(),
                 activate: Box::new(|tray: &mut Item| {
@@ -83,19 +252,24 @@ impl ksni::Tray for Item {
                 ..Default::default()
             }
             .into(),
-        ]
+        );
+        items
     }
 }
 
-fn icons(alert: bool) -> Vec<Icon> {
-    SIZES
-        .iter()
-        .map(|&size| Icon {
-            width: size as i32,
-            height: size as i32,
-            data: argb(pixmap(size, alert)),
+fn cached_icons(state: IconState) -> Vec<Icon> {
+    ICONS_CACHE[state.index()]
+        .get_or_init(|| {
+            SIZES
+                .iter()
+                .map(|&size| Icon {
+                    width: size as i32,
+                    height: size as i32,
+                    data: argb(cached_pixmap(size, state).to_vec()),
+                })
+                .collect()
         })
-        .collect()
+        .clone()
 }
 
 fn argb(mut pixels: Vec<u8>) -> Vec<u8> {
@@ -103,6 +277,26 @@ fn argb(mut pixels: Vec<u8>) -> Vec<u8> {
         pixel.rotate_right(1);
     }
     pixels
+}
+
+fn app_notification_icon() -> Option<notify_rust::Image> {
+    APP_NOTIFICATION_ICON
+        .get_or_init(|| {
+            let decoded = image::load_from_memory(include_bytes!("../../assets/kwebbol.png")).ok()?;
+            let scaled = decoded.thumbnail(NOTIFICATION_ICON_PIXELS, NOTIFICATION_ICON_PIXELS).into_rgba8();
+            let (width, height) = scaled.dimensions();
+            notify_rust::Image::from_rgba(width as i32, height as i32, scaled.into_raw()).ok()
+        })
+        .clone()
+}
+
+fn avatar_notification_icon(path: Option<&str>) -> Option<notify_rust::Image> {
+    let path = path?;
+    let key = crate::security::data_key().ok()?;
+    let bytes = crate::security::read_media_file(Path::new(path), &key).ok()?;
+    let image = crate::images::decode(&bytes, NOTIFICATION_ICON_PIXELS)?.into_rgba8();
+    let (width, height) = image.dimensions();
+    notify_rust::Image::from_rgba(width as i32, height as i32, image.into_raw()).ok()
 }
 
 pub struct Tray {
@@ -137,10 +331,10 @@ pub fn start(snapshot: Snapshot, send: Sender<Action>) -> Option<Tray> {
 
 /**
  * @name announce
- * @description Shows a desktop notification over D-Bus; clicking it sends OpenChat for the chat.
+ * @description Shows a desktop notification over D-Bus; clicking it opens the chat or controls a ringing call.
  *
  * @example
- * announce(Announcement { title, body, chat, ringing: false }, sender, cx);
+ * announce(Announcement { title, body, chat, ringing: false, avatar: None }, sender, cx);
  */
 pub fn announce(announcement: Announcement, send: Sender<Action>, _: &App) {
     std::thread::spawn(move || {
@@ -149,17 +343,32 @@ pub fn announce(announcement: Announcement, send: Sender<Action>, _: &App) {
             .appname("Kwebbol")
             .summary(&announcement.title)
             .body(&announcement.body)
-            .icon("internet-chat")
+            .icon("kwebbol")
             .action("default", "Open");
+        if let Some(image) = avatar_notification_icon(announcement.avatar.as_deref())
+            .or_else(app_notification_icon)
+        {
+            notification.image_data(image);
+        }
         if announcement.ringing {
-            notification.sound_name("phone-incoming-call");
+            notification
+                .sound_name("phone-incoming-call")
+                .action("answer", "Answer")
+                .action("decline", "Decline");
         }
         let shown = notification.show();
         match shown {
-            Ok(handle) => handle.wait_for_action(|action| {
-                if action == "default" {
+            Ok(handle) => handle.wait_for_action(|action| match action {
+                "answer" => {
+                    send.send_blocking(Action::AnswerCall).ok();
+                }
+                "decline" => {
+                    send.send_blocking(Action::EndCall).ok();
+                }
+                "default" => {
                     send.send_blocking(Action::OpenChat(announcement.chat)).ok();
                 }
+                _ => {}
             }),
             Err(error) => eprintln!("could not show a notification: {error}"),
         }

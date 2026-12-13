@@ -78,7 +78,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Extra, "An app for Linux", "WhatsApp's own desktop apps are for Windows and Mac."),
     feature(Coverage::Extra, "Your own shortcuts", "Change them in the settings file."),
     feature(Coverage::Extra, "Sand and Midnight themes", "They colour the whole app, not only the chat."),
-    feature(Coverage::Extra, "Notifications from the tray", "Turn them on or off in the tray menu."),
+    feature(Coverage::Extra, "System tray", "Jump to unread chats, control calls, check connection status, snooze notifications and toggle previews from the tray."),
 ];
 
 /**

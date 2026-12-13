@@ -195,18 +195,15 @@ pub fn show_windows(cx: &mut App) {
 impl Messenger {
     pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|cx| Store::new(settings, cx));
-        let active = window.is_window_active();
+        let hidden = crate::autostart::launched_at_login();
+        let active = !hidden && window.is_window_active();
         store.update(cx, |store, cx| store.set_window_active(active, cx));
         let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
         let conversation = cx.new(|cx| Conversation::new(store.clone(), window, cx));
         let call_bar = cx.new(|cx| CallBar::new(store.clone(), cx));
         let (actions, action_rx) = async_channel::unbounded();
-        let settings = store.read(cx).settings().clone();
         let contacts_revision = store.read(cx).contacts_revision();
-        let tray_snapshot = Snapshot {
-            unread: store.read(cx).unread_chats(),
-            notifications: settings.notifications,
-        };
+        let tray_snapshot = store.read(cx).tray_snapshot();
         {
             let actions = actions.clone();
             let program = crate::running::Launch::current().program;
@@ -214,7 +211,6 @@ impl Messenger {
                 actions.try_send(Action::LaunchedAgain(token)).ok();
             });
         }
-        let hidden = crate::autostart::launched_at_login();
         let tray = (hidden || cfg!(not(target_os = "linux")))
             .then(|| crate::tray::start(tray_snapshot.clone(), actions.clone()))
             .flatten();
@@ -249,6 +245,7 @@ impl Messenger {
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
                 this.store.update(cx, |store, cx| store.set_window_active(active, cx));
+                this.sync_tray(cx);
             }),
             cx.observe(&store, |this, store, cx| {
                 let code = store.read(cx).qr().cloned();
@@ -350,11 +347,7 @@ impl Messenger {
     }
 
     fn sync_tray(&mut self, cx: &mut Context<Self>) {
-        let store = self.store.read(cx);
-        let snapshot = Snapshot {
-            unread: store.unread_chats(),
-            notifications: store.settings().notifications,
-        };
+        let snapshot = self.store.read(cx).tray_snapshot();
         if snapshot != self.tray_snapshot {
             self.tray_snapshot = snapshot.clone();
             if let Some(tray) = &self.tray {
@@ -363,9 +356,23 @@ impl Messenger {
         }
     }
 
+    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.minimize_window();
+        self.store.update(cx, |store, cx| store.set_window_active(false, cx));
+        self.sync_tray(cx);
+    }
+
     fn tray_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Show => window.activate_window(),
+            Action::Hide => self.hide_to_tray(window, cx),
+            Action::ToggleWindow => {
+                if window.is_window_active() {
+                    self.hide_to_tray(window, cx);
+                } else {
+                    window.activate_window();
+                }
+            }
             Action::LaunchedAgain(token) => {
                 #[cfg(target_os = "linux")]
                 gpui_linux::set_activation_token(token);
@@ -377,9 +384,48 @@ impl Messenger {
                 window.activate_window();
                 self.open_chat(chat.into(), window, cx);
             }
-            Action::ToggleNotifications => {
+            Action::NewChat => {
+                window.activate_window();
+                self.page = None;
+                self.status = None;
+                self.forward = None;
+                self.card = None;
+                if self.store.read(cx).linked() {
+                    self.open_new_chat(window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Action::AnswerCall => {
+                self.store.update(cx, |store, cx| store.answer_call(cx));
+            }
+            Action::EndCall => {
+                self.store.update(cx, |store, cx| store.end_call(cx));
+            }
+            Action::ToggleCallMute => {
+                self.store.update(cx, |store, cx| store.toggle_call_mute(cx));
+            }
+            Action::SecondaryActivate => {
+                let in_call = self
+                    .store
+                    .read(cx)
+                    .call()
+                    .is_some_and(|call| !matches!(call.phase, crate::model::CallPhase::Ringing { .. }));
+                if in_call {
+                    self.store.update(cx, |store, cx| store.toggle_call_mute(cx));
+                } else {
+                    self.store.update(cx, |store, cx| store.toggle_notifications(cx));
+                }
+            }
+            Action::EnableNotifications => {
+                self.store.update(cx, |store, cx| store.enable_notifications(cx));
+            }
+            Action::SnoozeNotifications(choice) => {
+                self.store.update(cx, |store, cx| store.snooze_notifications(choice, cx));
+            }
+            Action::ToggleNotificationPreviews => {
                 self.store.update(cx, |store, cx| {
-                    store.update_settings(|s| s.notifications = !s.notifications, cx)
+                    store.update_settings(|s| s.notification_previews = !s.notification_previews, cx)
                 });
             }
             Action::Quit => cx.quit(),
@@ -393,9 +439,13 @@ impl Messenger {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now = chrono::Local::now().timestamp();
         let settings = store.read(cx).settings().clone();
-        if !settings.notifications {
+        if !settings.notifications_enabled(now) {
             return;
+        }
+        if settings.notifications_muted_until.is_some() {
+            store.update(cx, |store, cx| store.refresh_notification_snooze(cx));
         }
         let active = window.is_window_active();
         let notices = match event {
@@ -406,6 +456,7 @@ impl Messenger {
                     body: notice.body.clone(),
                     chat: notice.chat.to_string(),
                     ringing: true,
+                    avatar: notice.avatar.clone(),
                 };
                 crate::tray::announce(announcement, self.actions.clone(), cx);
                 return;
@@ -426,6 +477,7 @@ impl Messenger {
                 body,
                 chat: notice.chat.to_string(),
                 ringing: false,
+                avatar: notice.avatar.clone(),
             };
             crate::tray::announce(announcement, self.actions.clone(), cx);
         }
