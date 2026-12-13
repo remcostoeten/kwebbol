@@ -11,6 +11,7 @@ mod folders;
 pub mod formatting;
 pub mod images;
 pub mod links;
+pub mod player;
 pub mod mentions;
 pub mod model;
 mod palette;

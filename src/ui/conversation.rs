@@ -34,10 +34,10 @@ use crate::smileys::{Draft, Replacement};
 use crate::store::{AfterDownload, FileDetails, Store};
 use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustration};
 
-use crate::assets::icon_path;
 use crate::ui::app::{NewChat, Search};
 use crate::ui::emoji::{EMOJI_FONT, EmojiPicker, PickerEvent};
 use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, tick};
+use crate::ui::player::VideoPlayer;
 use crate::ui::recorder::{Recorder, RecorderEvent};
 use crate::ui::sidebar::chat_picture;
 use crate::voice::{bars, next_speed, playback_filter, speed_label};
@@ -195,6 +195,7 @@ pub struct Conversation {
     focus: FocusHandle,
     react_menu: Option<MessageId>,
     lightbox: Option<MessageId>,
+    video: Option<(MessageId, Entity<VideoPlayer>)>,
     saved: Option<MessageId>,
     compose: Option<Compose>,
     confirm_delete: Option<MessageId>,
@@ -234,6 +235,7 @@ impl Conversation {
         let subscriptions = vec![
             cx.observe_in(&store, window, |this, store, window, cx| {
                 this.follow_store(window, cx);
+                this.follow_video(cx);
                 let revision = store.read(cx).thread_revision();
                 if this.thread_revision != revision {
                     this.rebuild(cx);
@@ -320,6 +322,7 @@ impl Conversation {
             focus: cx.focus_handle(),
             react_menu: None,
             lightbox: None,
+            video: None,
             saved: None,
             compose: None,
             confirm_delete: None,
@@ -399,6 +402,7 @@ impl Conversation {
         self.confirm_delete = None;
         self.copied = None;
         self.lightbox = None;
+        self.video = None;
         self.keep_recording(previous, cx);
         self.stop_playback(cx);
         self.menu = None;
@@ -2080,15 +2084,47 @@ impl Conversation {
         self.saved = None;
         self.store
             .update(cx, |store, cx| store.download(id, AfterDownload::Show, cx));
+        self.follow_video(cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     pub fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lightbox.take().is_some() {
+            self.video = None;
             self.focus_composer(window, cx);
             cx.notify();
         }
+    }
+
+    pub fn seeking_video(&self, window: &Window, cx: &App) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(|(_, player)| player.read(cx).slider_focused(window))
+    }
+
+    fn follow_video(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let message = self
+            .lightbox
+            .and_then(|id| store.current()?.messages.iter().find(|m| m.id == id));
+        let wanted = match message.map(|m| (m.id, &m.media, m.attachment.as_ref().and_then(|a| a.path.clone()))) {
+            Some((id, Media::Video { seconds, gif }, Some(path))) => Some((id, path, *seconds, *gif)),
+            _ => None,
+        };
+        let Some((id, path, seconds, gif)) = wanted else {
+            if self.video.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        if self.video.as_ref().is_some_and(|(shown, _)| *shown == id) {
+            return;
+        }
+        self.stop_playback(cx);
+        let player = cx.new(|cx| VideoPlayer::new(path, gif, seconds, cx));
+        self.video = Some((id, player));
+        cx.notify();
     }
 
     pub fn step_lightbox(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2173,13 +2209,18 @@ impl Conversation {
                 .into_any_element(),
             (None, None) => div().into_any_element(),
         };
-        let note: Option<&str> = if failed {
-            Some("This photo could not be downloaded")
-        } else if loading || (path.is_none() && !video) {
-            Some("Loading the full photo…")
-        } else {
-            None
+        let note: Option<&str> = match (video, failed) {
+            (true, true) => Some("This video could not be downloaded"),
+            (false, true) => Some("This photo could not be downloaded"),
+            (true, false) if path.is_none() => Some("Loading the video…"),
+            (false, false) if loading || path.is_none() => Some("Loading the full photo…"),
+            _ => None,
         };
+        let player = self
+            .video
+            .as_ref()
+            .filter(|(shown, _)| *shown == id)
+            .map(|(_, player)| player.clone());
         let bar_button = |name: &'static str, label: SharedString| {
             pressable(div().id(name), Role::Button, label.clone())
                 .focus_visible(|style| style.bg(rgba(0xffffff3d)))
@@ -2257,7 +2298,7 @@ impl Conversation {
                             bar_button("lightbox-fetch", "Download and play".into()).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.store.update(cx, |store, cx| store.download(id, AfterDownload::Open, cx));
+                                    this.store.update(cx, |store, cx| store.download(id, AfterDownload::Show, cx));
                                     cx.notify();
                                 },
                             )),
@@ -2299,34 +2340,7 @@ impl Conversation {
                             .relative()
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(shown)
-                            .when(video, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            pressable(div().id("lightbox-play"), Role::Button, "Play video")
-                                                .focus_visible(|style| style.bg(rgba(0x444444ee)))
-                                                .size(px(72.))
-                                                .rounded_full()
-                                                .bg(rgba(0x000000aa))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|style| style.bg(rgba(0x000000dd)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.store.update(cx, |store, cx| store.download(id, AfterDownload::Open, cx));
-                                                    cx.notify();
-                                                }))
-                                                .child(svg().path(icon_path("play")).size(px(30.)).text_color(rgb(LIGHTBOX_INK))),
-                                        ),
-                                )
-                            })
+                            .when_some(player, |el, player| el.child(div().absolute().inset_0().child(player)))
                             .when_some(note, |el, note| {
                                 el.child(
                                     div()
@@ -2467,7 +2481,7 @@ impl Conversation {
             Media::Photo | Media::Sticker | Media::Video { .. } => {
                 let sticker = matches!(message.media, Media::Sticker);
                 let video = match message.media {
-                    Media::Video { seconds } => Some(seconds),
+                    Media::Video { seconds, .. } => Some(seconds),
                     _ => None,
                 };
                 let (w, h) = photo_size(attachment.as_ref(), sticker);
