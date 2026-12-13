@@ -405,6 +405,21 @@ impl Query {
     }
 
     /**
+     * @name words
+     * @description A search for messages with all the typed words, where nothing is read as a filter.
+     *
+     * @example
+     * assert!(Query::words("from:lotte dinner").is_plain());
+     */
+    pub fn words(text: &str) -> Self {
+        let words: Vec<Node> = text.split_whitespace().map(|word| Node::Text(word.to_string())).collect();
+        Self {
+            node: (!words.is_empty()).then_some(Node::All(words)),
+            sort: Sort::Newest,
+        }
+    }
+
+    /**
      * @name terms
      * @description The words and phrases the results contain, to mark them in their preview.
      *

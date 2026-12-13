@@ -41,9 +41,11 @@ On a Mac, use `Cmd` wherever this page says `Ctrl`.
 
 Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. Kwebbol syncs chats after linking.
 
-Use the sidebar to select a chat or search for a contact. When no text field has the focus, `Shift+1` to `Shift+9` open the first nine chats in the list. `Escape` moves the focus from the message field to the chat list, and back. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
+Use the sidebar to select a chat or search for a contact. When no text field has the focus, `Shift+1` to `Shift+9` open the first nine chats in the list. `Escape` moves the focus from the message field to the chat list, and back. When no text field has the focus, press `/` to search chats, contacts and messages by plain words in the sidebar. `Up` and `Down` move through the results, `Enter` opens one, and `Ctrl+Enter` opens it while the search stays focused. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
 
-Press `Ctrl+K` to search all chats. Plain words find chat names and messages that contain all of them, without minding capitals or accents. Put a phrase in quotes, put `-` in front of a word, filter or group to leave it out, and use `OR` and brackets for alternatives, as in `dinner (friday OR saturday)`. These filters narrow the messages, and the same filter twice means either one:
+Press `Ctrl+K` for the command palette. Before you type, it shows your recent chats and searches and every command, such as muting the open chat, sending a poll or changing the theme. Type to find chats, commands, contacts and messages in one list. `Up` and `Down` move, `Enter` opens or runs, and `Escape` closes the palette.
+
+The palette is also the advanced search. Plain words find chat names and messages that contain all of them, without minding capitals or accents. Put a phrase in quotes, put `-` in front of a word, filter or group to leave it out, and use `OR` and brackets for alternatives, as in `dinner (friday OR saturday)`. These filters narrow the messages, and the same filter twice means either one:
 
 | Filter | Values |
 | --- | --- |
@@ -58,11 +60,11 @@ Press `Ctrl+K` to search all chats. Plain words find chat names and messages tha
 | `longer:` | Voice notes and videos longer than a length, such as `longer:2m` |
 | `sort:` | `newest` (default) or `oldest` |
 
-Put a value with spaces in quotes, as in `in:"Family chat"`. The line below the search field says in words what is searched, or what is wrong with the search. `Up` and `Down` move through the results, `Enter` opens the chat at that message, and `Ctrl+Enter` opens it while the search stays focused. People without a chat are listed too. Only messages stored on this computer are searched.
+Put a value with spaces in quotes, as in `in:"Family chat"`. The line below the search field says in words what is searched, or what is wrong with the search. After you open a message, `Ctrl+K` brings the same search back. Only messages stored on this computer are searched.
 
 You do not have to type filters in full. Press `Ctrl+K` again, or the button at the end of the field, for a list of all of them. After a filter such as `from:`, a list shows the values that fit. `Up` and `Down` move and `Tab` or `Enter` fills one in. A finished filter becomes a label. `Backspace`, `Left` and `Right` select it, a second `Backspace` removes it, and `-` switches between including and leaving out.
 
-Press `Ctrl+S` to save a search under a name, and type that name to find it again. An empty search field shows your last searches. `Backspace` or `Delete` removes the selected one. Recent searches can be cleared and turned off in **Settings**.
+Press `Ctrl+S` to save a search under a name, and type that name to find it again. The empty palette shows your last searches. `Delete` or the cross removes one. Recent searches can be cleared and turned off in **Settings**.
 
 Open **Settings** with the gear at the top of the chat list, or with `Ctrl+,`, to enable 20% larger text or brighter secondary text. Accessibility switches can be reached with `Tab` and toggled with `Enter` or `Space`.
 

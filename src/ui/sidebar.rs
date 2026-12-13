@@ -1,36 +1,28 @@
-use std::time::Duration;
-
-use chrono::{Datelike, NaiveDate};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::formatting::plain;
 use crate::images::{Fit, picture};
-use crate::db::{Cancel, FoundMessage};
-use crate::model::{Chat, ChatId, Filter, Timestamp, initials, local_time, phone_label, tint_for, today};
+use crate::model::{Chat, ChatId, Filter, initials, phone_label, tint_for};
 use crate::palette::px;
 use crate::palette::*;
-use crate::search::{Excerpt, Query, SearchError, excerpt, parse};
-use crate::searches;
+use crate::search::Query;
+use crate::settings::MAIN_KEY;
 use crate::store::{Link, Store};
 use gpui_empty_states::{EmptyState, EmptyStateAction, Illustration};
 
-use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, tick};
-use crate::ui::search_field::{SearchField, SearchFieldEvent};
+use crate::ui::message_search::{Found, MessageSearch, found_time, list_time, marked};
+use crate::ui::parts::{avatar, empty_colors, icon, icon_button, kbd, pressable, tick};
 
 const ROW_HEIGHT: f32 = 60.;
 const LABEL_HEIGHT: f32 = 35.;
 const WIDE_FROM: f32 = 330.;
 const RAIL_GAP: f32 = 13.;
 const RAIL_ROW: f32 = 56.;
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
-const MESSAGE_RESULTS: usize = 50;
 const LOAD_MORE_WITHIN: usize = 15;
-const MESSAGE_QUERY_MIN: usize = 2;
 const PEOPLE_RESULTS: usize = 8;
-const RECENT_SHOWN: usize = 5;
-const ERROR_AROUND: usize = 16;
 
 pub enum SidebarEvent {
     Open(ChatId),
@@ -41,6 +33,7 @@ pub enum SidebarEvent {
     NewStatus,
     Settings,
     Search,
+    Palette,
 }
 
 #[derive(Clone, PartialEq)]
@@ -48,45 +41,22 @@ enum Row {
     Label(SharedString),
     Chat(ChatId),
     Person { jid: String, name: String },
-    Stored { text: String, name: String },
-    Note(SharedString),
     Found(usize),
 }
 
 impl Row {
     fn opens(&self) -> bool {
-        !matches!(self, Row::Label(_) | Row::Note(_))
+        !matches!(self, Row::Label(_))
     }
-}
-
-struct Found {
-    chat: ChatId,
-    wire_id: String,
-    sender: SharedString,
-    sent_at: Timestamp,
-    snippet: Excerpt,
 }
 
 pub struct Sidebar {
     store: Entity<Store>,
-    search: Entity<SearchField>,
-    searching: bool,
-    within: FocusHandle,
+    search: Entity<InputState>,
+    messages: Entity<MessageSearch>,
     focus: FocusHandle,
     filter: Filter,
     rows: Vec<Row>,
-    found: Vec<Found>,
-    last_found: Option<FoundMessage>,
-    more: bool,
-    total: Option<usize>,
-    oldest: Option<NaiveDate>,
-    running: Cancel,
-    query: Query,
-    query_error: Option<SearchError>,
-    chat_text: Option<String>,
-    query_text: String,
-    description: SharedString,
-    search_generation: u64,
     cursor: Option<usize>,
     list: ListState,
     rail: bool,
@@ -98,8 +68,8 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Sidebar {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| SearchField::new(store.clone(), window, cx));
-        let within = cx.focus_handle();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let messages = cx.new(|_| MessageSearch::new(store.clone()));
         let subscriptions = vec![
             cx.observe(&store, |this, store, cx| {
                 let revision = store.read(cx).list_revision();
@@ -109,58 +79,29 @@ impl Sidebar {
                     cx.notify();
                 }
             }),
-            cx.observe(&search, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&search, window, |this, search, event: &SearchFieldEvent, window, cx| match event {
-                SearchFieldEvent::Changed => {
-                    this.cursor = None;
-                    this.read_query(cx);
-                    this.search_messages(cx);
-                    this.rebuild(cx);
-                    this.list.scroll_to(ListOffset::default());
-                    cx.notify();
-                }
-                SearchFieldEvent::Focused => {
-                    this.searching = true;
-                    this.rebuild(cx);
-                    cx.notify();
-                }
-                SearchFieldEvent::Enter { keep } => match &this.query_error {
-                    Some(error) => {
-                        let wrong = error.at.clone();
-                        search.update(cx, |search, cx| search.select(wrong, cx));
-                    }
-                    None => this.open_cursor_or_first(*keep, window, cx),
-                },
-            }),
-            cx.on_focus_out(&within, window, |this, _, _, cx| {
-                this.searching = false;
-                if !this.has_query(cx) {
-                    this.cursor = None;
-                }
+            cx.observe(&messages, |this, _, cx| {
                 this.rebuild(cx);
                 cx.notify();
+            }),
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => this.on_search(cx),
+                InputEvent::PressEnter { secondary, .. } => this.open_cursor_or_first(*secondary, cx),
+                InputEvent::Blur => {
+                    if !this.has_query(cx) {
+                        this.cursor = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::Focus => cx.notify(),
             }),
         ];
         let mut sidebar = Self {
             store,
             search,
-            searching: false,
-            within,
+            messages,
             focus: cx.focus_handle(),
             filter: Filter::All,
             rows: Vec::new(),
-            found: Vec::new(),
-            last_found: None,
-            more: false,
-            total: None,
-            oldest: None,
-            running: Cancel::default(),
-            query: Query::default(),
-            query_error: None,
-            chat_text: Some(String::new()),
-            query_text: String::new(),
-            description: SharedString::default(),
-            search_generation: 0,
             cursor: None,
             list: ListState::new(0, ListAlignment::Top, px(240.)),
             rail: false,
@@ -181,17 +122,14 @@ impl Sidebar {
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |search, cx| search.focus_all(window, cx));
-    }
-
-    pub fn save_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.query_error.is_none() {
-            self.search.update(cx, |search, cx| search.start_naming(window, cx));
-        }
+        self.search.update(cx, |search, cx| {
+            search.focus(window, cx);
+            search.select_all(window, cx);
+        });
     }
 
     pub fn search_focused(&self, window: &Window, cx: &App) -> bool {
-        self.search.read(cx).is_focused(window, cx)
+        self.search.read(cx).focus_handle(cx).is_focused(window)
     }
 
     /**
@@ -230,16 +168,26 @@ impl Sidebar {
             .nth(place)
     }
 
+    pub fn query(&self, cx: &App) -> String {
+        self.search.read(cx).value().to_string()
+    }
+
     pub fn has_query(&self, cx: &App) -> bool {
-        !self.search.read(cx).text(cx).is_empty()
+        !self.search.read(cx).value().is_empty()
     }
 
     pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_search("", window, cx);
+        self.search.update(cx, |search, cx| search.set_value("", window, cx));
+        self.on_search(cx);
     }
 
-    fn run_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |search, cx| search.set_text(text, window, cx));
+    fn on_search(&mut self, cx: &mut Context<Self>) {
+        self.cursor = None;
+        let query = Query::words(&self.query(cx));
+        self.messages.update(cx, |messages, cx| messages.run(query, cx));
+        self.rebuild(cx);
+        self.list.scroll_to(ListOffset::default());
+        cx.notify();
     }
 
     pub fn move_cursor(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -252,7 +200,7 @@ impl Sidebar {
         if chats.is_empty() {
             return;
         }
-        let from_top = self.has_query(cx) || self.rows.iter().any(|row| matches!(row, Row::Stored { .. }));
+        let from_top = self.has_query(cx);
         let current = self.store.read(cx).current_id().cloned().filter(|_| !from_top);
         let start = self
             .cursor
@@ -280,259 +228,49 @@ impl Sidebar {
         }
     }
 
-    pub fn open_cursor_or_first(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.search.read(cx).text(cx);
-        let target = self.cursor.and_then(|ix| self.rows.get(ix)).or_else(|| {
-            let named = |row: &&Row| matches!(row, Row::Stored { name, .. } if !name.is_empty() && name == typed.trim());
-            self.rows.iter().find(named).or_else(|| {
-                self.rows
-                    .iter()
-                    .find(|row| matches!(row, Row::Chat(_) | Row::Person { .. } | Row::Found(_)))
-                    .or_else(|| self.rows.iter().find(|row| row.opens()))
-            })
-        });
+    pub fn open_cursor_or_first(&mut self, keep: bool, cx: &mut Context<Self>) {
+        let target = self
+            .cursor
+            .and_then(|ix| self.rows.get(ix))
+            .or_else(|| self.rows.iter().find(|row| row.opens()));
         let Some(target) = target.cloned() else {
             return;
         };
-        let runs_search = matches!(target, Row::Stored { .. });
         if !keep {
             self.cursor = None;
         }
-        self.open_row(target, window, cx);
-        if keep && !runs_search {
+        self.open_row(target, cx);
+        if keep {
             cx.emit(SidebarEvent::KeepSearch);
         }
     }
 
-    fn open_row(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
-        let opened_message = matches!(row, Row::Found(_));
+    fn open_row(&mut self, row: Row, cx: &mut Context<Self>) {
         let event = match row {
             Row::Chat(id) => SidebarEvent::Open(id),
             Row::Person { jid, name } => SidebarEvent::StartChat(jid, name),
-            Row::Found(ix) => match self.found.get(ix) {
+            Row::Found(ix) => match self.messages.read(cx).found().get(ix) {
                 Some(found) => SidebarEvent::OpenMessage(found.chat.clone(), found.wire_id.clone()),
                 None => return,
             },
-            Row::Stored { text, .. } => {
-                self.run_search(&text, window, cx);
-                self.search.update(cx, |search, cx| search.focus(window, cx));
-                self.remember(&text, cx);
-                return;
-            }
-            Row::Label(_) | Row::Note(_) => return,
+            Row::Label(_) => return,
         };
-        if opened_message || !self.query.is_plain() {
-            let text = self.search.read(cx).text(cx);
-            self.remember(&text, cx);
-        }
         cx.emit(event);
     }
 
-    fn remember(&self, text: &str, cx: &mut Context<Self>) {
-        if self.query_error.is_some() {
-            return;
-        }
-        let now = chrono::Local::now().timestamp();
-        self.store.update(cx, |store, cx| {
-            if store.settings().recent_searches {
-                store.change_searches(|searches| searches::remember(searches, text, now), cx);
-            }
-        });
-    }
-
-    /**
-     * @name forget_cursor
-     * @description Removes the recent or saved search under the cursor, and says whether there was one.
-     *
-     * @example
-     * sidebar.forget_cursor(cx);
-     */
-    pub fn forget_cursor(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(Row::Stored { text, .. }) = self.cursor.and_then(|ix| self.rows.get(ix)).cloned() else {
-            return false;
-        };
-        self.forget(&text, cx);
-        true
-    }
-
-    fn forget(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.store.update(cx, |store, cx| {
-            store.change_searches(|searches| searches.retain(|search| search.text != text), cx);
-        });
-    }
-
-    fn read_query(&mut self, cx: &mut Context<Self>) {
-        let text = self.search.read(cx).text(cx);
-        self.query_text = text.clone();
-        match parse(&text) {
-            Ok(query) => {
-                let plain = query.is_plain();
-                self.chat_text = plain.then_some(text);
-                self.description = if plain {
-                    SharedString::default()
-                } else {
-                    query.describe().into()
-                };
-                self.query = query;
-                self.query_error = None;
-            }
-            Err(error) => self.query_error = Some(error),
-        }
-    }
-
-    fn search_messages(&mut self, cx: &mut Context<Self>) {
-        if self.query_error.is_some() {
-            return;
-        }
-        self.running.cancel();
-        self.running = Cancel::default();
-        self.search_generation = self.search_generation.wrapping_add(1);
-        self.more = false;
-        self.total = None;
-        let typed = self.search.read(cx).text(cx).trim().chars().count();
-        if self.query.node.is_none() || (self.query.is_plain() && typed < MESSAGE_QUERY_MIN) {
-            self.found.clear();
-            self.last_found = None;
-            return;
-        }
-        self.load_page(None, cx);
-    }
-
     fn load_more_near(&mut self, row: usize, cx: &mut Context<Self>) {
-        if self.more && row + LOAD_MORE_WITHIN >= self.rows.len() {
-            self.more = false;
-            let last = self.last_found.take();
-            self.load_page(last, cx);
+        if row + LOAD_MORE_WITHIN >= self.rows.len() {
+            self.messages.update(cx, |messages, cx| messages.load_more(cx));
         }
-    }
-
-    fn load_page(&mut self, after: Option<FoundMessage>, cx: &mut Context<Self>) {
-        let generation = self.search_generation;
-        let query = self.query.clone();
-        let running = self.running.clone();
-        let today = today();
-        let path = self.store.read(cx).database_path().to_path_buf();
-        cx.spawn(async move |this, cx| {
-            let first = after.is_none();
-            if first {
-                cx.background_executor().timer(SEARCH_DEBOUNCE).await;
-            }
-            let current = this
-                .update(cx, |this, _| this.search_generation == generation)
-                .unwrap_or(false);
-            if !current {
-                return;
-            }
-            let result = {
-                let (path, query, running) = (path.clone(), query.clone(), running.clone());
-                cx.background_executor()
-                    .spawn(async move {
-                        crate::db::read_until_cancelled(&path, &running, |db| {
-                            crate::db::search_all_messages(db, &query, today, after.as_ref(), MESSAGE_RESULTS)
-                        })
-                    })
-                    .await
-            };
-            let full = this
-                .update(cx, |this, cx| this.show_page(result, generation, first, cx))
-                .unwrap_or(false);
-            if !first {
-                return;
-            }
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::db::read_until_cancelled(&path, &running, |db| {
-                        let oldest = crate::db::oldest_day(db)?;
-                        let total = if full { Some(crate::db::count_messages(db, &query, today)?) } else { None };
-                        Ok((oldest, total))
-                    })
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.search_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(Some((oldest, total))) => {
-                        this.oldest = oldest;
-                        this.total = total.or(Some(this.found.len()));
-                        this.rebuild(cx);
-                        cx.notify();
-                    }
-                    Ok(None) => {}
-                    Err(error) => eprintln!("could not count the search results: {error}"),
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn show_page(
-        &mut self,
-        result: Result<Option<Vec<FoundMessage>>, String>,
-        generation: u64,
-        first: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.search_generation != generation {
-            return false;
-        }
-        let mut page = match result {
-            Ok(Some(page)) => page,
-            Ok(None) => return false,
-            Err(error) => {
-                eprintln!("could not search all chats: {error}");
-                return false;
-            }
-        };
-        let terms = self.query.terms();
-        let shown: Vec<Found> = page.iter().map(|found| Found::new(found, &terms)).collect();
-        if first {
-            self.found.clear();
-        }
-        self.found.extend(shown);
-        self.more = page.len() == MESSAGE_RESULTS;
-        self.last_found = page.pop();
-        self.rebuild(cx);
-        cx.notify();
-        self.more
-    }
-
-    fn history_note(&self) -> Option<SharedString> {
-        let oldest = self.oldest?;
-        self.query
-            .reaches_before(oldest, today())
-            .then(|| format!("Messages on this computer go back to {} {}.", day_month(oldest), oldest.year()).into())
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let collapsed = store.settings().sidebar_collapsed;
-        let chats = match &self.chat_text {
-            _ if collapsed => store.visible_chats(Filter::All, ""),
-            Some(text) => store.visible_chats(self.filter, text),
-            None => Vec::new(),
-        };
+        let typed = if collapsed { String::new() } else { self.query(cx).trim().to_string() };
+        let filter = if collapsed { Filter::All } else { self.filter };
+        let chats = store.visible_chats(filter, &typed);
         let mut rows = Vec::with_capacity(chats.len() + 2);
-        let typed = self.chat_text.as_deref().map(str::trim).filter(|_| !collapsed);
-        if let Some(typed) = typed.filter(|typed| self.searching || !typed.is_empty()) {
-            let stored = |search: &crate::db::StoredSearch, name: &str| Row::Stored {
-                text: search.text.clone(),
-                name: name.to_string(),
-            };
-            let recent = searches::recent(store.searches(), RECENT_SHOWN);
-            if typed.is_empty() && !recent.is_empty() && store.settings().recent_searches {
-                rows.push(Row::Label("Recent searches".into()));
-                rows.extend(recent.into_iter().map(|search| stored(search, "")));
-            }
-            let saved = searches::saved(store.searches(), typed);
-            if !saved.is_empty() {
-                rows.push(Row::Label("Saved searches".into()));
-                rows.extend(saved.into_iter().map(|search| stored(search, &search.name)));
-            }
-        }
         let mut section = None;
         for chat in chats {
             if section != Some(chat.pinned) {
@@ -541,9 +279,9 @@ impl Sidebar {
             }
             rows.push(Row::Chat(chat.id.clone()));
         }
-        if let Some(typed) = typed.filter(|typed| !typed.is_empty()) {
+        if !typed.is_empty() {
             let people: Vec<Row> = store
-                .contacts(typed)
+                .contacts(&typed)
                 .into_iter()
                 .filter(|(jid, _)| store.chat(jid).is_none())
                 .take(PEOPLE_RESULTS)
@@ -554,13 +292,10 @@ impl Sidebar {
                 rows.extend(people);
             }
         }
-        if !collapsed && !self.found.is_empty() {
-            rows.push(Row::Label(match self.total {
-                Some(total) => format!("Messages · {}", grouped(total)).into(),
-                None => "Messages".into(),
-            }));
-            rows.extend(self.history_note().map(Row::Note));
-            rows.extend((0..self.found.len()).map(Row::Found));
+        let messages = self.messages.read(cx);
+        if !collapsed && !messages.found().is_empty() {
+            rows.push(Row::Label(messages.heading()));
+            rows.extend((0..messages.found().len()).map(Row::Found));
         }
         if rows.len() > self.rows.len() && rows.starts_with(&self.rows) {
             let shown = self.rows.len();
@@ -615,18 +350,7 @@ impl Sidebar {
                 .aria_label(label.clone())
                 .child(label.to_uppercase())
                 .into_any_element(),
-            Some(Row::Note(note)) => div()
-                .px(px(10.))
-                .pb(px(8.))
-                .text_size(text_px(12.5))
-                .text_color(themed_rgb(tertiary()))
-                .id("history-note")
-                .role(Role::Status)
-                .aria_label(note.clone())
-                .child(note)
-                .into_any_element(),
             Some(row @ Row::Person { .. }) => person_row(ix, row, self.cursor == Some(ix), cx).into_any_element(),
-            Some(row @ Row::Stored { .. }) => stored_row(ix, row, self.cursor == Some(ix), cx).into_any_element(),
             Some(Row::Chat(id)) => {
                 let store = self.store.read(cx);
                 let current = store.current_id() == Some(&id);
@@ -642,13 +366,15 @@ impl Sidebar {
                 chat_row(&chat, current, self.cursor == Some(ix), draft, window, cx).into_any_element()
             }
             Some(Row::Found(at)) => {
-                let Some(found) = self.found.get(at) else {
+                let Some(found) = self.messages.read(cx).found().get(at).cloned() else {
                     return div().into_any_element();
                 };
                 let Some(chat) = self.store.read(cx).chat(&found.chat).map(Chat::without_messages) else {
                     return div().into_any_element();
                 };
-                found_row(at, found, &chat, self.cursor == Some(ix), window, cx).into_any_element()
+                found_row(at, &found, &chat, self.cursor == Some(ix), window, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_row(Row::Found(at), cx)))
+                    .into_any_element()
             }
             None => div().into_any_element(),
         }
@@ -693,42 +419,43 @@ impl Sidebar {
 }
 
 impl Sidebar {
-    fn render_search_line(&self, has_query: bool) -> Option<AnyElement> {
-        let line = |role: Role, label: SharedString| {
-            div()
-                .id("search-summary")
-                .role(role)
-                .aria_label(label)
-                .mx(px(12.))
-                .mt(px(10.))
-                .mb(px(6.))
-                .px(px(10.))
-                .min_h(px(28.))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .text_size(text_px(12.5))
-        };
-        if let Some(error) = &self.query_error {
-            return Some(
-                line(Role::Alert, error.message.clone().into())
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(themed_rgb(tertiary()))
-                            .child(pointed_out(&self.query_text, error)),
-                    )
-                    .child(div().text_color(themed_rgb(PRIMARY)).child(error.message.clone()))
-                    .into_any_element(),
-            );
-        }
-        (has_query && !self.description.is_empty()).then(|| {
-            line(Role::Status, self.description.clone())
-                .text_color(themed_rgb(tertiary()))
-                .child(div().truncate().child(self.description.clone()))
-                .into_any_element()
-        })
+    fn render_search(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hint = !self.has_query(cx) && !self.search_focused(window, cx);
+        div()
+            .mx(px(12.))
+            .h(px(36.))
+            .flex_none()
+            .pl(px(10.))
+            .pr(px(4.))
+            .rounded(px(8.))
+            .bg(themed_rgb(FIELD))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(icon("search", 16., tertiary()))
+            .child(
+                div().flex_1().min_w(px(0.)).child(
+                    Input::new(&self.search)
+                        .appearance(false)
+                        .aria_label("Search chats and messages")
+                        .text_size(text_px(13.5)),
+                ),
+            )
+            .when(hint, |el| el.child(kbd("/")))
+            .child(
+                pressable(div().id("open-palette"), Role::Button, "Search with filters and run commands")
+                    .size(px(28.))
+                    .flex_none()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(themed_rgb(ICON_HOVER)))
+                    .tooltip(|window, cx| Tooltip::new(format!("Filters and commands · {MAIN_KEY} K")).build(window, cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Palette)))
+                    .child(icon("filter", 16., SECONDARY)),
+            )
     }
 
     fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -800,15 +527,11 @@ impl Render for Sidebar {
         };
         let has_chats = store.has_visible_chats();
         let has_query = self.has_query(cx);
-        let picking = self.search.read(cx).is_picking();
-        let search_line = self.render_search_line(has_query);
         let window_width = f32::from(window.viewport_size().width) / zoom();
         let wide = store.settings().sidebar_in(window_width) >= WIDE_FROM;
         let empty = self.rows.is_empty();
-        let wrong = self.query_error.is_some();
 
         div()
-            .track_focus(&self.within)
             .size_full()
             .flex()
             .flex_col()
@@ -865,10 +588,9 @@ impl Render for Sidebar {
                             )),
                     ),
             )
-            .child(self.search.clone())
-            .when(!picking, |el| el.child(match search_line {
-                Some(line) => line,
-                None => div()
+            .child(self.render_search(window, cx))
+            .child(
+                div()
                     .flex()
                     .flex_wrap()
                     .gap(px(4.))
@@ -880,19 +602,12 @@ impl Render for Sidebar {
                     .child(self.chip(Filter::Groups, "Groups", Some(groups), cx))
                     .when(archived > 0 || self.filter == Filter::Archived, |el| {
                         el.child(self.chip(Filter::Archived, "Archived", Some(archived), cx))
-                    })
-                    .into_any_element(),
-            })
-            .child(if empty && wrong {
-                div().flex_1().into_any_element()
-            } else if empty {
+                    }),
+            )
+            .child(if empty {
                 let state = if has_query {
-                    let nothing = "No chat or message matches your search.";
                     EmptyState::new("sidebar-no-results", "Nothing found")
-                        .description(match self.history_note() {
-                            Some(note) => format!("{nothing} {note}"),
-                            None => nothing.to_string(),
-                        })
+                        .description("No chat or message matches your search.")
                         .illustration(Illustration::Search)
                         .action(
                             EmptyStateAction::new("sidebar-clear", "Clear search")
@@ -936,7 +651,7 @@ impl Render for Sidebar {
                             .size_full(),
                     )
                     .into_any_element()
-            }))
+            })
             .into_any_element()
     }
 }
@@ -1129,34 +844,6 @@ fn rail_row(chat: &Chat, current: bool, cursor: bool, window: &Window, cx: &mut 
     })
 }
 
-impl Found {
-    fn new(found: &FoundMessage, terms: &[&str]) -> Self {
-        Self {
-            chat: found.chat.clone().into(),
-            wire_id: found.wire_id.clone(),
-            sender: found.sender.label(),
-            sent_at: local_time(found.ts),
-            snippet: if found.text.is_empty() {
-                excerpt(&found.media.summary().unwrap_or_default(), &[])
-            } else {
-                excerpt(&found.text, terms)
-            },
-        }
-    }
-}
-
-fn grouped(number: usize) -> String {
-    let digits = number.to_string();
-    let mut shown = String::with_capacity(digits.len() + digits.len() / 3);
-    for (ix, digit) in digits.chars().enumerate() {
-        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
-            shown.push(',');
-        }
-        shown.push(digit);
-    }
-    shown
-}
-
 fn result_row(id: SharedString, label: String, cursor: bool) -> Stateful<Div> {
     pressable(div().id(id), Role::Button, label)
         .w_full()
@@ -1177,7 +864,7 @@ fn person_row(ix: usize, row: Row, cursor: bool, cx: &mut Context<Sidebar>) -> i
     };
     result_row(format!("person-{ix}").into(), format!("Start a chat with {name}"), cursor)
         .h(px(ROW_HEIGHT))
-        .on_click(cx.listener(move |this, _, window, cx| this.open_row(row.clone(), window, cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_row(row.clone(), cx)))
         .child(avatar(initials(&name), tint_for(&jid), 38.))
         .child(
             div()
@@ -1194,61 +881,14 @@ fn person_row(ix: usize, row: Row, cursor: bool, cx: &mut Context<Sidebar>) -> i
         )
 }
 
-fn stored_row(ix: usize, row: Row, cursor: bool, cx: &mut Context<Sidebar>) -> impl IntoElement {
-    let (text, name) = match &row {
-        Row::Stored { text, name } => (text.clone(), name.clone()),
-        _ => Default::default(),
-    };
-    let saved = !name.is_empty();
-    let title = if saved { name } else { text.clone() };
-    let forgotten = text.clone();
-    result_row(format!("stored-{ix}").into(), format!("Search for {title}"), cursor)
-        .py(px(5.))
-        .pr(px(4.))
-        .when(saved, |el| el.aria_description(text.clone()))
-        .on_click(cx.listener(move |this, _, window, cx| this.open_row(row.clone(), window, cx)))
-        .child(icon(if saved { "bookmark" } else { "clock" }, 16., tertiary()))
-        .child(div().flex_1().min_w(px(0.)).truncate().child(title.clone()))
-        .when(saved, |el| {
-            el.child(
-                div()
-                    .max_w(relative(0.45))
-                    .truncate()
-                    .text_size(text_px(12.))
-                    .text_color(themed_rgb(tertiary()))
-                    .child(text),
-            )
-        })
-        .child(
-            pressable(
-                div().id(SharedString::from(format!("forget-{ix}"))),
-                Role::Button,
-                format!("Remove the search {title}"),
-            )
-            .size(px(28.))
-            .flex_none()
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(themed_rgb(ICON_HOVER)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.forget(&forgotten, cx);
-            }))
-            .child(icon("close", 14., tertiary())),
-        )
-}
-
 fn found_row(
     at: usize,
     found: &Found,
     chat: &Chat,
     cursor: bool,
     window: &Window,
-    cx: &mut Context<Sidebar>,
-) -> impl IntoElement {
+    cx: &mut App,
+) -> Stateful<Div> {
     let time = found_time(found.sent_at);
     pressable(
         div().id(SharedString::from(format!("found-{at}"))),
@@ -1266,7 +906,6 @@ fn found_row(
     .cursor_pointer()
     .when(cursor, |el| el.bg(themed_rgb(FOCUS)))
     .when(!cursor, |el| el.hover(|style| style.bg(themed_rgb(HOVER))))
-    .on_click(cx.listener(move |this, _, window, cx| this.open_row(Row::Found(at), window, cx)))
     .child(chat_picture(chat, 38., window, cx))
     .child(
         div()
@@ -1307,50 +946,6 @@ fn found_row(
                     .child(div().truncate().child(marked(&format!("{}: ", found.sender), &found.snippet))),
             ),
     )
-}
-
-fn marked(before: &str, shown: &Excerpt) -> StyledText {
-    let mark = HighlightStyle {
-        color: Some(themed_rgb(ON_ACCENT).into()),
-        background_color: Some(themed_rgb(0x8c8c8c).into()),
-        ..Default::default()
-    };
-    StyledText::new(format!("{before}{}", shown.text)).with_highlights(
-        shown
-            .marks
-            .iter()
-            .map(|range| (range.start + before.len()..range.end + before.len(), mark)),
-    )
-}
-
-fn pointed_out(text: &str, error: &SearchError) -> StyledText {
-    let start = text.floor_char_boundary(error.at.start.min(text.len()));
-    let end = text.ceil_char_boundary(error.at.end.clamp(start, text.len()));
-    let before = text[..start].chars().rev().take(ERROR_AROUND).collect::<Vec<_>>();
-    let cut = if text[..start].chars().count() > ERROR_AROUND { "…" } else { "" };
-    let before = format!("{cut}{}", before.into_iter().rev().collect::<String>());
-    let wrong = if start == end { " " } else { &text[start..end] };
-    let wrong_style = HighlightStyle {
-        color: Some(themed_rgb(STRONG).into()),
-        background_color: Some(themed_rgb(NEST).into()),
-        font_weight: Some(FontWeight::SEMIBOLD),
-        underline: Some(UnderlineStyle {
-            thickness: px(1.),
-            color: None,
-            wavy: true,
-        }),
-        ..Default::default()
-    };
-    StyledText::new(format!("{before}{wrong}{}", &text[end..]))
-        .with_highlights([(before.len()..before.len() + wrong.len(), wrong_style)])
-}
-
-fn found_time(at: Timestamp) -> SharedString {
-    if at.year() == today().year() {
-        list_time(at)
-    } else {
-        format!("{} {}", day_month(at.date()), at.year()).into()
-    }
 }
 
 fn preview(chat: &Chat, draft: Option<SharedString>, unread: bool) -> Div {
@@ -1396,19 +991,4 @@ fn preview(chat: &Chat, draft: Option<SharedString>, unread: bool) -> Div {
     base.when(message.sender.is_me(), |el| el.child(tick(message.delivery)))
         .when_some(media_icon, |el, name| el.child(icon(name, 13., tertiary())))
         .child(div().truncate().child(format!("{prefix}{body}")))
-}
-
-fn list_time(at: Timestamp) -> SharedString {
-    let date = at.date();
-    let diff = (today() - date).num_days();
-    match diff {
-        0 => at.format("%H:%M").to_string().into(),
-        1 => "Yesterday".into(),
-        2..=6 => date.format("%a").to_string().into(),
-        _ => day_month(date).into(),
-    }
-}
-
-fn day_month(date: NaiveDate) -> String {
-    format!("{} {}", date.day(), date.format("%b"))
 }
