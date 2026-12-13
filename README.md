@@ -41,7 +41,7 @@ On a Mac, use `Cmd` wherever this page says `Ctrl`.
 
 Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. Kwebbol syncs chats after linking.
 
-Use the sidebar to select a chat or search for a contact. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
+Use the sidebar to select a chat or search for a contact. When no text field has the focus, `Shift+1` to `Shift+9` open the first nine chats in the list. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
 
 Press `Ctrl+K` to search all chats. Plain words find chat names and messages that contain all of them, without minding capitals or accents. Put a phrase in quotes, put `-` in front of a word, filter or group to leave it out, and use `OR` and brackets for alternatives, as in `dinner (friday OR saturday)`. These filters narrow the messages, and the same filter twice means either one:
 

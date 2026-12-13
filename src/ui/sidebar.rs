@@ -143,6 +143,16 @@ impl Sidebar {
         self.focus.is_focused(window)
     }
 
+    pub fn chat_at(&self, place: usize) -> Option<ChatId> {
+        self.rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Chat(id) => Some(id.clone()),
+                _ => None,
+            })
+            .nth(place)
+    }
+
     pub fn has_query(&self, cx: &App) -> bool {
         !self.search.read(cx).value().is_empty()
     }

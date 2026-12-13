@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,9 @@ const ZOOM_IN_KEYS: [&str; 3] = if cfg!(target_os = "macos") {
     ["ctrl-+", "ctrl-shift-=", "ctrl-shift-+"]
 };
 const ZOOM_OUT_KEYS: [&str; 2] = if cfg!(target_os = "macos") { ["cmd-_", "cmd-shift-_"] } else { ["ctrl-_", "ctrl-shift-_"] };
+
+actions!(kwebbol, [OpenChat1, OpenChat2, OpenChat3, OpenChat4, OpenChat5, OpenChat6, OpenChat7, OpenChat8, OpenChat9]);
+
 const SIDEBAR_STEP: f32 = 24.;
 const SAVE_AFTER: Duration = Duration::from_millis(400);
 
@@ -123,6 +127,26 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
     for (name, action) in actions {
         let keys = settings.shortcut(name);
         match KeyBinding::load(&keys, action, None, false, None, cx) {
+            Ok(binding) => bindings.push(binding),
+            Err(_) => eprintln!("ignoring shortcut \"{keys}\" for {name}: not a valid keystroke"),
+        }
+    }
+    let chats: [Box<dyn gpui_kit::Action>; 9] = [
+        Box::new(OpenChat1),
+        Box::new(OpenChat2),
+        Box::new(OpenChat3),
+        Box::new(OpenChat4),
+        Box::new(OpenChat5),
+        Box::new(OpenChat6),
+        Box::new(OpenChat7),
+        Box::new(OpenChat8),
+        Box::new(OpenChat9),
+    ];
+    let outside_text = KeyBindingContextPredicate::parse("!Input").ok().map(Rc::new);
+    for (place, action) in chats.into_iter().enumerate() {
+        let name = format!("chat_{}", place + 1);
+        let keys = settings.shortcut(&name);
+        match KeyBinding::load(&keys, action, outside_text.clone(), false, None, cx) {
             Ok(binding) => bindings.push(binding),
             Err(_) => eprintln!("ignoring shortcut \"{keys}\" for {name}: not a valid keystroke"),
         }
@@ -607,6 +631,21 @@ impl Messenger {
         self.open_chat(order[next].clone(), window, cx);
     }
 
+    fn open_chat_at(&mut self, place: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = self.page.is_some()
+            || self.new_chat.is_some()
+            || self.status.is_some()
+            || self.forward.is_some()
+            || self.conversation.read(cx).lightbox_open()
+            || self.conversation.read(cx).emoji_open();
+        if busy {
+            return;
+        }
+        if let Some(id) = self.sidebar.read(cx).chat_at(place) {
+            self.open_chat(id, window, cx);
+        }
+    }
+
     fn open_chat(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         self.page = None;
         self.conversation
@@ -1005,6 +1044,7 @@ impl Render for Messenger {
         let error = self.store.read(cx).error().cloned();
         let side = self.sidebar_width(window, cx);
         let root = div()
+            .key_context("Messenger")
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -1081,6 +1121,15 @@ impl Render for Messenger {
         }))
         .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
         .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat1, window, cx| this.open_chat_at(0, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat2, window, cx| this.open_chat_at(1, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat3, window, cx| this.open_chat_at(2, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat4, window, cx| this.open_chat_at(3, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat5, window, cx| this.open_chat_at(4, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat6, window, cx| this.open_chat_at(5, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat7, window, cx| this.open_chat_at(6, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat8, window, cx| this.open_chat_at(7, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenChat9, window, cx| this.open_chat_at(8, window, cx)))
         .on_action(cx.listener(|this, _: &Attach, window, cx| {
             this.page = None;
             this.conversation.update(cx, |c, cx| c.pick_file(window, cx));
