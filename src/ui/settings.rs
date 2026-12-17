@@ -389,11 +389,12 @@ impl Render for SettingsPage {
             ("Convert smileys", "Turn smileys such as :-) into emoji.", settings.convert_smileys, |s| s.convert_smileys = !s.convert_smileys),
             ("Link previews", "Add a preview to the first link you send. The page of the link is loaded from this computer.", settings.link_previews, |s| s.link_previews = !s.link_previews),
         ];
-        let plus: [(&str, &str, bool, fn(&mut Settings)); 4] = [
+        let plus: [(&str, &str, bool, fn(&mut Settings)); 5] = [
             ("Hide blue ticks", "People do not see when you read their messages or play their voice notes. Your phone still shows the chat as read.", settings.hide_read_receipts, |s| s.hide_read_receipts = !s.hide_read_receipts),
             ("Hide online and last seen", "Kwebbol never shows you as online, so your last seen stays at the time you were last online on your phone.", settings.hide_online, |s| s.hide_online = !s.hide_online),
             ("Hide typing", "People do not see that you are typing.", settings.hide_typing, |s| s.hide_typing = !s.hide_typing),
             ("Keep deleted messages", "When someone deletes a message for everyone, you can still show it here. Messages deleted before this was on are gone.", settings.keep_deleted, |s| s.keep_deleted = !s.keep_deleted),
+            ("Keep disappearing messages", "Messages stay on this computer when their timer ends. Your phone still removes them, and the sender is not told.", settings.keep_disappearing, |s| s.keep_disappearing = !s.keep_disappearing),
         ];
         let plus_first = appearance.len() + 1 + general.len();
         let choices = div()

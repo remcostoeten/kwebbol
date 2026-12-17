@@ -635,6 +635,17 @@ pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired
     Ok(expired)
 }
 
+/**
+ * @name keep_expired
+ * @description Clears the timer of messages whose disappearing timer ended, so they stay for good, and returns how many.
+ *
+ * @example
+ * let kept = keep_expired(&db, now)?;
+ */
+pub fn keep_expired(db: &Connection, now: i64) -> rusqlite::Result<usize> {
+    db.execute("UPDATE messages SET expires = 0 WHERE expires > 0 AND expires <= ?1", [now])
+}
+
 pub fn add_unread(db: &Connection, jid: &str, count: u32) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE chats SET unread = unread + ?2 WHERE jid = ?1",
