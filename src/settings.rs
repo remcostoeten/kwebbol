@@ -27,6 +27,10 @@ pub struct Settings {
     pub recent_emoji: Vec<String>,
     pub shortcuts: BTreeMap<String, String>,
     pub link_previews: bool,
+    pub hide_read_receipts: bool,
+    pub hide_online: bool,
+    pub hide_typing: bool,
+    pub keep_deleted: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +55,10 @@ impl Default for Settings {
             recent_emoji: Vec::new(),
             shortcuts: BTreeMap::new(),
             link_previews: true,
+            hide_read_receipts: false,
+            hide_online: false,
+            hide_typing: false,
+            keep_deleted: false,
         }
     }
 }

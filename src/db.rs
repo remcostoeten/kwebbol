@@ -1858,12 +1858,25 @@ pub fn apply_edit(db: &Connection, chat: &str, wire_id: &str, text: &str) -> rus
     Ok(())
 }
 
-pub fn apply_revoke(db: &Connection, chat: &str, wire_id: &str) -> rusqlite::Result<()> {
+/**
+ * @name apply_revoke
+ * @description Marks a message as deleted for everyone. Its text and media are removed, unless `keep` is set and someone else sent it.
+ *
+ * @example
+ * apply_revoke(&db, "chat@s.whatsapp.net", "m2", false)?;
+ */
+pub fn apply_revoke(db: &Connection, chat: &str, wire_id: &str, keep: bool) -> rusqlite::Result<()> {
+    if keep {
+        db.execute(
+            "UPDATE messages SET revoked = 1 WHERE chat = ?1 AND wire_id = ?2 AND from_me = 0",
+            params![chat, wire_id],
+        )?;
+    }
     db.execute(
         "UPDATE messages SET text = '', media = '', media_meta = '', link_title = NULL, quote_text = NULL,
             dl_path = NULL, thumb = NULL, local_path = NULL, revoked = 1
-         WHERE chat = ?1 AND wire_id = ?2",
-        params![chat, wire_id],
+         WHERE chat = ?1 AND wire_id = ?2 AND (from_me = 1 OR ?3 = 0)",
+        params![chat, wire_id, keep],
     )?;
     crate::marked::forget(db, chat, wire_id)
 }

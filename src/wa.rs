@@ -7,7 +7,7 @@ use async_channel::{Receiver, Sender as ChannelSender};
 use rusqlite::Connection;
 use gpui_kit::SharedString;
 use whatsapp_rust::UploadOptions;
-use whatsapp_rust::features::{MediaReuploadRequest, PollRef, PollVoteCiphertext};
+use whatsapp_rust::features::{MediaReuploadRequest, PollRef, PollVoteCiphertext, PresencePolicy};
 use whatsapp_rust::{MessageId as MessageId_, MessageSecret};
 use whatsapp_rust::wacore::media_retry::MediaRetryResult;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
@@ -130,6 +130,9 @@ pub enum Command {
     },
     MarkUnread {
         chat: String,
+    },
+    Presence {
+        hidden: bool,
     },
     Pin {
         chat: String,
@@ -411,6 +414,9 @@ async fn session(
         }
     };
     let client = bot.client();
+    if crate::plus::current().hide_online {
+        client.set_presence_policy(PresencePolicy::Manual);
+    }
     let calls = calls.get_or_init(|| Calls::new(client.clone(), inbound.clone())).clone();
     let handle = bot.spawn();
     let worker = tokio::spawn(serve_commands(client, commands, state, inbound, logged_out.clone(), calls.clone()));
@@ -564,10 +570,15 @@ async fn serve_commands(
                 for (id, sender) in items {
                     by_sender.entry(sender).or_default().push(id);
                 }
+                let hidden = crate::plus::current().hide_read;
                 for (sender, ids) in by_sender {
                     let sender = sender.and_then(|s| s.parse::<Jid>().ok());
                     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                    client.mark_as_read(&jid, sender.as_ref(), &refs).await.ok();
+                    if !hidden {
+                        client.mark_as_read(&jid, sender.as_ref(), &refs).await.ok();
+                    } else if !jid.is_group() {
+                        mark_read_quietly(&client, &jid, &refs).await;
+                    }
                 }
                 client.chat_actions().mark_chat_as_read(&jid, true, None).await.ok();
             }
@@ -645,7 +656,7 @@ async fn serve_commands(
                 };
                 match revoked {
                     Ok(()) => {
-                        if let Err(error) = store_locally(&state, |db| db::apply_revoke(db, &chat, &wire_id)) {
+                        if let Err(error) = store_locally(&state, |db| db::apply_revoke(db, &chat, &wire_id, false)) {
                             report(&inbound, format!("Message was deleted but the local copy could not be updated: {error}")).await;
                         }
                     }
@@ -720,6 +731,16 @@ async fn serve_commands(
                     report(&inbound, format!("Could not remove your local messages: {error}")).await;
                 }
                 inbound.send(Inbound::LoggedOut).await.ok();
+            }
+            Command::Presence { hidden } => {
+                let presence = client.presence();
+                if hidden {
+                    client.set_presence_policy(PresencePolicy::Manual);
+                    presence.set_unavailable().await.ok();
+                } else {
+                    client.set_presence_policy(PresencePolicy::Automatic);
+                    presence.set_available().await.ok();
+                }
             }
             Command::MarkUnread { chat } => {
                 if let Ok(jid) = chat.parse::<Jid>() {
@@ -1522,7 +1543,11 @@ async fn handle(
             }
             inbound.send(Inbound::Linked).await.ok();
             inbound.send(Inbound::Online).await.ok();
-            client.presence().set_available().await.ok();
+            if crate::plus::current().hide_online {
+                client.presence().set_unavailable().await.ok();
+            } else {
+                client.presence().set_available().await.ok();
+            }
             let name = client.push_name();
             if !name.is_empty() {
                 inbound.send(Inbound::Me(name)).await.ok();
@@ -1725,6 +1750,26 @@ async fn handle(
     }
 }
 
+// Like WhatsApp with read receipts off: read-self tells our own devices only, so the sender sees no blue ticks.
+async fn mark_read_quietly(client: &Client, chat: &Jid, ids: &[&str]) {
+    let now = chrono::Utc::now().timestamp().to_string();
+    for chunk in ids.chunks(256) {
+        let Some((first, rest)) = chunk.split_first() else {
+            continue;
+        };
+        let mut receipt = whatsapp_rust::NodeBuilder::new("receipt")
+            .attr("to", chat)
+            .attr("type", "read-self")
+            .attr("id", *first)
+            .attr("t", now.as_str());
+        if !rest.is_empty() {
+            let items: Vec<_> = rest.iter().map(|id| whatsapp_rust::NodeBuilder::new("item").attr("id", *id).build()).collect();
+            receipt = receipt.children(vec![whatsapp_rust::NodeBuilder::new("list").children(items).build()]);
+        }
+        client.send_node(receipt.build()).await.ok();
+    }
+}
+
 fn view_once_placeholder(state: &mut State, info: &MessageInfo) -> rusqlite::Result<Option<StoredMessage>> {
     let source = &info.source;
     if skip_chat(&source.chat) {
@@ -1902,7 +1947,7 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 continue;
             }
             Parsed::Revoke { target } => {
-                db::apply_revoke(&state.db, &chat, &target)?;
+                db::apply_revoke(&state.db, &chat, &target, crate::plus::current().keep_deleted)?;
                 live.changes.push(Change {
                     chat,
                     wire_id: target,
@@ -2321,7 +2366,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                     keep(db::apply_edit(&state.db, &chat, &target, &text));
                 }
                 Parsed::Revoke { target } => {
-                    keep(db::apply_revoke(&state.db, &chat, &target));
+                    keep(db::apply_revoke(&state.db, &chat, &target, crate::plus::current().keep_deleted));
                 }
                 _ => {}
             }
