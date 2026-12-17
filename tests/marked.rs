@@ -145,7 +145,7 @@ fn deleted_and_expired_messages_lose_their_star_and_pin() {
         marked::set_star(db, CHAT, wire_id, true).expect("star is stored");
         marked::save_pin(db, CHAT, &change(wire_id, NOW, 604_800)).expect("pin is stored");
     }
-    db::apply_revoke(db, CHAT, "a").expect("message is deleted");
+    db::apply_revoke(db, CHAT, "a", false).expect("message is deleted");
     db.execute("UPDATE messages SET expires = 5 WHERE wire_id = 'b'", [])
         .expect("timer is stored");
     db::remove_expired(db, 10).expect("expired message is removed");

@@ -327,7 +327,7 @@ fn the_index_follows_new_edited_deleted_and_expired_messages() {
     assert_eq!(find(db, "dinner"), ["m3", "m2", "m1", "m0"]);
 
     db::apply_edit(db, "chat@s.whatsapp.net", "m3", "lunch instead").expect("message is edited");
-    db::apply_revoke(db, "chat@s.whatsapp.net", "m2").expect("message is deleted");
+    db::apply_revoke(db, "chat@s.whatsapp.net", "m2", false).expect("message is deleted");
     set(db, "m1", "expires", &500);
     assert_eq!(db::remove_expired(db, 600).expect("expired messages go").len(), 1);
     for _ in 0..2 {
@@ -698,4 +698,25 @@ fn expired_messages_are_removed_with_their_reactions_and_timers_survive_an_upgra
         .query_row("SELECT count(*) FROM reactions", [], |row| row.get(0))
         .expect("reactions are counted");
     assert_eq!(reactions, 0);
+}
+
+#[test]
+fn kept_deletions_keep_the_text_of_others_only() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_chat(db);
+    insert_message(db, "theirs", 100, "see you at eight");
+    insert_message(db, "mine", 101, "on my way");
+    set(db, "mine", "from_me", &1);
+    for wire_id in ["theirs", "mine"] {
+        db::apply_revoke(db, "chat@s.whatsapp.net", wire_id, true).expect("message is deleted");
+    }
+    let rows: Vec<(String, String, bool)> = db
+        .prepare("SELECT wire_id, text, revoked FROM messages ORDER BY ts")
+        .and_then(|mut query| query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect())
+        .expect("messages can be read");
+    assert_eq!(
+        rows,
+        [("theirs".to_string(), "see you at eight".to_string(), true), ("mine".to_string(), String::new(), true)]
+    );
 }

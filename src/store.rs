@@ -218,6 +218,7 @@ pub struct FileDetails {
 
 impl Store {
     pub fn new(settings: Settings, cx: &mut Context<Self>) -> Self {
+        crate::plus::follow(&settings);
         let db_path = messages_path();
         let (inbound_tx, inbound_rx) = async_channel::unbounded();
         let (bridge, command_rx) = wa::command_channel();
@@ -527,8 +528,15 @@ impl Store {
 
     pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let started_minimized = self.settings.start_minimized;
+        let hid_online = self.settings.hide_online;
         change(&mut self.settings);
         settings::apply(&self.settings);
+        crate::plus::follow(&self.settings);
+        if self.settings.hide_online != hid_online {
+            self.bridge.send(Command::Presence {
+                hidden: self.settings.hide_online,
+            });
+        }
         let settings = self.settings.clone();
         self.write("Could not save settings", cx, move || {
             settings::save_to(&settings::settings_path(), &settings).map_err(|error| error.to_string())
@@ -1587,6 +1595,9 @@ impl Store {
     }
 
     pub fn set_typing(&mut self, typing: bool) {
+        if self.settings.hide_typing {
+            return;
+        }
         if let Some(id) = &self.current {
             self.bridge.send(Command::Typing {
                 chat: id.to_string(),
@@ -2511,6 +2522,7 @@ impl Store {
                 }
             }
             Inbound::Changed(changes) => {
+                let keep_deleted = self.settings.keep_deleted;
                 for change in changes {
                     if let Some(chat) = self.chat_mut(&change.chat) {
                         let targets = chat
@@ -2519,7 +2531,9 @@ impl Store {
                             .chain(chat.preview.as_mut())
                             .filter(|m| m.wire_id.as_deref() == Some(change.wire_id.as_str()));
                         for message in targets {
-                            if change.revoked {
+                            if change.revoked && keep_deleted && !message.sender.is_me() {
+                                message.revoked = true;
+                            } else if change.revoked {
                                 message.revoked = true;
                                 message.text = SharedString::default();
                                 message.media = Media::None;

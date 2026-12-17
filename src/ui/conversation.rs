@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ use crate::ui::app::{NewChat, Search};
 use crate::ui::attach::{AttachChoice, AttachEvent, AttachMenu};
 use crate::ui::emoji::{EMOJI_FONT, EmojiPicker, PickerEvent};
 use crate::ui::link_preview::{LinkPreviewBar, LinkPreviewRemoved};
-use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, tick};
+use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, text_button, tick};
 use crate::ui::player::VideoPlayer;
 use crate::ui::recorder::{Recorder, RecorderEvent};
 use crate::ui::sidebar::chat_picture;
@@ -192,6 +192,7 @@ pub struct Conversation {
     picker: Option<(Entity<EmojiPicker>, Subscription)>,
     reacting: Option<MessageId>,
     hovered: Option<MessageId>,
+    revealed: HashSet<MessageId>,
     focused_message: Option<MessageId>,
     message_focus: HashMap<MessageId, FocusHandle>,
     flash: Option<MessageId>,
@@ -368,6 +369,7 @@ impl Conversation {
             compose: None,
             confirm_delete: None,
             copied: None,
+            revealed: HashSet::new(),
             link_choice: None,
             typing_since: None,
             typing_idle: None,
@@ -1573,6 +1575,8 @@ impl Conversation {
     fn render_message(&self, message: Message, position: Position, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let out = position.out;
         let id = message.id;
+        let hidden = message.revoked && !self.revealed.contains(&id);
+        let kept = message.revoked && (!message.text.is_empty() || !matches!(message.media, Media::None));
         let fill = if out { BUBBLE_OUT } else { BUBBLE_IN };
         let nest = if out { NEST_OUT } else { NEST_IN };
         let query = if self.find_open {
@@ -1584,10 +1588,10 @@ impl Conversation {
             message.wire_id.as_ref().is_some_and(|wire| wire.as_ref() == wire_id)
         });
         let flashing = self.flash == Some(id);
-        let sticker = matches!(message.media, Media::Sticker) && !message.revoked;
+        let sticker = matches!(message.media, Media::Sticker) && !hidden;
         let visual = matches!(message.media, Media::Photo | Media::Video { .. })
             && message.attachment.is_some()
-            && !message.revoked;
+            && !hidden;
         let inset = if visual { 8. } else { 0. };
         let failed = message.delivery == Delivery::Failed && out;
 
@@ -1601,6 +1605,7 @@ impl Conversation {
             .text_size(text_px(11.))
             .line_height(text_px(16.))
             .text_color(themed_rgb(tertiary()))
+            .when(message.revoked && !hidden, |el| el.child("Deleted"))
             .when(message.edited, |el| el.child("Edited"))
             .when(message.starred && !message.revoked, |el| el.child(icon("star-filled", 11., tertiary())))
             .child(message.sent_at.format("%H:%M").to_string())
@@ -1639,7 +1644,7 @@ impl Conversation {
                     .child(message.sender.label()),
             );
         }
-        if let Some(quote) = message.quote.clone() {
+        if let Some(quote) = message.quote.clone().filter(|_| !hidden) {
             let name_color = match &quote.sender {
                 Sender::Me => themed_rgb(PRIMARY),
                 Sender::Contact(name) => member_color(name),
@@ -1664,16 +1669,16 @@ impl Conversation {
                 None => card.into_any_element(),
             });
         }
-        if !matches!(message.media, Media::None) && !message.revoked {
+        if !matches!(message.media, Media::None) && !hidden {
             body = body.child(self.render_media(&message, nest, window, cx));
         }
-        let Formatted { text: shown, marks } = if message.revoked {
+        let Formatted { text: shown, marks } = if hidden {
             Formatted::default()
         } else {
             formatting::format(&message.text)
         };
         let links = find_links(&shown);
-        if let Some(link) = message.link.clone() {
+        if let Some(link) = message.link.clone().filter(|_| !hidden) {
             let target: Option<SharedString> = links
                 .first()
                 .map(|range| shown[range.clone()].to_string().into())
@@ -1706,11 +1711,23 @@ impl Conversation {
                 None => card.into_any_element(),
             });
         }
-        let text: Option<AnyElement> = if message.revoked {
+        let text: Option<AnyElement> = if hidden {
             Some(
                 div()
-                    .text_color(themed_rgb(tertiary()))
-                    .child("This message was deleted")
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(div().text_color(themed_rgb(tertiary())).child("This message was deleted"))
+                    .when(kept, |el| {
+                        el.child(
+                            text_button(SharedString::from(format!("show-deleted-{id}")), "Show deleted message", false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.revealed.insert(id);
+                                    this.redraw_thread(cx);
+                                })),
+                        )
+                    })
                     .into_any_element(),
             )
         } else if !message.text.is_empty() {

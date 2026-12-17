@@ -19,6 +19,7 @@ pub mod mentions;
 pub mod model;
 mod palette;
 pub mod places;
+pub mod plus;
 mod programs;
 pub mod renamed;
 pub mod running;

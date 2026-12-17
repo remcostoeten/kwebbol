@@ -70,6 +70,8 @@ Open **Settings** with the gear at the top of the chat list, or with `Ctrl+,`, t
 
 Press `Ctrl` and `+` or `-` to zoom the whole window, and `Ctrl+0` for the normal size. Drag the edge of the chat list to change its width. Below a certain width it shows only pictures. `Ctrl+Shift+B` does the same from the keyboard, and double-clicking the edge restores the normal width.
 
+The **Plus** section in Settings has switches that are off by default. **Hide blue ticks** stops the blue ticks for messages and voice notes you read in private chats, while your phone still shows them as read. In groups, nothing is sent. **Hide online and last seen** keeps Kwebbol offline, so your last seen stays at the time you were last online on your phone. **Hide typing** stops showing others that you type. With **Keep deleted messages**, a message someone else deletes for everyone gets a **Show deleted message** button. Messages deleted before that switch was on cannot come back.
+
 Press `Ctrl+I` for the latest changes and a list of what Kwebbol covers compared with WhatsApp. The same page opens from **Settings**.
 
 Choose and test your microphone under **Microphone and camera** in Settings. The choice applies to calls and voice notes. You can test your camera there too, but Kwebbol does not use it for anything else.
