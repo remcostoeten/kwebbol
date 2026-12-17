@@ -720,3 +720,57 @@ fn kept_deletions_keep_the_text_of_others_only() {
         [("theirs".to_string(), "see you at eight".to_string(), true), ("mine".to_string(), String::new(), true)]
     );
 }
+
+#[test]
+fn kept_messages_outlive_their_timer() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_chat(db);
+    for (ix, expires) in [500_i64, 900, 0, 500].iter().enumerate() {
+        insert_message(db, &format!("m{ix}"), 100 + ix as i64, "dinner");
+        set(db, &format!("m{ix}"), "expires", expires);
+    }
+    set(db, "m3", "media", &"view_once");
+    assert_eq!(db::keep_expired(db, 600).expect("ended timers are kept"), 1);
+    assert_eq!(db::remove_expired(db, 1_000).expect("expired messages go").len(), 2);
+    let left: Vec<String> = db
+        .prepare("SELECT wire_id FROM messages ORDER BY wire_id")
+        .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect())
+        .expect("messages can be read");
+    assert_eq!(left, ["m0", "m2"]);
+}
+
+#[test]
+fn a_kept_message_that_arrives_again_stays_kept() {
+    let mut database = TemporaryDatabase::new();
+    let delivery = || db::StoredMessage {
+        chat: "chat@s.whatsapp.net".to_string(),
+        sender_name: String::new(),
+        message: Message {
+            id: 0,
+            wire_id: Some("again".into()),
+            sender: Sender::Me,
+            sender_jid: None,
+            sent_at: local_time(100),
+            text: "dinner".into(),
+            media: Media::None,
+            link: None,
+            quote: None,
+            delivery: Delivery::Sent,
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            starred: false,
+        },
+        keys: None,
+        thumb: None,
+        expires: 500,
+    };
+    let connection = database.connection.as_mut().expect("database is open");
+    db::save_messages(connection, &[delivery()]).expect("message is stored");
+    assert_eq!(db::keep_expired(connection, 600).expect("ended timers are kept"), 1);
+    db::save_messages(connection, &[delivery()]).expect("message is stored again");
+    assert!(db::remove_expired(connection, 1_000).expect("nothing expires").is_empty());
+}

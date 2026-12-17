@@ -635,6 +635,20 @@ pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired
     Ok(expired)
 }
 
+/**
+ * @name keep_expired
+ * @description Marks the messages whose disappearing timer ended as kept for good and returns how many. View once messages are left to be removed.
+ *
+ * @example
+ * let kept = keep_expired(&db, now)?;
+ */
+pub fn keep_expired(db: &Connection, now: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE messages SET expires = -1 WHERE expires > 0 AND expires <= ?1 AND media <> 'view_once'",
+        [now],
+    )
+}
+
 pub fn add_unread(db: &Connection, jid: &str, count: u32) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE chats SET unread = unread + ?2 WHERE jid = ?1",
@@ -696,7 +710,7 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
                 mime = COALESCE(messages.mime, excluded.mime),
                 thumb = COALESCE(messages.thumb, excluded.thumb),
                 local_path = COALESCE(messages.local_path, excluded.local_path),
-                expires = MAX(messages.expires, excluded.expires)",
+                expires = CASE WHEN messages.expires < 0 THEN messages.expires ELSE MAX(messages.expires, excluded.expires) END",
         )?;
         for stored in messages {
             let message = &stored.message;

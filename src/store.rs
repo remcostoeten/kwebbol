@@ -107,7 +107,7 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
     let db = db::open_secure(path, &key).map_err(|error| error.to_string())?;
     let cache = crate::folders::cache_folder();
     db::follow_media_folder(&db, &crate::renamed::former(&cache), &cache).map_err(|error| error.to_string())?;
-    if let Err(error) = remove_expired(&db) {
+    if let Err(error) = settle_expired(&db, crate::settings::read().keep_disappearing) {
         eprintln!("could not remove disappearing messages: {error}");
     }
     let chats = db::load_chats(&db).map_err(|error| error.to_string())?;
@@ -405,10 +405,11 @@ impl Store {
         let Some(db) = self.db.clone() else {
             return;
         };
+        let keep = self.settings.keep_disappearing;
         let (sender, swept) = async_channel::bounded(1);
         crate::worker::run_later(move || {
             let db = db.lock().unwrap_or_else(PoisonError::into_inner);
-            sender.try_send(remove_expired(&db)).ok();
+            sender.try_send(settle_expired(&db, keep)).ok();
         });
         cx.spawn(async move |this, cx| match swept.recv().await {
             Ok(Ok(gone)) if !gone.is_empty() => {
@@ -2781,8 +2782,11 @@ fn keep_transfer(message: &mut Message, shown: &Message) {
     }
 }
 
-fn remove_expired(db: &Connection) -> Result<Vec<(String, String)>, String> {
+fn settle_expired(db: &Connection, keep: bool) -> Result<Vec<(String, String)>, String> {
     let now = chrono::Local::now().timestamp();
+    if keep {
+        db::keep_expired(db, now).map_err(|error| error.to_string())?;
+    }
     let gone = db::remove_expired(db, now).map_err(|error| error.to_string())?;
     let media = wa::media_dir();
     Ok(gone
