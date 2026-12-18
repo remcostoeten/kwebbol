@@ -720,3 +720,21 @@ fn kept_deletions_keep_the_text_of_others_only() {
         [("theirs".to_string(), "see you at eight".to_string(), true), ("mine".to_string(), String::new(), true)]
     );
 }
+
+#[test]
+fn kept_messages_outlive_their_timer() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_chat(db);
+    for (ix, expires) in [500_i64, 900, 0].iter().enumerate() {
+        insert_message(db, &format!("m{ix}"), 100 + ix as i64, "dinner");
+        set(db, &format!("m{ix}"), "expires", expires);
+    }
+    assert_eq!(db::keep_expired(db, 600).expect("ended timers are cleared"), 1);
+    assert_eq!(db::remove_expired(db, 1_000).expect("expired messages go").len(), 1);
+    let left: Vec<String> = db
+        .prepare("SELECT wire_id FROM messages ORDER BY wire_id")
+        .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect())
+        .expect("messages can be read");
+    assert_eq!(left, ["m0", "m2"]);
+}
