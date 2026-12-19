@@ -3,6 +3,7 @@ name = "kwebbol"
 version = "0.1.0-alpha.8"
 edition = "2024"
 description = "A desktop client for WhatsApp"
+license = "MIT"
 
 [dependencies]
 async-channel = "2"

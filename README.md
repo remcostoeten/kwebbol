@@ -121,4 +121,4 @@ cargo test # Run the storage, encryption, settings and call audio tests
 
 xxx,<br/>
 [Remco Stoeten](https://remcostoeten.com)<br/>
-<small>License not specified</small>
+<small>[MIT license](LICENSE)</small>
