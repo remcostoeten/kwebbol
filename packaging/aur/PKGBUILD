@@ -6,7 +6,7 @@ _tag=0.1.0-alpha.8
 pkgdesc='A desktop client for WhatsApp (release binary)'
 arch=('x86_64')
 url='https://github.com/remcostoeten/kwebbol'
-license=('LicenseRef-unknown')
+license=('MIT')
 depends=('alsa-lib' 'dbus' 'gcc-libs' 'glibc' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland')
 optdepends=(
     'org.freedesktop.secrets: keeps the database key, such as gnome-keyring or kwallet'
@@ -24,4 +24,5 @@ package() {
     install -Dm644 share/applications/kwebbol.desktop "$pkgdir/usr/share/applications/kwebbol.desktop"
     install -Dm644 share/icons/hicolor/256x256/apps/kwebbol.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/kwebbol.png"
     install -Dm644 share/icons/hicolor/scalable/apps/kwebbol.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/kwebbol.svg"
+    install -Dm644 share/licenses/kwebbol/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

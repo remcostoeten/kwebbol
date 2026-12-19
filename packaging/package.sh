@@ -13,6 +13,7 @@ package_linux() {
   install -Dm644 packaging/linux/kwebbol.desktop "$root/share/applications/kwebbol.desktop"
   install -Dm644 assets/kwebbol.png "$root/share/icons/hicolor/256x256/apps/kwebbol.png"
   install -Dm644 assets/kwebbol.svg "$root/share/icons/hicolor/scalable/apps/kwebbol.svg"
+  install -Dm644 LICENSE "$root/share/licenses/kwebbol/LICENSE"
   tar -C "$work" -czf "dist/$name.tar.gz" "$name"
 }
 
