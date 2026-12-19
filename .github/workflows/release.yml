@@ -105,3 +105,47 @@ jobs:
           options=()
           case "$GITHUB_REF_NAME" in *-*) options+=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" "${options[@]}" --verify-tag --title "Kwebbol ${GITHUB_REF_NAME#v}" --notes-file notes.md dist/*
+
+  aur:
+    if: github.ref_type == 'tag'
+    needs: publish
+    runs-on: ubuntu-latest
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      AUR_KNOWN_HOSTS: ${{ secrets.AUR_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the PKGBUILD
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v$tag/kwebbol-$tag-linux-x64.tar.gz" -o linux.tar.gz
+          sum="$(sha256sum linux.tar.gz | cut -d' ' -f1)"
+          sed -i \
+            -e "s/^pkgver=.*/pkgver=${tag//-/}/" \
+            -e "s/^pkgrel=.*/pkgrel=1/" \
+            -e "s/^_tag=.*/_tag=$tag/" \
+            -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('$sum')/" \
+            packaging/aur/PKGBUILD
+      - name: Write .SRCINFO
+        run: |
+          docker run --rm -v "$PWD/packaging/aur:/pkg" archlinux:latest bash -c '
+            pacman -Sy --noconfirm --needed base-devel >/dev/null
+            useradd -m builder
+            cp /pkg/PKGBUILD /home/builder/
+            cd /home/builder
+            su builder -c "makepkg --printsrcinfo" > /pkg/.SRCINFO'
+      - name: Push to the AUR
+        if: env.AUR_SSH_PRIVATE_KEY != ''
+        run: |
+          install -dm700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          printf '%s\n' "$AUR_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone ssh://aur@aur.archlinux.org/kwebbol-bin.git aur
+          cp packaging/aur/PKGBUILD packaging/aur/.SRCINFO aur/
+          cd aur
+          git add PKGBUILD .SRCINFO
+          git diff --cached --quiet && exit 0
+          git -c user.name="Remco Stoeten" -c user.email="stoetenremco.rs@gmail.com" commit -m "Update to ${GITHUB_REF_NAME#v}"
+          git push origin HEAD:master
