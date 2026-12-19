@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0-alpha.8 - 2026-12-12
+## 0.1.0-alpha.8 - 2026-12-19
 
 - Kwebbel is now called Kwebbol. Your chats, settings and downloads move along at the first start.
 - Kwebbol also runs on Windows and on Macs with an Apple chip.
@@ -33,6 +33,11 @@
 - Block or report someone from the chat menu.
 - Make a poll with 2 to 12 options and one or more answers. The plus next to the message field opens a menu for it.
 - Send a contact, or a location from its coordinates or a map link.
+- The tray lists unread chats, shows the connection state and controls calls.
+- Snooze notifications and turn message previews on or off from the tray.
+- Click the tray icon to show or hide the window, or start a new chat from its menu.
+- Notifications show the picture of the chat.
+- A Plus section in Settings hides blue ticks, your online status and typing, and keeps messages that others delete.
 
 ## 0.1.0-alpha.7 - 2026-12-12
 
