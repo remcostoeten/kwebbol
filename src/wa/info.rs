@@ -133,14 +133,11 @@ async fn group_details(
         .await
         .map_err(|error| error.to_string())?;
     groups.resolve_participant_addresses(&mut meta).await;
-    let mut members: Vec<GroupMember> = {
-        let state = state
-            .lock()
-            .map_err(|_| "local storage is unavailable".to_string())?;
+    let mut members: Vec<GroupMember> = state.with(|state| {
         meta.participants
             .iter()
             .map(|participant| {
-                let (address, name) = participant_identity(&state, participant);
+                let (address, name) = participant_identity(state, participant);
                 let me = address == state.me;
                 let number = if address.ends_with("@s.whatsapp.net") {
                     phone_label(&address).into()
@@ -155,8 +152,8 @@ async fn group_details(
                     me,
                 }
             })
-            .collect()
-    };
+            .collect::<Vec<_>>()
+    });
     members.sort_by_cached_key(|member| (!member.me, !member.admin, member.name.to_lowercase()));
     let mine = members.iter().find(|member| member.me);
     let may_share = mine
@@ -217,10 +214,12 @@ async fn own_group(client: &Arc<Client>, state: &Shared, code: &str) -> Option<S
     let invited = groups.get_invite_info(code).await.ok()?;
     let mut meta = groups.fetch_metadata(&invited.id).await.ok()?;
     groups.resolve_participant_addresses(&mut meta).await;
-    let state = state.lock().ok()?;
-    meta.participants
-        .iter()
-        .any(|participant| participant_identity(&state, participant).0 == state.me)
+    state
+        .with(|state| {
+            meta.participants
+                .iter()
+                .any(|participant| participant_identity(state, participant).0 == state.me)
+        })
         .then(|| meta.id.to_non_ad().to_string())
 }
 

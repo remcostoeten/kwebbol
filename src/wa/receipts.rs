@@ -29,12 +29,9 @@ pub(super) async fn received(
     let group = source.chat.is_group();
     let at = receipt.timestamp.as_secs();
     let read_at = if delivery == Delivery::Read { at } else { 0 };
-    let (chat, unknown) = {
-        let Ok(mut state) = state.lock() else {
-            return;
-        };
+    let Some((chat, unknown)) = state.with(|state| {
         if group && let Some(alt) = &source.sender_alt {
-            remember_alias(&mut state, &source.sender, alt).ok();
+            remember_alias(state, &source.sender, alt).ok();
         }
         let chat = normalize(&state.aliases, &source.chat);
         let person = if group {
@@ -44,7 +41,7 @@ pub(super) async fn received(
         };
         let own = person == state.me;
         if group && own {
-            return;
+            return None;
         }
         if !own {
             for id in &ids {
@@ -60,17 +57,16 @@ pub(super) async fn received(
             .filter(|id| group && receipts::needs_audience(&state.db, &chat, id).unwrap_or(false))
             .cloned()
             .collect();
-        (chat, unknown)
+        Some((chat, unknown))
+    }) else {
+        return;
     };
     let people = if unknown.is_empty() {
         None
     } else {
         audience(client, state, &source.chat).await
     };
-    let updates = {
-        let Ok(state) = state.lock() else {
-            return;
-        };
+    let updates = state.with(|state| {
         if let Some(people) = &people {
             for id in &unknown {
                 if let Err(error) = receipts::save_audience(&state.db, &chat, id, people) {
@@ -84,10 +80,13 @@ pub(super) async fn received(
         });
         let updates = [(read, Delivery::Read), (rest, Delivery::Delivered)];
         for (ids, delivery) in &updates {
-            db::set_delivery(&state.db, &chat, ids, *delivery).ok();
+            let (at, ids, delivery) = (chat.clone(), ids.clone(), *delivery);
+            state
+                .change(move |db| db::set_delivery(db, &at, &ids, delivery))
+                .ok();
         }
         updates
-    };
+    });
     for (ids, delivery) in updates {
         if !ids.is_empty() {
             let chat = chat.clone();
@@ -114,13 +113,12 @@ pub(super) fn gather(
     tokio::spawn(async move {
         let group = chat.parse::<Jid>().ok().filter(|jid| jid.is_group());
         let needed = group.filter(|_| {
-            state.lock().is_ok_and(|state| {
-                receipts::needs_audience(&state.db, &chat, &wire_id).unwrap_or(false)
-            })
+            state
+                .with(|state| receipts::needs_audience(&state.db, &chat, &wire_id).unwrap_or(false))
         });
         let failed = match needed {
             Some(jid) => !audience(&client, &state, &jid).await.is_some_and(|people| {
-                state.lock().is_ok_and(|state| {
+                state.with(|state| {
                     receipts::save_audience(&state.db, &chat, &wire_id, &people).is_ok()
                 })
             }),
@@ -144,20 +142,21 @@ async fn audience(client: &Arc<Client>, state: &Shared, group: &Jid) -> Option<V
         .await
         .map_err(|error| eprintln!("could not load who gets a group message: {error}"))
         .ok()?;
-    let mut state = state.lock().ok()?;
-    let mut people = Vec::new();
-    for participant in &info.participants {
-        if participant.is_lid()
-            && let Some(phone) = info.phone_jid_for_lid_user(&participant.user)
-        {
-            remember_alias(&mut state, participant, phone).ok();
+    Some(state.with(|state| {
+        let mut people = Vec::new();
+        for participant in &info.participants {
+            if participant.is_lid()
+                && let Some(phone) = info.phone_jid_for_lid_user(&participant.user)
+            {
+                remember_alias(state, participant, phone).ok();
+            }
+            let person = normalize(&state.aliases, participant);
+            if person != state.me {
+                people.push(person);
+            }
         }
-        let person = normalize(&state.aliases, participant);
-        if person != state.me {
-            people.push(person);
-        }
-    }
-    people.sort();
-    people.dedup();
-    Some(people)
+        people.sort();
+        people.dedup();
+        people
+    }))
 }
