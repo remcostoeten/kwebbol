@@ -54,7 +54,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "Photos", "Send and view them, with or without a caption."),
     feature(Coverage::Covered, "Read receipts and typing", "Both ways, including online and last seen."),
     feature(Coverage::Covered, "Pin, archive and mark as unread", "Synced with your phone."),
-    feature(Coverage::Covered, "Chat with a new number", "You don't have to save the contact first."),
+    feature(Coverage::Covered, "Chat with a new number", "You don't have to save the contact first, and you can save it from the chat."),
     feature(Coverage::Covered, "Contact info", "Choose the name of a chat for the number, about text, shared media and groups in common, and to mute, block or report."),
     feature(Coverage::Covered, "Older messages", "Kwebbol asks your phone for them while you scroll up."),
     feature(Coverage::Covered, "Notifications", "With or without the message text."),

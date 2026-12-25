@@ -18,6 +18,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 
 mod chat_menu;
+mod save_contact;
 
 use chat_menu::ChatMenu;
 
@@ -236,6 +237,7 @@ pub struct Conversation {
     pin_focus: FocusHandle,
     chat_menu: ChatMenu,
     attach_menu: Entity<AttachMenu>,
+    naming: Option<(Entity<InputState>, Subscription)>,
 }
 
 enum Compose {
@@ -393,6 +395,7 @@ impl Conversation {
             pin_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             chat_menu: ChatMenu::new(cx),
             attach_menu,
+            naming: None,
         };
         let weak = cx.entity().downgrade();
         conversation.list.set_scroll_handler(move |event, _, cx| {
@@ -461,6 +464,7 @@ impl Conversation {
             .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
         self.close_find(window, cx);
         self.compose = None;
+        self.naming = None;
         self.follow_link(cx);
         self.confirm_delete = None;
         self.pin_menu = None;
@@ -3530,6 +3534,7 @@ impl Render for Conversation {
                             }))
                             .child(self.render_header(window, cx))
                             .when(self.find_open, |el| el.child(self.render_find(cx)))
+                            .children(self.render_save_contact(cx))
                             .children(self.render_pin(cx))
                             .child(if empty_thread {
                                 div().flex_1().min_h(px(0.)).child(self.render_empty_thread(cx)).into_any_element()

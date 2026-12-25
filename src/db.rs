@@ -545,6 +545,25 @@ pub fn save_name(db: &Connection, jid: &str, name: &str, rank: NameRank) -> rusq
     Ok(())
 }
 
+/**
+ * @name save_contact_name
+ * @description Names a person as saved in your contacts, also on the chat with them.
+ *
+ * @example
+ * save_contact_name(&db, "31612345678@s.whatsapp.net", "Lotte")?;
+ */
+pub fn save_contact_name(db: &Connection, jid: &str, name: &str) -> rusqlite::Result<()> {
+    if name.trim().is_empty() {
+        return Ok(());
+    }
+    save_name(db, jid, name, NameRank::Contact)?;
+    db.execute(
+        "UPDATE chats SET name = ?2 WHERE jid = ?1 AND is_group = 0",
+        params![jid, name.trim()],
+    )?;
+    Ok(())
+}
+
 pub fn save_chat(db: &Connection, patch: &ChatPatch) -> rusqlite::Result<()> {
     db.execute(
         "INSERT INTO chats (jid, name, is_group, pinned, muted, unread, last_ts, archived, muted_until)

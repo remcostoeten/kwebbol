@@ -174,6 +174,19 @@ pub fn contact_jid(number: &str) -> Option<String> {
     (8..=15).contains(&digits.len()).then(|| format!("{digits}@s.whatsapp.net"))
 }
 
+/**
+ * @name savable_number
+ * @description Whether a chat id is the phone number of a person, which can be saved as a contact.
+ *
+ * @example
+ * assert!(savable_number("31612345678@s.whatsapp.net"));
+ */
+pub fn savable_number(jid: &str) -> bool {
+    jid.strip_suffix("@s.whatsapp.net").is_some_and(|number| {
+        (7..=15).contains(&number.len()) && number.bytes().all(|digit| digit.is_ascii_digit())
+    })
+}
+
 fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.trim().chars() {

@@ -1108,3 +1108,24 @@ fn a_new_profile_picture_gives_back_the_file_it_replaces() {
     assert_eq!(replace(None).as_deref(), Some("/cache/two.jpg"));
     assert_eq!(replace(None), None);
 }
+
+#[test]
+fn a_saved_contact_names_the_chat_that_had_another_name() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_messages_to_remove(db);
+    let chat = "chat@s.whatsapp.net";
+    db.execute("UPDATE chats SET name = 'Old name' WHERE jid = ?1", [chat])
+        .expect("chat is renamed");
+
+    db::save_contact_name(db, chat, " Lotte ").expect("contact is saved");
+
+    let chats = db::load_chats(db).expect("chats are read");
+    assert_eq!(chats[0].name.as_ref(), "Lotte");
+    let contacts = db::load_contacts(db).expect("contacts are read");
+    assert!(
+        contacts
+            .iter()
+            .any(|(jid, name, _)| jid == chat && name == "Lotte")
+    );
+}

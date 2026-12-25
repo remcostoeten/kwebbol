@@ -1095,6 +1095,9 @@ impl Messenger {
         if self.conversation.update(cx, |c, cx| c.close_menu(cx)) {
             return;
         }
+        if self.conversation.update(cx, |c, cx| c.cancel_save_contact(window, cx)) {
+            return;
+        }
         if self.conversation.update(cx, |c, cx| c.pause_recording(cx)) {
             return;
         }
