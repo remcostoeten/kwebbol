@@ -4659,6 +4659,7 @@ dependencies = [
  "cpal",
  "diesel",
  "embed-resource",
+ "futures-lite",
  "getrandom 0.3.4",
  "gpui-empty-states",
  "gpui-kit",
@@ -4680,6 +4681,7 @@ dependencies = [
  "ureq",
  "whatsapp-rust",
  "windows-registry 0.6.1",
+ "zbus 6.6.0",
 ]
 
 [[package]]
