@@ -202,6 +202,7 @@ impl SettingsPage {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()

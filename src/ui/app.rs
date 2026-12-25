@@ -1106,7 +1106,8 @@ impl Messenger {
             self.close_page(window, cx);
             return;
         }
-        if self.conversation.update(cx, |c, cx| c.close_pin_menu(window, cx))
+        if self.conversation.update(cx, |c, cx| c.cancel_delete(cx))
+            || self.conversation.update(cx, |c, cx| c.close_pin_menu(window, cx))
             || self.conversation.update(cx, |c, cx| c.leave_chat_menu(window, cx))
             || self.conversation.update(cx, |c, cx| c.close_attach(window, cx))
         {

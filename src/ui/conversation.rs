@@ -514,6 +514,21 @@ impl Conversation {
         self.list.scroll_to_end();
     }
 
+    /**
+     * @name cancel_delete
+     * @description Takes back the question whether to delete a message. Returns whether it was asked.
+     *
+     * @example
+     * if conversation.cancel_delete(cx) { return; }
+     */
+    pub fn cancel_delete(&mut self, cx: &mut Context<Self>) -> bool {
+        let asked = self.confirm_delete.take().is_some();
+        if asked {
+            cx.notify();
+        }
+        asked
+    }
+
     pub fn close_menu(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(menu) = self.menu.take() else {
             return false;
