@@ -135,6 +135,7 @@ pub enum Command {
     MarkUnread {
         chat: String,
     },
+    RetryReads,
     Presence {
         hidden: bool,
     },
@@ -618,17 +619,17 @@ async fn serve_commands(
                 for (id, sender) in items {
                     by_sender.entry(sender).or_default().push(id);
                 }
-                let hidden = crate::plus::current().hide_read;
                 for (sender, ids) in by_sender {
-                    let sender = sender.and_then(|s| s.parse::<Jid>().ok());
-                    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                    if !hidden {
-                        client.mark_as_read(&jid, sender.as_ref(), &refs).await.ok();
-                    } else if !jid.is_group() {
-                        mark_read_quietly(&client, &jid, &refs).await;
+                    if !send_read_receipts(&client, &jid, sender.as_deref(), &ids).await {
+                        let kept = store_locally(&state, |db| {
+                            db::keep_unsent_receipts(db, &chat, sender.as_deref(), &ids)
+                        });
+                        if let Err(error) = kept {
+                            eprintln!("could not keep read receipts for later: {error}");
+                        }
                     }
                 }
-                client.chat_actions().mark_chat_as_read(&jid, true, None).await.ok();
+                mark_chat(&client, &state, &chat, true).await;
             }
             Command::Pin { chat, pinned } => {
                 if let Ok(jid) = chat.parse::<Jid>() {
@@ -782,20 +783,15 @@ async fn serve_commands(
                 inbound.send(Inbound::LoggedOut).await.ok();
             }
             Command::Presence { hidden } => {
-                let presence = client.presence();
                 if hidden {
                     client.set_presence_policy(PresencePolicy::Manual);
-                    presence.set_unavailable().await.ok();
                 } else {
                     client.set_presence_policy(PresencePolicy::Automatic);
-                    presence.set_available().await.ok();
                 }
+                announce_presence(&client, hidden).await;
             }
-            Command::MarkUnread { chat } => {
-                if let Ok(jid) = chat.parse::<Jid>() {
-                    client.chat_actions().mark_chat_as_read(&jid, false, None).await.ok();
-                }
-            }
+            Command::MarkUnread { chat } => mark_chat(&client, &state, &chat, false).await,
+            Command::RetryReads => retry_reads(&client, &state).await,
             Command::StartCall { chat, microphone } => calls.dial(chat, microphone),
             Command::AcceptCall { call_id, microphone } => calls.accept(&call_id, microphone),
             Command::RejectCall { call_id } => calls.reject(&call_id),
@@ -833,6 +829,72 @@ async fn serve_commands(
                     .ok();
             }
         }
+    }
+}
+
+async fn send_read_receipts(client: &Arc<Client>, chat: &Jid, sender: Option<&str>, ids: &[String]) -> bool {
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    if crate::plus::current().hide_read {
+        return chat.is_group() || mark_read_quietly(client, chat, &refs).await;
+    }
+    let sender = sender.and_then(|sender| sender.parse::<Jid>().ok());
+    client
+        .mark_as_read(chat, sender.as_ref(), &refs)
+        .await
+        .map_err(|error| eprintln!("could not send read receipts: {error}"))
+        .is_ok()
+}
+
+async fn mark_chat(client: &Arc<Client>, state: &Shared, chat: &str, read: bool) {
+    let Ok(jid) = chat.parse::<Jid>() else {
+        return;
+    };
+    let sent = client.chat_actions().mark_chat_as_read(&jid, read, None).await;
+    if let Err(error) = &sent {
+        eprintln!("could not mark a chat on your other devices: {error}");
+    }
+    let kept = store_locally(state, |db| match &sent {
+        Ok(_) => db::drop_unsent_mark(db, chat),
+        Err(_) => db::keep_unsent_mark(db, chat, read),
+    });
+    if let Err(error) = kept {
+        eprintln!("could not keep a read change for later: {error}");
+    }
+}
+
+async fn retry_reads(client: &Arc<Client>, state: &Shared) {
+    let (receipts, marks) = {
+        let Ok(state) = state.lock() else {
+            return;
+        };
+        let receipts = db::unsent_receipts(&state.db).unwrap_or_default();
+        (receipts, db::unsent_marks(&state.db).unwrap_or_default())
+    };
+    for unsent in receipts {
+        let Ok(jid) = unsent.chat.parse::<Jid>() else {
+            continue;
+        };
+        if send_read_receipts(client, &jid, unsent.sender.as_deref(), &unsent.ids).await {
+            let dropped = store_locally(state, |db| db::drop_unsent_receipts(db, &unsent.chat, &unsent.ids));
+            if let Err(error) = dropped {
+                eprintln!("could not forget sent read receipts: {error}");
+            }
+        }
+    }
+    for (chat, read) in marks {
+        mark_chat(client, state, &chat, read).await;
+    }
+}
+
+async fn announce_presence(client: &Arc<Client>, hidden: bool) {
+    let presence = client.presence();
+    let sent = if hidden {
+        presence.set_unavailable().await
+    } else {
+        presence.set_available().await
+    };
+    if let Err(error) = sent {
+        eprintln!("could not set your online status, it is set again after a reconnect: {error}");
     }
 }
 
@@ -1613,11 +1675,7 @@ async fn handle(
             }
             inbound.send(Inbound::Linked).await.ok();
             inbound.send(Inbound::Online).await.ok();
-            if crate::plus::current().hide_online {
-                client.presence().set_unavailable().await.ok();
-            } else {
-                client.presence().set_available().await.ok();
-            }
+            announce_presence(&client, crate::plus::current().hide_online).await;
             let name = client.push_name();
             if !name.is_empty() {
                 inbound.send(Inbound::Me(name)).await.ok();
@@ -1792,6 +1850,10 @@ async fn handle(
         Event::MarkChatAsReadUpdate(update) => {
             let unread = if update.action.read.unwrap_or(true) { 0 } else { 1 };
             patch_flags(&state, &update.jid, None, None, Some(unread));
+            if let Ok(state) = state.lock() {
+                let chat = normalize(&state.aliases, &update.jid);
+                db::drop_unsent_mark(&state.db, &chat).ok();
+            }
             inbound.send(Inbound::Reload).await.ok();
         }
         Event::IncomingCall(call) => match &call.action {
@@ -1834,7 +1896,7 @@ async fn handle(
 }
 
 // Like WhatsApp with read receipts off: read-self tells our own devices only, so the sender sees no blue ticks.
-async fn mark_read_quietly(client: &Client, chat: &Jid, ids: &[&str]) {
+async fn mark_read_quietly(client: &Client, chat: &Jid, ids: &[&str]) -> bool {
     let now = chrono::Utc::now().timestamp().to_string();
     for chunk in ids.chunks(256) {
         let Some((first, rest)) = chunk.split_first() else {
@@ -1849,8 +1911,12 @@ async fn mark_read_quietly(client: &Client, chat: &Jid, ids: &[&str]) {
             let items: Vec<_> = rest.iter().map(|id| whatsapp_rust::NodeBuilder::new("item").attr("id", *id).build()).collect();
             receipt = receipt.children(vec![whatsapp_rust::NodeBuilder::new("list").children(items).build()]);
         }
-        client.send_node(receipt.build()).await.ok();
+        if let Err(error) = client.send_node(receipt.build()).await {
+            eprintln!("could not mark messages read on your other devices: {error}");
+            return false;
+        }
     }
+    true
 }
 
 fn view_once_placeholder(state: &mut State, info: &MessageInfo) -> rusqlite::Result<Option<StoredMessage>> {

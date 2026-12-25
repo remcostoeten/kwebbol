@@ -104,6 +104,10 @@ CREATE TABLE IF NOT EXISTS pins (
     chat TEXT NOT NULL, wire_id TEXT NOT NULL, pinned_at INTEGER NOT NULL, ends INTEGER NOT NULL,
     PRIMARY KEY (chat, wire_id)
 );
+CREATE TABLE IF NOT EXISTS unsent_marks (chat TEXT PRIMARY KEY, as_read INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS unsent_receipts (
+    chat TEXT NOT NULL, wire_id TEXT NOT NULL, sender TEXT NOT NULL DEFAULT '', PRIMARY KEY (chat, wire_id)
+);
 ";
 
 const NEARBY: usize = 3000;
@@ -494,7 +498,7 @@ pub fn clear_account(db: &Connection) -> rusqlite::Result<()> {
          DELETE FROM search_queue; DELETE FROM searches;
          DELETE FROM messages; DELETE FROM chats; DELETE FROM names; DELETE FROM aliases;
          DELETE FROM reactions; DELETE FROM polls; DELETE FROM poll_votes; DELETE FROM meta;
-         DELETE FROM stars; DELETE FROM pins;",
+         DELETE FROM stars; DELETE FROM pins; DELETE FROM unsent_marks; DELETE FROM unsent_receipts;",
     )?;
     tx.execute_batch(SCHEMA)?;
     tx.commit()
@@ -655,6 +659,121 @@ pub fn add_unread(db: &Connection, jid: &str, count: u32) -> rusqlite::Result<()
         params![jid, count],
     )?;
     Ok(())
+}
+
+/**
+ * @name keep_unsent_mark
+ * @description Remembers that the phone has not heard yet that a chat was marked read or unread. The newest choice replaces the older one.
+ *
+ * @example
+ * keep_unsent_mark(&db, "31612345678@s.whatsapp.net", true)?;
+ */
+pub fn keep_unsent_mark(db: &Connection, chat: &str, read: bool) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO unsent_marks (chat, as_read) VALUES (?1, ?2) ON CONFLICT(chat) DO UPDATE SET as_read = excluded.as_read",
+        params![chat, read],
+    )?;
+    Ok(())
+}
+
+/**
+ * @name drop_unsent_mark
+ * @description Forgets the read or unread change waiting for a chat, because it arrived or the phone decided otherwise.
+ *
+ * @example
+ * drop_unsent_mark(&db, "31612345678@s.whatsapp.net")?;
+ */
+pub fn drop_unsent_mark(db: &Connection, chat: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM unsent_marks WHERE chat = ?1", [chat])?;
+    Ok(())
+}
+
+/**
+ * @name unsent_marks
+ * @description The read and unread changes to send again, as chat and whether it was read. A change that no longer fits the chat, such as read after a newer message arrived, is forgotten.
+ *
+ * @example
+ * for (chat, read) in unsent_marks(&db)? { send(chat, read); }
+ */
+pub fn unsent_marks(db: &Connection) -> rusqlite::Result<Vec<(String, bool)>> {
+    db.execute(
+        "DELETE FROM unsent_marks WHERE NOT EXISTS (
+             SELECT 1 FROM chats c WHERE c.jid = unsent_marks.chat AND (c.unread = 0) = unsent_marks.as_read)",
+        [],
+    )?;
+    let mut statement = db.prepare("SELECT chat, as_read FROM unsent_marks ORDER BY chat")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnsentReceipts {
+    pub chat: String,
+    pub sender: Option<String>,
+    pub ids: Vec<String>,
+}
+
+/**
+ * @name keep_unsent_receipts
+ * @description Remembers read receipts that could not be sent.
+ *
+ * @example
+ * keep_unsent_receipts(&db, "31612345678@s.whatsapp.net", None, &["3EB0".to_string()])?;
+ */
+pub fn keep_unsent_receipts(db: &Connection, chat: &str, sender: Option<&str>, ids: &[String]) -> rusqlite::Result<()> {
+    let mut insert = db.prepare("INSERT OR IGNORE INTO unsent_receipts (chat, wire_id, sender) VALUES (?1, ?2, ?3)")?;
+    for id in ids {
+        insert.execute(params![chat, id, sender.unwrap_or_default()])?;
+    }
+    Ok(())
+}
+
+/**
+ * @name drop_unsent_receipts
+ * @description Forgets read receipts that have been sent now.
+ *
+ * @example
+ * drop_unsent_receipts(&db, &unsent.chat, &unsent.ids)?;
+ */
+pub fn drop_unsent_receipts(db: &Connection, chat: &str, ids: &[String]) -> rusqlite::Result<()> {
+    let mut delete = db.prepare("DELETE FROM unsent_receipts WHERE chat = ?1 AND wire_id = ?2")?;
+    for id in ids {
+        delete.execute(params![chat, id])?;
+    }
+    Ok(())
+}
+
+/**
+ * @name unsent_receipts
+ * @description The read receipts to send again, grouped by chat and by who sent the messages.
+ *
+ * @example
+ * for unsent in unsent_receipts(&db)? { send(&unsent.chat, &unsent.ids); }
+ */
+pub fn unsent_receipts(db: &Connection) -> rusqlite::Result<Vec<UnsentReceipts>> {
+    let mut statement =
+        db.prepare("SELECT chat, sender, wire_id FROM unsent_receipts ORDER BY chat, sender, wire_id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut groups: Vec<UnsentReceipts> = Vec::new();
+    for row in rows {
+        let (chat, sender, id) = row?;
+        let sender = Some(sender).filter(|sender| !sender.is_empty());
+        match groups.last_mut() {
+            Some(group) if group.chat == chat && group.sender == sender => group.ids.push(id),
+            _ => groups.push(UnsentReceipts {
+                chat,
+                sender,
+                ids: vec![id],
+            }),
+        }
+    }
+    Ok(groups)
 }
 
 /**

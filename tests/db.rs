@@ -91,6 +91,9 @@ fn account_cleanup_removes_all_account_rows() {
         .expect("search is stored");
     insert_message(connection, "waiting", 2, "not indexed yet");
     db::set_meta(connection, "me_jid", "me").expect("account metadata is stored");
+    db::keep_unsent_mark(connection, "chat@s.whatsapp.net", true).expect("mark is kept");
+    db::keep_unsent_receipts(connection, "chat@s.whatsapp.net", None, &["message".to_string()])
+        .expect("receipt is kept");
 
     db::clear_account(connection).expect("account cleanup succeeds");
 
@@ -106,6 +109,8 @@ fn account_cleanup_removes_all_account_rows() {
         "search_queue",
         "message_search_docsize",
         "meta",
+        "unsent_marks",
+        "unsent_receipts",
     ] {
         let count = connection
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -857,4 +862,42 @@ fn a_shared_contact_list_keeps_every_contact_in_order() {
         panic!("one message is loaded");
     };
     assert!(matches!(&loaded.media, Media::Contacts(list) if list[..] == people));
+}
+
+#[test]
+fn an_unsent_read_change_waits_as_long_as_it_fits_the_chat() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_chat(db);
+    let chat = "chat@s.whatsapp.net";
+    db::keep_unsent_mark(db, chat, false).expect("unread is kept");
+    db::keep_unsent_mark(db, chat, true).expect("read replaces it");
+    assert_eq!(db::unsent_marks(db).expect("marks load"), [(chat.to_string(), true)]);
+    db::drop_unsent_mark(db, chat).expect("mark is dropped");
+    assert!(db::unsent_marks(db).expect("marks load").is_empty());
+    db::keep_unsent_mark(db, chat, true).expect("read is kept");
+    db::add_unread(db, chat, 1).expect("a newer message arrives");
+    assert!(db::unsent_marks(db).expect("marks load").is_empty());
+}
+
+#[test]
+fn unsent_receipts_survive_an_upgrade_and_are_grouped_by_sender() {
+    let mut database = TemporaryDatabase::new();
+    let path = database.root.join("kwebbol/messages.db");
+    database
+        .connection()
+        .execute_batch("DROP TABLE unsent_marks; DROP TABLE unsent_receipts; PRAGMA user_version = 0;")
+        .expect("database looks like an older version");
+    drop(database.connection.take());
+    let db = db::open(&path).expect("database reopens");
+    let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    db::keep_unsent_receipts(&db, "group@g.us", Some("lotte"), &ids(&["a", "b"])).expect("receipts are kept");
+    db::keep_unsent_receipts(&db, "group@g.us", Some("sam"), &ids(&["c"])).expect("receipts are kept");
+    db::keep_unsent_receipts(&db, "group@g.us", Some("lotte"), &ids(&["a"])).expect("a receipt is kept once");
+    let unsent = db::unsent_receipts(&db).expect("receipts load");
+    assert_eq!(unsent.len(), 2);
+    assert_eq!(unsent[0].sender.as_deref(), Some("lotte"));
+    assert_eq!(unsent[0].ids, ids(&["a", "b"]));
+    db::drop_unsent_receipts(&db, "group@g.us", &unsent[0].ids).expect("sent receipts are dropped");
+    assert_eq!(db::unsent_receipts(&db).expect("receipts load").len(), 1);
 }
