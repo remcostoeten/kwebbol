@@ -774,3 +774,45 @@ fn a_kept_message_that_arrives_again_stays_kept() {
     db::save_messages(connection, &[delivery()]).expect("message is stored again");
     assert!(db::remove_expired(connection, 1_000).expect("nothing expires").is_empty());
 }
+
+#[test]
+fn a_message_that_cannot_be_shown_is_stored_and_found_like_any_other() {
+    let mut database = TemporaryDatabase::new();
+    let message = db::StoredMessage {
+        chat: "chat@s.whatsapp.net".to_string(),
+        sender_name: "Lotte".to_string(),
+        message: Message {
+            id: 0,
+            wire_id: Some("unsupported".into()),
+            sender: Sender::Contact("Lotte".into()),
+            sender_jid: Some("chat@s.whatsapp.net".into()),
+            sent_at: local_time(100),
+            text: String::new().into(),
+            media: Media::Unsupported,
+            link: None,
+            quote: None,
+            delivery: Delivery::Read,
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            starred: false,
+        },
+        keys: None,
+        thumb: None,
+        expires: 0,
+    };
+    let connection = database.connection.as_mut().expect("database is open");
+    db::save_messages(connection, &[message]).expect("the message is stored");
+    let loaded = db::load_thread(connection, "chat@s.whatsapp.net", db::THREAD_LIMIT).expect("thread loads");
+    let [loaded] = loaded.as_slice() else {
+        panic!("one message is loaded");
+    };
+    assert!(matches!(loaded.media, Media::Unsupported));
+    assert_eq!(loaded.sent_at, local_time(100));
+    assert!(!loaded.can_forward());
+    let query = search::parse("from:lotte").expect("search parses");
+    let today = NaiveDate::from_ymd_opt(2026, 3, 18).expect("valid date");
+    assert_eq!(db::count_messages(connection, &query, today).expect("count succeeds"), 1);
+}

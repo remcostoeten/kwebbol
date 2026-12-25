@@ -808,6 +808,7 @@ fn media_columns(media: &Media) -> (&'static str, String) {
         Media::Contact { name, number } => ("contact", format!("{name}\u{1f}{number}")),
         Media::Poll(poll) => ("poll", poll.question.to_string()),
         Media::ViewOnce(label) => ("view_once", label.to_string()),
+        Media::Unsupported => ("unsupported", String::new()),
     }
 }
 
@@ -866,6 +867,7 @@ fn media_from(kind: &str, meta: &str) -> Media {
             multiple: false,
         }),
         "view_once" => Media::ViewOnce(meta.to_string().into()),
+        "unsupported" => Media::Unsupported,
         _ => Media::None,
     }
 }

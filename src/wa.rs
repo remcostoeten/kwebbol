@@ -31,6 +31,7 @@ use crate::db::{self, ChatPatch, MediaKeys, NameRank, StoredMessage};
 use crate::marked::{PinChange, PinFor, note_pin, note_star, pins_in_history, read_pin, save_pin, set_star};
 use crate::mentions::{show_names, user_of, wire_text};
 use crate::mute::{is_muted, mute_end};
+use crate::placeholder::needs_placeholder;
 use crate::model::{
     Attachment, Delivery, FileInfo, LinkPreview, Media, Member, Mention, Message, MessageId, PollInfo, PollOption,
     Quote, Sender, Transfer, VoiceNote, local_time, phone_label, thumbnail,
@@ -2246,6 +2247,11 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                 continue;
             };
             let content = match parse(message) {
+                Parsed::Content(content)
+                    if matches!(content.media, Media::Unsupported) && info.message_stub_type.is_some() =>
+                {
+                    continue;
+                }
                 Parsed::Content(content) => content,
                 Parsed::Skip => continue,
                 other => {
@@ -2669,7 +2675,10 @@ fn parse(message: &wa::Message) -> Parsed {
         Media::None
     };
     if text.is_empty() && matches!(media, Media::None) && !message.is_view_once() {
-        return Parsed::Skip;
+        if !needs_placeholder(message) {
+            return Parsed::Skip;
+        }
+        media = Media::Unsupported;
     }
     let mut link = None;
     let mut quote = None;

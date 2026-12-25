@@ -19,6 +19,7 @@ pub mod player;
 pub mod mentions;
 pub mod model;
 mod palette;
+pub mod placeholder;
 pub mod places;
 pub mod plus;
 mod programs;
