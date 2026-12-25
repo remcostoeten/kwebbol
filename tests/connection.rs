@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use kwebbol::connection::{Failure, failure};
+use kwebbol::connection::{Failure, failure, link_code_problem};
+use whatsapp_rust::pair_code::PairCodeRejection;
 use whatsapp_rust::types::events::{
     ConnectFailure, ConnectFailureReason, Event, StreamError, StreamReplaced, TempBanReason, TemporaryBan,
 };
@@ -58,4 +59,11 @@ fn a_refused_connection_stops_unless_the_server_is_at_fault() {
 fn a_rate_limit_passes_by_itself() {
     let event = Event::StreamError(StreamError::builder().code("429".to_string()).build());
     assert!(passes(event).contains("slow down"));
+}
+
+#[test]
+fn a_refused_linking_code_says_what_to_do() {
+    assert!(link_code_problem(Some(PairCodeRejection::FeatureNotAvailable)).contains("QR code"));
+    assert!(link_code_problem(Some(PairCodeRejection::RateOverlimit)).contains("wait a few minutes"));
+    assert!(link_code_problem(None).contains("try again"));
 }

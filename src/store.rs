@@ -63,6 +63,15 @@ pub enum Link {
     Online,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum CodeLink {
+    #[default]
+    Idle,
+    Requesting,
+    Shown(SharedString),
+    Failed(SharedString),
+}
+
 struct Opened {
     db: Connection,
     chats: Vec<Chat>,
@@ -181,6 +190,8 @@ pub struct Store {
     drafts: HashMap<ChatId, SharedString>,
     linked: bool,
     qr: Option<SharedString>,
+    code_link: CodeLink,
+    code_turn: u64,
     link: Link,
     sync: HistorySync,
     me: SharedString,
@@ -268,6 +279,8 @@ impl Store {
             drafts: HashMap::new(),
             linked: false,
             qr: None,
+            code_link: CodeLink::Idle,
+            code_turn: 0,
             link: Link::Connecting,
             sync: HistorySync::default(),
             me: SharedString::default(),
@@ -912,6 +925,69 @@ impl Store {
 
     pub fn link(&self) -> Link {
         self.link
+    }
+
+    pub fn code_link(&self) -> &CodeLink {
+        &self.code_link
+    }
+
+    /**
+     * @name request_link_code
+     * @description Asks WhatsApp for a code that links Kwebbol to the phone with this number.
+     *
+     * @example
+     * store.request_link_code("31612345678".into(), cx);
+     */
+    pub fn request_link_code(&mut self, number: String, cx: &mut Context<Self>) {
+        self.set_code_link(CodeLink::Requesting);
+        self.bridge.send(Command::LinkWithPhone { number });
+        self.changed(cx);
+    }
+
+    /**
+     * @name cancel_link_code
+     * @description Drops the linking code and connects again, so there is a fresh QR code to scan.
+     *
+     * @example
+     * store.cancel_link_code(cx);
+     */
+    pub fn cancel_link_code(&mut self, cx: &mut Context<Self>) {
+        if self.code_link != CodeLink::Idle {
+            self.set_code_link(CodeLink::Idle);
+            self.qr = None;
+            self.bridge.send(Command::CancelPhoneLink);
+            self.changed(cx);
+        }
+    }
+
+    fn set_code_link(&mut self, code_link: CodeLink) {
+        self.code_link = code_link;
+        self.code_turn = self.code_turn.wrapping_add(1);
+    }
+
+    fn fail_link_code(&mut self, problem: impl Into<SharedString>) {
+        if matches!(self.code_link, CodeLink::Requesting | CodeLink::Shown(_)) {
+            self.set_code_link(CodeLink::Failed(problem.into()));
+        }
+    }
+
+    fn show_link_code(&mut self, code: String, valid_for: Duration, cx: &mut Context<Self>) {
+        if self.code_link != CodeLink::Requesting {
+            return;
+        }
+        self.set_code_link(CodeLink::Shown(code.into()));
+        let turn = self.code_turn;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(valid_for).await;
+            this.update(cx, |store, cx| {
+                if store.code_turn == turn {
+                    store.fail_link_code("That code expired. Get a new one.");
+                    store.changed(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn syncing(&self) -> Option<Option<u32>> {
@@ -2435,6 +2511,8 @@ impl Store {
             | Inbound::Stopped(_)
             | Inbound::Me(_) => Touched::LIST,
             Inbound::Presence { .. }
+            | Inbound::LinkCode { .. }
+            | Inbound::LinkCodeFailed(_)
             | Inbound::Reload
             | Inbound::History
             | Inbound::Thread(_)
@@ -2468,8 +2546,16 @@ impl Store {
             Inbound::Linked => {
                 self.linked = true;
                 self.qr = None;
+                self.set_code_link(CodeLink::Idle);
             }
-            Inbound::Connecting => self.link = Link::Connecting,
+            Inbound::LinkCode { code, valid_for } => self.show_link_code(code, valid_for, cx),
+            Inbound::LinkCodeFailed(problem) => self.fail_link_code(problem),
+            Inbound::Connecting => {
+                self.link = Link::Connecting;
+                if !self.linked && matches!(self.code_link, CodeLink::Shown(_)) {
+                    self.fail_link_code("The connection dropped, so that code no longer works. Get a new one.");
+                }
+            }
             Inbound::Online => {
                 self.link = Link::Online;
                 if let Some(trouble) = self.trouble.take()
@@ -2501,6 +2587,7 @@ impl Store {
                 self.members.clear();
                 self.linked = false;
                 self.qr = None;
+                self.set_code_link(CodeLink::Idle);
                 self.chats.clear();
                 self.positions.clear();
                 self.contacts.clear();
@@ -2600,7 +2687,10 @@ impl Store {
             Inbound::Reload => self.schedule_reload(false, cx),
             Inbound::History => self.schedule_reload(true, cx),
             Inbound::Error(message) => self.error = Some(message.into()),
-            Inbound::Stopped(reason) => self.stopped = Some(reason.into()),
+            Inbound::Stopped(reason) => {
+                self.stopped = Some(reason.into());
+                self.fail_link_code("Kwebbol is not connected to WhatsApp. Connect first, then get a code.");
+            }
             Inbound::Trouble(message) => {
                 self.trouble = Some(message.into());
                 self.error = self.trouble.clone();

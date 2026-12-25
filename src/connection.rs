@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use whatsapp_rust::pair_code::PairCodeRejection;
 use whatsapp_rust::types::events::{ConnectFailureReason, Event, TempBanReason};
 
 const OUTDATED: &str =
@@ -49,6 +50,25 @@ pub fn failure(event: &Event) -> Option<Failure> {
         _ => return None,
     };
     Some(failure)
+}
+
+/**
+ * @name link_code_problem
+ * @description Says why there is no code to link with a phone number, and what to do about it.
+ *
+ * @example
+ * let shown = link_code_problem(None);
+ */
+pub fn link_code_problem(rejection: Option<PairCodeRejection>) -> &'static str {
+    match rejection {
+        Some(PairCodeRejection::FeatureNotAvailable) => {
+            "Linking with a phone number is not available for this account. Use the QR code instead."
+        }
+        Some(rejection) if rejection.is_throttled() => {
+            "WhatsApp did not give a code. Check the number, wait a few minutes, then try again."
+        }
+        _ => "Could not get a code. Check the number and your internet connection, then try again.",
+    }
 }
 
 fn wait_time(wait: Duration) -> String {

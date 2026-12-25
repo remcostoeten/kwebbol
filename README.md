@@ -12,7 +12,7 @@ Current version: `0.1.0-alpha.8`.
 
 Kwebbol connects to WhatsApp, keeps a local message database, and displays chats in a native desktop window.
 
-- Link a WhatsApp account with the pairing QR code.
+- Link a WhatsApp account with the pairing QR code, or with a code for your phone number.
 - Search contacts and start new chats.
 - Search every chat at once, with filters for chat, sender, kind of message and date.
 - Search text across the full stored history of the open chat.
@@ -40,7 +40,7 @@ brew install ffmpeg # FFmpeg on macOS
 
 On a Mac, use `Cmd` wherever this page says `Ctrl`.
 
-Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. Kwebbol syncs chats after linking.
+Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. If the camera cannot scan it, choose **Link with phone number** and type the code on your phone. Kwebbol syncs chats after linking.
 
 Use the sidebar to select a chat or search for a contact. When no text field has the focus, `Shift+1` to `Shift+9` open the first nine chats in the list. `Escape` moves the focus from the message field to the chat list, and back. When no text field has the focus, press `/` to search chats, contacts and messages by plain words in the sidebar. `Up` and `Down` move through the results, `Enter` opens one, and `Ctrl+Enter` opens it while the search stays focused. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
 

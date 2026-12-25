@@ -12,6 +12,7 @@ pub mod location;
 pub mod message_search;
 pub mod page;
 pub mod parts;
+pub mod phone_link;
 pub mod player;
 pub mod poll;
 pub mod recorder;
