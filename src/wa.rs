@@ -17,16 +17,18 @@ use whatsapp_rust::types::call::CallAction;
 use whatsapp_rust::types::events::UnavailableType;
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::waproto::whatsapp::message::extended_text_message::FontType;
-use whatsapp_rust::{StatusPrivacySetting, StatusSendOptions};
+use whatsapp_rust::{GroupParticipant, StatusPrivacySetting, StatusSendOptions};
 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 use whatsapp_rust::wacore_binary::JidExt;
 
 mod marked;
 mod chat_menu;
 mod groups;
+mod info;
 mod removal;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
+pub use info::{InfoAnswer, InfoRequest};
 pub use removal::Removal;
 
 use crate::call::{CallUpdate, Calls};
@@ -195,6 +197,7 @@ pub enum Command {
         pinned_for: Option<PinFor>,
     },
     ChatMenu(MenuRequest),
+    Info(InfoRequest),
     Remove(Removal),
     SaveContact {
         jid: String,
@@ -277,6 +280,7 @@ pub enum Inbound {
     Call(CallUpdate),
     StatusPosted(Result<usize, String>),
     ChatMenu(MenuAnswer),
+    Info(InfoAnswer),
 }
 
 #[derive(Clone)]
@@ -846,6 +850,7 @@ async fn serve_commands(
                 inbound.send(Inbound::Thread(chat)).await.ok();
             }
             Command::ChatMenu(request) => chat_menu::run(request, &client, &state, &inbound).await,
+            Command::Info(request) => info::run(request, &client, &state, &inbound).await,
             Command::Remove(removal) => removal::run(removal, &client, &state, &inbound).await,
             Command::SaveContact { jid, name } => {
                 if let Err(error) = save_contact(&client, &state, &jid, &name).await {
@@ -1098,27 +1103,10 @@ async fn fetch_members(client: &Arc<Client>, state: &Shared, chat: &str) -> Opti
         .participants
         .iter()
         .filter_map(|participant| {
-            let address = participant
-                .phone_number
-                .as_ref()
-                .map(|phone| phone.to_non_ad().to_string())
-                .unwrap_or_else(|| normalize(&state.aliases, &participant.jid));
+            let (address, name) = participant_identity(&state, participant);
             if address == state.me {
                 return None;
             }
-            let saved: Option<String> = state
-                .db
-                .query_row("SELECT name FROM names WHERE jid = ?1", [&address], |row| row.get(0))
-                .ok();
-            let name = saved
-                .or_else(|| {
-                    participant
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.display_name.as_ref().map(|name| name.to_string()))
-                })
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| phone_label(&address));
             Some(Member {
                 jid: participant.jid.to_non_ad().to_string().into(),
                 name: name.into(),
@@ -1127,6 +1115,28 @@ async fn fetch_members(client: &Arc<Client>, state: &Shared, chat: &str) -> Opti
         .collect();
     members.sort_by_key(|member| member.name.to_lowercase());
     Some(members)
+}
+
+fn participant_identity(state: &State, participant: &GroupParticipant) -> (String, String) {
+    let address = participant
+        .phone_number
+        .as_ref()
+        .map(|phone| phone.to_non_ad().to_string())
+        .unwrap_or_else(|| normalize(&state.aliases, &participant.jid));
+    let saved: Option<String> = state
+        .db
+        .query_row("SELECT name FROM names WHERE jid = ?1", [&address], |row| row.get(0))
+        .ok();
+    let name = saved
+        .or_else(|| {
+            participant
+                .details
+                .as_ref()
+                .and_then(|details| details.display_name.as_ref().map(|name| name.to_string()))
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| phone_label(&address));
+    (address, name)
 }
 
 fn resolve_mentions(state: &State, text: String, jids: &[String]) -> (String, Vec<Mention>) {

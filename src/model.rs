@@ -250,6 +250,28 @@ pub struct Member {
     pub name: SharedString,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMember {
+    pub name: SharedString,
+    pub number: SharedString,
+    pub tint: Tint,
+    pub admin: bool,
+    pub me: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupDetails {
+    pub description: SharedString,
+    pub members: Vec<GroupMember>,
+    pub invite_link: Option<SharedString>,
+}
+
+impl GroupDetails {
+    pub fn includes_me(&self) -> bool {
+        self.members.iter().any(|member| member.me)
+    }
+}
+
 impl Message {
     /**
      * @name can_forward
