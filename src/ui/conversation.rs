@@ -88,6 +88,8 @@ pub struct OpenCard(pub AttachChoice);
 
 pub struct OpenInfo;
 
+pub const REPORT_NOTE: &str = "WhatsApp gets this person's phone number, and which message they sent you last and when. It does not get the text. They are not told about the report.";
+
 pub struct MessageContact {
     pub jid: String,
     pub name: String,

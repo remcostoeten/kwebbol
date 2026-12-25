@@ -1,7 +1,9 @@
+mod contact;
+
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::model::{Chat, ChatId, GroupDetails, GroupMember, initials};
+use crate::model::{Chat, ChatId, GroupDetails, GroupMember, initials, phone_label};
 use crate::palette::px;
 use crate::palette::*;
 use crate::store::Store;
@@ -13,7 +15,11 @@ const INFO_WIDTH: f32 = 560.;
 const FIRST_MEMBERS: usize = 50;
 const MORE_MEMBERS: usize = 100;
 
-pub struct InfoClosed;
+pub enum InfoEvent {
+    Closed,
+    ShowMessage(String),
+    OpenChat { jid: String, name: String },
+}
 
 pub struct InfoPage {
     store: Entity<Store>,
@@ -21,12 +27,14 @@ pub struct InfoPage {
     shown_members: usize,
     confirm_leave: bool,
     copied: bool,
+    shared: contact::SharedLists,
+    reporting: bool,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _subscription: Subscription,
 }
 
-impl EventEmitter<InfoClosed> for InfoPage {}
+impl EventEmitter<InfoEvent> for InfoPage {}
 
 impl InfoPage {
     pub fn new(
@@ -38,17 +46,30 @@ impl InfoPage {
         let subscription = cx.observe(&store, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        store.update(cx, |store, cx| store.load_group_info(&chat, cx));
-        Self {
+        let group = store.read(cx).chat(&chat).is_some_and(|chat| chat.group);
+        store.update(cx, |store, cx| {
+            if group {
+                store.load_group_info(&chat, cx);
+            } else {
+                store.load_contact_info(&chat, cx);
+            }
+        });
+        let page = Self {
             store,
             chat,
             shown_members: FIRST_MEMBERS,
             confirm_leave: false,
             copied: false,
+            shared: contact::SharedLists::default(),
+            reporting: false,
             scroll: ScrollHandle::new(),
             focus,
             _subscription: subscription,
+        };
+        if !group {
+            page.load_shared(cx);
         }
+        page
     }
 
     pub fn chat(&self) -> &ChatId {
@@ -63,6 +84,8 @@ impl InfoPage {
     }
 
     fn render_head(&self, chat: &Chat, window: &Window, cx: &mut Context<Self>) -> Div {
+        let number =
+            (!chat.group && chat.id.ends_with("@s.whatsapp.net")).then(|| phone_label(&chat.id));
         div()
             .flex()
             .items_center()
@@ -70,17 +93,23 @@ impl InfoPage {
             .child(chat_picture(chat, 96., window, cx))
             .child(
                 div()
-                    .id("info-name")
-                    .role(Role::Heading)
-                    .aria_level(2)
-                    .aria_label(chat.name.clone())
                     .flex_1()
                     .min_w(px(0.))
-                    .truncate()
-                    .text_size(text_px(22.))
-                    .line_height(text_px(28.))
-                    .font_weight(FontWeight(650.))
-                    .child(chat.name.clone()),
+                    .child(
+                        div()
+                            .id("info-name")
+                            .role(Role::Heading)
+                            .aria_level(2)
+                            .aria_label(chat.name.clone())
+                            .truncate()
+                            .text_size(text_px(22.))
+                            .line_height(text_px(28.))
+                            .font_weight(FontWeight(650.))
+                            .child(chat.name.clone()),
+                    )
+                    .children(
+                        number.map(|number| div().text_color(themed_rgb(SECONDARY)).child(number)),
+                    ),
             )
     }
 
@@ -243,7 +272,8 @@ impl Render for InfoPage {
             .chat(&self.chat)
             .map(Chat::without_messages);
         let close = icon_button("info-close", "close", 18., false)
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(InfoClosed)));
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(InfoEvent::Closed)));
+        let group = chat.as_ref().is_some_and(|chat| chat.group);
         let content = div()
             .flex()
             .flex_col()
@@ -251,10 +281,16 @@ impl Render for InfoPage {
             .w_full()
             .max_w(px(INFO_WIDTH))
             .when_some(chat, |el, chat| {
+                let sections = if chat.group {
+                    self.render_group(cx)
+                } else {
+                    self.render_contact(&chat, window, cx)
+                };
                 el.child(self.render_head(&chat, window, cx))
-                    .children(self.render_group(cx))
+                    .children(sections)
             });
-        page("Group info", None, close, &self.scroll, content)
+        let title = if group { "Group info" } else { "Contact info" };
+        page(title, None, close, &self.scroll, content)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
     }

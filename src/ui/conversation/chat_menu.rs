@@ -2,7 +2,7 @@ use gpui_kit::component::FocusTrapElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{Conversation, Menu, menu_panel};
+use super::{Conversation, Menu, REPORT_NOTE, menu_panel};
 use crate::model::timer_label;
 use crate::mute::{MuteFor, until_label};
 use crate::palette::px;
@@ -387,9 +387,7 @@ impl Conversation {
         self.show_panel(
             self.chat_menu_panel(window, cx)
                 .child(back)
-                .child(explanation(
-                    "WhatsApp gets this person's phone number, and which message they sent you last and when. It does not get the text. They are not told about the report.",
-                ))
+                .child(explanation(REPORT_NOTE))
                 .children(block)
                 .child(div().flex().justify_end().p(px(6.)).child(send)),
         )
