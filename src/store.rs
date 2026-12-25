@@ -53,6 +53,7 @@ const RELOAD_AFTER: Duration = Duration::from_millis(400);
 const PREFETCH_AFTER: Duration = Duration::from_millis(600);
 const PREFETCHED_CHATS: usize = 8;
 const PROTECT_AFTER: Duration = Duration::from_secs(3);
+const TROUBLE_LINGERS: Duration = Duration::from_secs(30);
 const EVENT_BATCH: usize = 256;
 const SYNC_SILENT_FOR: Duration = Duration::from_secs(60);
 const AUTO_DOWNLOAD_WINDOW: usize = 40;
@@ -1025,6 +1026,17 @@ impl Store {
         self.code_turn = self.code_turn.wrapping_add(1);
     }
 
+    // Some stream errors leave the connection open, so no reconnect clears their notice.
+    fn expire_trouble(&mut self, message: &SharedString, cx: &mut Context<Self>) {
+        if matches!(self.link, Link::Online) && self.trouble.as_ref() == Some(message) {
+            self.trouble = None;
+            if self.error.as_ref() == Some(message) {
+                self.error = None;
+            }
+            self.changed(cx);
+        }
+    }
+
     fn fail_link_code(&mut self, problem: impl Into<SharedString>) {
         if matches!(self.code_link, CodeLink::Requesting | CodeLink::Shown(_)) {
             self.set_code_link(CodeLink::Failed(problem.into()));
@@ -1663,7 +1675,13 @@ impl Store {
             }
         };
         if older.is_empty() {
-            if server_response {
+            // The phone needs a real message to count back from. A chat of only group lines has none.
+            let anchored = self.chat(&id).is_some_and(|chat| {
+                chat.messages
+                    .iter()
+                    .any(|message| message.wire_id.is_some() && !matches!(message.media, Media::Notice(_)))
+            });
+            if server_response || !anchored {
                 self.history_exhausted.insert(id);
             } else if self.history_requested.insert(id.clone()) {
                 self.bridge.send(Command::FetchOlder { chat: id.to_string() });
@@ -2504,12 +2522,12 @@ impl Store {
         else {
             return;
         };
-        found.delivery = Delivery::Pending;
         let command = match (&found.media, found.attachment.as_ref().and_then(|a| a.path.clone())) {
             (Media::Sticker, Some(path)) => Command::Sticker(wa::StickerRequest::Send {
                 chat: chat_id.to_string(),
                 path: path.to_string(),
                 local: message,
+                quote: None,
             }),
             (Media::None, _) => Command::Send {
                 chat: chat_id.to_string(),
@@ -2537,6 +2555,7 @@ impl Store {
             },
             _ => return,
         };
+        found.delivery = Delivery::Pending;
         self.bridge.send(command);
         self.changed(cx);
     }
@@ -2877,8 +2896,14 @@ impl Store {
                 self.fail_link_code("Kwebbol is not connected to WhatsApp. Connect first, then get a code.");
             }
             Inbound::Trouble(message) => {
-                self.trouble = Some(message.into());
+                let message: SharedString = message.into();
+                self.trouble = Some(message.clone());
                 self.error = self.trouble.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(TROUBLE_LINGERS).await;
+                    this.update(cx, |store, cx| store.expire_trouble(&message, cx)).ok();
+                })
+                .detach();
             }
             Inbound::Call(update) => self.apply_call(update, cx),
             Inbound::StatusPosted(posted) => {

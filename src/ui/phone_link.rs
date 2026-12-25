@@ -8,12 +8,15 @@ use crate::store::{CodeLink, Store};
 use crate::ui::attach::card_field;
 use crate::ui::parts::text_button;
 
+const NUMBER_HINT: &str = "Start with + and your country code, such as +31 6 12345678.";
+
 pub struct PhoneLinkClosed;
 
 pub struct PhoneLink {
     store: Entity<Store>,
     number: Entity<InputState>,
     focus: FocusHandle,
+    rejected: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -25,7 +28,10 @@ impl PhoneLink {
         let subscriptions = [
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&number, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.rejected = false;
+                    cx.notify();
+                }
                 InputEvent::PressEnter { .. } => this.request(window, cx),
                 _ => {}
             }),
@@ -35,6 +41,7 @@ impl PhoneLink {
             store,
             number,
             focus: cx.focus_handle(),
+            rejected: false,
             _subscriptions: subscriptions,
         }
     }
@@ -46,6 +53,8 @@ impl PhoneLink {
 
     fn request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(number) = self.digits(cx) else {
+            self.rejected = true;
+            cx.notify();
             return;
         };
         // The field goes away, and keys stop arriving when nothing has the focus.
@@ -65,6 +74,14 @@ impl PhoneLink {
                     .child("Your phone number, with the country code"),
             )
             .child(card_field(&self.number))
+            .children(self.rejected.then(|| {
+                div()
+                    .id("link-number-hint")
+                    .role(Role::Status)
+                    .aria_label(NUMBER_HINT)
+                    .text_color(themed_rgb(SECONDARY))
+                    .child(NUMBER_HINT)
+            }))
             .child(
                 div().flex().child(
                     text_button("get-link-code", "Get code", ready)

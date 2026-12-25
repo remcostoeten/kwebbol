@@ -459,7 +459,11 @@ impl Conversation {
     }
 
     pub fn open(&mut self, id: ChatId, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.composer.read(cx).value();
+        // While editing, the field holds the old message and not the draft of this chat.
+        let draft = match self.chat_id.as_ref().filter(|_| self.is_editing()) {
+            Some(chat) => self.store.read(cx).draft(chat).cloned().unwrap_or_default(),
+            None => self.composer.read(cx).value(),
+        };
         self.store
             .update(cx, |store, cx| store.open(id.clone(), draft, cx));
         if self.chat_id.as_ref() != Some(&id) {
@@ -1115,14 +1119,29 @@ impl Conversation {
         }
         let store = self.store.clone();
         let picker = cx.new(|cx| StickerPicker::new(store, window, cx));
-        let events = cx.subscribe_in(&picker, window, |this, _, event: &StickerEvent, window, cx| {
-            if let StickerEvent::Picked(path) = event {
+        let events = cx.subscribe_in(&picker, window, |this, picker, event: &StickerEvent, window, cx| match event {
+            StickerEvent::Picked(path) => {
                 let path = path.clone();
-                this.store.update(cx, |store, cx| store.send_sticker(path, cx));
+                let reply = match &this.compose {
+                    Some(Compose::Reply { id, .. }) => Some(*id),
+                    _ => None,
+                };
+                if reply.is_some() {
+                    this.compose = None;
+                }
+                this.store.update(cx, |store, cx| store.send_sticker(path, reply, cx));
                 this.show_newest(cx);
+                this.close_menu(cx);
+                this.focus_composer(window, cx);
             }
-            this.close_menu(cx);
-            this.focus_composer(window, cx);
+            StickerEvent::Closed => {
+                // A click into another field closes the picker too, and the cursor belongs there then.
+                let focused = picker.read(cx).is_focused(window, cx);
+                this.close_menu(cx);
+                if focused {
+                    this.focus_composer(window, cx);
+                }
+            }
         });
         self.sticker_picker = Some((picker, events));
     }
