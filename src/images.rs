@@ -3,9 +3,12 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::{App, EntityId, RenderImage, SharedString, Window};
 use image::{DynamicImage, Frame, ImageDecoder, ImageReader};
+
+const RETRY_AFTER: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fit {
@@ -41,7 +44,7 @@ enum Slot {
         bytes: usize,
         used: u64,
     },
-    Failed,
+    Failed(Vec<EntityId>),
 }
 
 #[derive(Default)]
@@ -68,13 +71,12 @@ impl Images {
                 *used = self.clock;
                 Found::Ready(image.clone())
             }
-            Some(Slot::Loading(views)) => {
+            Some(Slot::Loading(views) | Slot::Failed(views)) => {
                 if !views.contains(&view) {
                     views.push(view);
                 }
                 Found::Waiting
             }
-            Some(Slot::Failed) => Found::Waiting,
             None => {
                 self.slots.insert(key.clone(), Slot::Loading(vec![view]));
                 Found::Missing
@@ -83,16 +85,25 @@ impl Images {
     }
 
     fn finish(&mut self, key: &Key, loaded: Option<(Arc<RenderImage>, usize)>) -> Vec<EntityId> {
+        let views = match self.slots.remove(key) {
+            Some(Slot::Loading(views)) => views,
+            _ => Vec::new(),
+        };
         let slot = match loaded {
             Some((image, bytes)) => Slot::Ready {
                 image,
                 bytes,
                 used: self.clock,
             },
-            None => Slot::Failed,
+            None => Slot::Failed(views.clone()),
         };
-        match self.slots.insert(key.clone(), slot) {
-            Some(Slot::Loading(views)) => views,
+        self.slots.insert(key.clone(), slot);
+        views
+    }
+
+    fn forget_failed(&mut self, key: &Key) -> Vec<EntityId> {
+        match self.slots.remove(key) {
+            Some(Slot::Failed(views)) => views,
             _ => Vec::new(),
         }
     }
@@ -131,7 +142,7 @@ impl Images {
 
 /**
  * @name picture
- * @description A cached media file, scaled down to the size it is shown at. Returns None while it loads in the background and redraws the view when it is ready.
+ * @description A cached media file, scaled down to the size it is shown at. Returns None while it loads in the background and redraws the view when it is ready. A file that could not be loaded is tried again after a short wait.
  *
  * @example
  * let photo = picture(&path, Fit::Bubble, window, cx);
@@ -149,6 +160,7 @@ pub fn picture(path: &SharedString, fit: Fit, window: &Window, cx: &mut App) -> 
             .background_executor()
             .spawn(async move { load(Path::new(path.as_ref()), fit) })
             .await;
+        let failed = loaded.is_none();
         cx.update(|cx| {
             let (views, dropped) =
                 IMAGES.with_borrow_mut(|images| (images.finish(&key, loaded), images.evict(&key)));
@@ -159,6 +171,14 @@ pub fn picture(path: &SharedString, fit: Fit, window: &Window, cx: &mut App) -> 
                 cx.notify(view);
             }
         });
+        if failed {
+            cx.background_executor().timer(RETRY_AFTER).await;
+            cx.update(|cx| {
+                for view in IMAGES.with_borrow_mut(|images| images.forget_failed(&key)) {
+                    cx.notify(view);
+                }
+            });
+        }
     })
     .detach();
     None
