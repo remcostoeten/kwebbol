@@ -163,6 +163,7 @@ pub enum Media {
     },
     Poll(PollInfo),
     ViewOnce(SharedString),
+    Unsupported,
 }
 
 #[derive(Clone, Debug)]
@@ -381,12 +382,13 @@ impl Media {
             Media::Contact { name, .. } => Some(format!("Contact: {name}").into()),
             Media::Poll(poll) => Some(format!("Poll: {}", poll.question).into()),
             Media::ViewOnce(label) => Some(label.clone()),
+            Media::Unsupported => Some("This message can be seen on your phone".into()),
         }
     }
 
     pub fn icon(&self) -> Option<&'static str> {
         match self {
-            Media::None => None,
+            Media::None | Media::Unsupported => None,
             Media::Photo | Media::Video { .. } | Media::Sticker | Media::ViewOnce(_) => Some("photo"),
             Media::Voice(_) => Some("mic"),
             Media::File(_) | Media::Contact { .. } | Media::Poll(_) => Some("doc"),

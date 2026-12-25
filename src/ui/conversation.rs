@@ -1669,7 +1669,7 @@ impl Conversation {
                 None => card.into_any_element(),
             });
         }
-        if !matches!(message.media, Media::None) && !hidden {
+        if !matches!(message.media, Media::None | Media::Unsupported) && !hidden {
             body = body.child(self.render_media(&message, nest, window, cx));
         }
         let Formatted { text: shown, marks } = if hidden {
@@ -1750,6 +1750,9 @@ impl Conversation {
             } else {
                 self.render_links(id, links.clone(), urls, chosen, styled, cx).into_any_element()
             })
+        } else if matches!(message.media, Media::Unsupported) {
+            let line = message.media.summary().unwrap_or_default();
+            Some(div().text_color(themed_rgb(tertiary())).child(line).into_any_element())
         } else {
             None
         };
@@ -2683,7 +2686,7 @@ impl Conversation {
             Transfer::Idle => SharedString::default(),
         };
         match &message.media {
-            Media::None => div().into_any_element(),
+            Media::None | Media::Unsupported => div().into_any_element(),
             Media::Photo | Media::Sticker | Media::Video { .. } => {
                 let sticker = matches!(message.media, Media::Sticker);
                 let video = match message.media {
