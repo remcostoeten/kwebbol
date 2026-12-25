@@ -25,6 +25,7 @@ use crate::settings::{self, Settings};
 use crate::tray::{CallState, ConnectionState, MAX_UNREAD_ITEMS, NotificationSnooze, Snapshot, UnreadChat};
 use crate::wa::{self, Bridge, Command, Inbound, QuoteTarget};
 
+mod info;
 mod marked;
 mod removal;
 
@@ -218,6 +219,7 @@ pub struct Store {
     pins: HashMap<ChatId, Vec<Pin>>,
     pin_generations: HashMap<ChatId, u64>,
     menu: chat_menu::MenuState,
+    info: info::InfoState,
     snooze_wake: Option<Task<()>>,
 }
 
@@ -307,6 +309,7 @@ impl Store {
             pins: HashMap::new(),
             pin_generations: HashMap::new(),
             menu: Default::default(),
+            info: Default::default(),
             snooze_wake: None,
         };
         store.schedule_notification_snooze(cx);
@@ -501,6 +504,7 @@ impl Store {
             self.index_chats();
             self.drafts.remove(id);
             self.members.remove(id);
+            self.info.forget(id);
             self.pins.remove(id);
             self.pending_receipts.remove(id);
             self.history_exhausted.remove(id);
@@ -2557,6 +2561,7 @@ impl Store {
             | Inbound::Call(_)
             | Inbound::Members { .. }
             | Inbound::MembersChanged(_)
+            | Inbound::Info(_)
             | Inbound::StatusPosted(_) => Touched::NEITHER,
             Inbound::Receipt { chat, .. }
             | Inbound::Typing { chat, .. }
@@ -2623,6 +2628,7 @@ impl Store {
                 self.members.insert(chat.into(), members);
             }
             Inbound::MembersChanged(chat) => {
+                self.follow_members(&chat);
                 if self.members.contains_key(chat.as_str())
                     || self.current.as_deref() == Some(chat.as_str())
                 {
@@ -2649,6 +2655,7 @@ impl Store {
                 self.newer_exhausted.clear();
                 self.pins.clear();
                 self.menu = Default::default();
+                self.info = Default::default();
                 self.thread_revision = self.thread_revision.wrapping_add(1);
             }
             Inbound::Syncing(progress) => {
@@ -2820,6 +2827,7 @@ impl Store {
                 }
             }
             Inbound::ChatMenu(answer) => self.apply_menu(answer),
+            Inbound::Info(answer) => self.apply_info(answer),
         }
     }
 

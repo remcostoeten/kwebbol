@@ -23,8 +23,9 @@ use crate::ui::attach::{AttachChoice, CardClosed};
 use crate::ui::call::CallBar;
 use crate::ui::command_palette::{CommandPalette, PaletteEvent};
 use crate::ui::contact::ContactSheet;
-use crate::ui::conversation::{Conversation, ForwardMessage, MessageContact, OpenCard};
+use crate::ui::conversation::{Conversation, ForwardMessage, MessageContact, OpenCard, OpenInfo};
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
+use crate::ui::info::{InfoClosed, InfoPage};
 use crate::ui::location::LocationSheet;
 use crate::ui::parts::{text_button, window_button};
 use crate::ui::phone_link::{PhoneLink, PhoneLinkClosed};
@@ -61,6 +62,7 @@ impl Render for SidebarEdge {
 enum Page {
     About(Entity<About>),
     Settings(Entity<SettingsPage>),
+    Info(Entity<InfoPage>),
 }
 
 impl Page {
@@ -68,6 +70,7 @@ impl Page {
         match self {
             Self::About(page) => page.clone().into(),
             Self::Settings(page) => page.clone().into(),
+            Self::Info(page) => page.clone().into(),
         }
     }
 }
@@ -257,6 +260,9 @@ impl Messenger {
             cx.subscribe_in(&conversation, window, |this, _, event: &MessageContact, window, cx| {
                 this.start_chat(event.jid.clone(), event.name.clone(), window, cx);
             }),
+            cx.subscribe_in(&conversation, window, |this, _, _: &OpenInfo, window, cx| {
+                this.open_info(window, cx);
+            }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
@@ -270,6 +276,13 @@ impl Messenger {
                 }
                 if store.read(cx).linked() {
                     this.phone_link = None;
+                }
+                if let Some((Page::Info(info), _)) = &this.page {
+                    let chat = info.read(cx).chat().clone();
+                    let store = store.read(cx);
+                    if !store.linked() || store.chat(&chat).is_none() {
+                        this.page = None;
+                    }
                 }
                 let revision = store.read(cx).contacts_revision();
                 if this.new_chat_contacts_revision != revision {
@@ -659,6 +672,19 @@ impl Messenger {
             this.close_page(window, cx);
         });
         self.page = Some((Page::About(page), events));
+        cx.notify();
+    }
+
+    fn open_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.store.read(cx).current_id().cloned() else {
+            return;
+        };
+        self.palette_open = false;
+        let page = cx.new(|cx| InfoPage::new(self.store.clone(), chat, window, cx));
+        let events = cx.subscribe_in(&page, window, |this, _, _: &InfoClosed, window, cx| {
+            this.close_page(window, cx);
+        });
+        self.page = Some((Page::Info(page), events));
         cx.notify();
     }
 

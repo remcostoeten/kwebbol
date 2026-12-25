@@ -86,6 +86,8 @@ pub struct ForwardMessage(pub MessageId);
 
 pub struct OpenCard(pub AttachChoice);
 
+pub struct OpenInfo;
+
 pub struct MessageContact {
     pub jid: String,
     pub name: String,
@@ -248,6 +250,8 @@ enum Compose {
 impl EventEmitter<ForwardMessage> for Conversation {}
 
 impl EventEmitter<OpenCard> for Conversation {}
+
+impl EventEmitter<OpenInfo> for Conversation {}
 
 impl EventEmitter<MessageContact> for Conversation {}
 
@@ -3193,9 +3197,17 @@ impl Conversation {
                     .gap(px(12.))
                     .when_some(header_avatar, |el, picture| el.child(picture))
                     .child(
-                        div()
+                        pressable(div().id("chat-info"), Role::Button, format!("Open info about {title}"))
+                            .aria_description(status.clone())
                             .flex_1()
                             .min_w(px(0.))
+                            .mx(px(-8.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(themed_rgb(HOVER)))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenInfo)))
                             .child(
                                 div()
                                     .truncate()
