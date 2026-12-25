@@ -70,6 +70,11 @@ pub fn run() {
     app.run(|cx| {
         init(cx);
         cx.set_quit_mode(QuitMode::LastWindowClosed);
+        cx.on_app_quit(|_| {
+            store::remove_opened_files();
+            async {}
+        })
+        .detach();
         #[cfg(not(target_os = "linux"))]
         cx.set_app_identity(APP_ID, "Kwebbol");
         #[cfg(target_os = "windows")]

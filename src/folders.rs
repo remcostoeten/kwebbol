@@ -73,6 +73,21 @@ pub fn cache_folder() -> PathBuf {
 }
 
 /**
+ * @name opened_folder
+ * @description Where decrypted copies wait while another app shows them: the private runtime folder of this user, or the cache folder where the system has none.
+ *
+ * @example
+ * let path = opened_folder().join("scan.pdf");
+ */
+pub fn opened_folder() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|runtime| runtime.is_absolute())
+        .map(|runtime| runtime.join("kwebbol/open"))
+        .unwrap_or_else(|| cache_folder().join("open"))
+}
+
+/**
  * @name downloads_folder
  * @description Where files the user saves end up.
  *
