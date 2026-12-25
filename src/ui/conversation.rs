@@ -517,7 +517,8 @@ impl Conversation {
         }
         match &self.chat_id {
             Some(id) => self.recorder = self.kept_recorders.remove(id),
-            None => self.kept_recorders.clear(),
+            None if !self.store.read(cx).linked() => self.kept_recorders.clear(),
+            None => {}
         }
     }
 

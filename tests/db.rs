@@ -901,3 +901,121 @@ fn unsent_receipts_survive_an_upgrade_and_are_grouped_by_sender() {
     db::drop_unsent_receipts(&db, "group@g.us", &unsent[0].ids).expect("sent receipts are dropped");
     assert_eq!(db::unsent_receipts(&db).expect("receipts load").len(), 1);
 }
+
+fn add_messages_to_remove(db: &Connection) {
+    db.execute_batch(
+        "INSERT INTO chats (jid, last_ts, unread, pinned) VALUES ('chat@s.whatsapp.net', 300, 1, 1);
+         INSERT INTO messages (chat, wire_id, from_me, ts, text, local_path)
+         VALUES ('chat@s.whatsapp.net', 'old', 0, 100, 'old', '/cache/old.jpg'),
+                ('chat@s.whatsapp.net', 'starred', 0, 200, 'keep me', NULL),
+                ('chat@s.whatsapp.net', 'new', 0, 300, 'new', NULL);
+         INSERT INTO stars VALUES ('chat@s.whatsapp.net', 'starred', 1);
+         INSERT INTO reactions VALUES ('chat@s.whatsapp.net', 'old', 'ann@s.whatsapp.net', 'x');",
+    )
+    .expect("chat is stored");
+}
+
+fn wire_ids(db: &Connection) -> Vec<String> {
+    let mut query = db
+        .prepare("SELECT wire_id FROM messages ORDER BY ts")
+        .expect("query is valid");
+    let ids = query
+        .query_map([], |row| row.get(0))
+        .expect("messages are read")
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .expect("ids are read");
+    ids
+}
+
+#[test]
+fn a_deleted_chat_leaves_the_list_unless_a_newer_message_is_left() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_messages_to_remove(db);
+    let chat = "chat@s.whatsapp.net";
+
+    let mut removed = db::delete_chat(db, chat, 200).expect("older messages are deleted");
+    removed.wire_ids.sort();
+    assert_eq!(removed.wire_ids, ["old", "starred"]);
+    assert_eq!(removed.files, ["/cache/old.jpg"]);
+    assert!(!removed.gone);
+    assert_eq!(db::load_chats(db).expect("chats are read").len(), 1);
+
+    assert!(
+        db::delete_chat(db, chat, 300)
+            .expect("chat is deleted")
+            .gone
+    );
+    assert!(db::load_chats(db).expect("chats are read").is_empty());
+    assert!(wire_ids(db).is_empty());
+    let reactions: i64 = db
+        .query_row("SELECT count(*) FROM reactions", [], |row| row.get(0))
+        .expect("reactions are counted");
+    assert_eq!(reactions, 0);
+}
+
+#[test]
+fn a_cleared_chat_stays_in_the_list_and_keeps_its_stars_when_asked() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_messages_to_remove(db);
+    let chat = "chat@s.whatsapp.net";
+
+    db::clear_chat(db, chat, 300, false).expect("chat is cleared");
+    assert_eq!(wire_ids(db), ["starred"]);
+    db::clear_chat(db, chat, 300, true).expect("chat is cleared");
+    assert!(wire_ids(db).is_empty());
+
+    let chats = db::load_chats(db).expect("chats are read");
+    assert_eq!(chats.len(), 1);
+    assert!(chats[0].preview.is_none());
+    assert_eq!(chats[0].unread, 0);
+}
+
+#[test]
+fn a_message_deleted_for_you_leaves_a_file_that_another_message_shows() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_messages_to_remove(db);
+    db.execute(
+        "INSERT INTO messages (chat, wire_id, from_me, ts, local_path)
+         VALUES ('other@s.whatsapp.net', 'copy', 1, 400, '/cache/old.jpg')",
+        [],
+    )
+    .expect("forwarded message is stored");
+
+    let removed = db::delete_message(db, "chat@s.whatsapp.net", "old").expect("message is deleted");
+    assert_eq!(removed.wire_ids, ["old"]);
+    assert!(removed.files.is_empty());
+    let removed = db::delete_message(db, "other@s.whatsapp.net", "copy").expect("copy is deleted");
+    assert_eq!(removed.files, ["/cache/old.jpg"]);
+    let missing =
+        db::delete_message(db, "chat@s.whatsapp.net", "missing").expect("nothing is deleted");
+    assert!(missing.wire_ids.is_empty());
+}
+
+#[test]
+fn the_phone_removes_up_to_the_newest_message_it_names() {
+    assert_eq!(db::removal_cutoff(Some(100), Some(150), Some(900)), 150);
+    assert_eq!(db::removal_cutoff(Some(100), None, Some(900)), 100);
+    assert_eq!(db::removal_cutoff(None, None, Some(900)), 900);
+    assert_eq!(db::removal_cutoff(None, None, None), i64::MAX);
+}
+
+#[test]
+fn a_chat_can_be_emptied_after_an_upgrade() {
+    let mut database = TemporaryDatabase::new();
+    let path = database.root.join("kwebbol/messages.db");
+    database
+        .connection()
+        .execute_batch("ALTER TABLE chats DROP COLUMN emptied; PRAGMA user_version = 0;")
+        .expect("database looks like an older version");
+    drop(database.connection.take());
+    database.connection = Some(db::open(&path).expect("database reopens"));
+    let db = database.connection();
+    add_messages_to_remove(db);
+
+    db::clear_chat(db, "chat@s.whatsapp.net", 300, true).expect("chat is cleared");
+
+    assert_eq!(db::load_chats(db).expect("chats are read").len(), 1);
+}
