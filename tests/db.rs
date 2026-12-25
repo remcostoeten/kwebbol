@@ -1019,3 +1019,20 @@ fn a_chat_can_be_emptied_after_an_upgrade() {
 
     assert_eq!(db::load_chats(db).expect("chats are read").len(), 1);
 }
+
+#[test]
+fn the_phone_is_told_about_the_newest_message_or_the_named_one() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_messages_to_remove(db);
+    let chat = "chat@s.whatsapp.net";
+
+    let newest = db::message_key(db, chat, None).expect("chat has messages");
+    assert_eq!((newest.wire_id.as_str(), newest.ts), ("new", 300));
+    let named = db::message_key(db, chat, Some("old")).expect("message is stored");
+    assert_eq!(
+        (named.wire_id.as_str(), named.ts, named.from_me),
+        ("old", 100, false)
+    );
+    assert!(db::message_key(db, "other@s.whatsapp.net", None).is_none());
+}

@@ -124,7 +124,7 @@ async fn answer(inbound: &ChannelSender<Inbound>, answer: MenuAnswer) {
     inbound.send(Inbound::ChatMenu(answer)).await.ok();
 }
 
-fn target(client: &Client, chat: &str) -> Result<Jid, String> {
+pub(super) fn target(client: &Client, chat: &str) -> Result<Jid, String> {
     if !client.is_logged_in() {
         return Err("Kwebbol is not connected to WhatsApp, try again in a moment".to_string());
     }

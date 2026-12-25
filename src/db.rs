@@ -208,6 +208,13 @@ pub struct Expired {
     pub file: Option<String>,
 }
 
+pub struct StoredKey {
+    pub wire_id: String,
+    pub sender: String,
+    pub from_me: bool,
+    pub ts: i64,
+}
+
 pub struct Removed {
     pub wire_ids: Vec<String>,
     pub files: Vec<String>,
@@ -2111,6 +2118,30 @@ pub fn last_received(db: &Connection, chat: &str) -> Option<(String, i64)> {
         "SELECT wire_id, ts FROM messages WHERE chat = ?1 AND from_me = 0 ORDER BY ts DESC, rowid DESC LIMIT 1",
         [chat],
         |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .ok()
+}
+
+/**
+ * @name message_key
+ * @description Who sent a stored message and when, which the phone needs to find it. Without an id, the newest message of the chat.
+ *
+ * @example
+ * let newest = message_key(&db, "31612345678@s.whatsapp.net", None);
+ */
+pub fn message_key(db: &Connection, chat: &str, wire_id: Option<&str>) -> Option<StoredKey> {
+    db.query_row(
+        "SELECT wire_id, sender, from_me, ts FROM messages
+         WHERE chat = ?1 AND (?2 IS NULL OR wire_id = ?2) ORDER BY ts DESC, rowid DESC LIMIT 1",
+        params![chat, wire_id],
+        |row| {
+            Ok(StoredKey {
+                wire_id: row.get(0)?,
+                sender: row.get(1)?,
+                from_me: row.get(2)?,
+                ts: row.get(3)?,
+            })
+        },
     )
     .ok()
 }

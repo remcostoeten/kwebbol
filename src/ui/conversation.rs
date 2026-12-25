@@ -2047,32 +2047,32 @@ impl Conversation {
                     this.start_edit(id, window, cx)
                 })))
             })
-            .when(mine, |el| {
-                el.child(if confirming {
-                    pressable(
-                        div().id(SharedString::from(format!("confirm-delete-{id}"))),
-                        Role::Button,
-                        "Delete for everyone",
-                    )
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(px(7.))
-                        .flex()
-                        .items_center()
-                        .bg(themed_rgb(FOCUS))
-                        .text_size(text_px(12.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(themed_rgb(MENU_HOVER)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+            .when(sent, |el| {
+                if !confirming {
+                    return el.child(button("delete", "trash").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.confirm_delete = Some(id);
+                            cx.notify();
+                        },
+                    )));
+                }
+                el.child(
+                    confirm_button(format!("delete-for-me-{id}"), "Delete for me").on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.confirm_delete = None;
-                            this.store.update(cx, |store, cx| store.delete(id, cx));
-                        }))
-                        .child("Delete for everyone")
-                } else {
-                    button("delete", "trash").on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_delete = Some(id);
-                        cx.notify();
-                    }))
+                            this.store
+                                .update(cx, |store, cx| store.delete_for_me(id, cx));
+                        }),
+                    ),
+                )
+                .when(mine, |el| {
+                    el.child(
+                        confirm_button(format!("confirm-delete-{id}"), "Delete for everyone")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_delete = None;
+                                this.store.update(cx, |store, cx| store.delete(id, cx));
+                            })),
+                    )
                 })
             })
     }
@@ -3252,6 +3252,7 @@ impl Conversation {
         let mute = self.mute_item(cx);
         let timer = self.timer_item(cx);
         let person = self.person_items(cx);
+        let removal = self.removal_items(cx);
         self.show_panel(
             self.chat_menu_panel(window, cx)
                 .child(
@@ -3277,7 +3278,8 @@ impl Conversation {
                         })),
                 )
                 .child(timer)
-                .children(person),
+                .children(person)
+                .children(removal),
         )
     }
 
@@ -3581,7 +3583,7 @@ impl ActionSet {
     }
 
     fn width(self) -> f32 {
-        let count = [self.sent, self.sent, self.copyable, self.forwardable, self.editable, self.mine]
+        let count = [self.sent, self.sent, self.copyable, self.forwardable, self.editable, self.sent]
             .into_iter()
             .chain([self.sent; 2])
             .filter(|shown| *shown)
@@ -3697,6 +3699,20 @@ fn save_recording(samples: &[i16]) -> Result<PathBuf, String> {
     let path = crate::wa::media_dir().join(format!("voice-{}.ogg", chrono::Local::now().timestamp_millis()));
     crate::security::write_media_file(&path, &file, &key).map_err(problem)?;
     Ok(path)
+}
+
+fn confirm_button(id: String, label: &'static str) -> Stateful<Div> {
+    pressable(div().id(SharedString::from(id)), Role::Button, label)
+        .h(px(26.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .flex()
+        .items_center()
+        .bg(themed_rgb(FOCUS))
+        .text_size(text_px(12.))
+        .cursor_pointer()
+        .hover(|style| style.bg(themed_rgb(MENU_HOVER)))
+        .child(label)
 }
 
 fn menu_panel(cx: &mut Context<Conversation>) -> Stateful<Div> {
