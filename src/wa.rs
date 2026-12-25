@@ -27,6 +27,7 @@ pub use chat_menu::{MenuAnswer, MenuRequest};
 
 use crate::call::{CallUpdate, Calls};
 use crate::cards::{card_message, selectable, shared_contact};
+use crate::connection::{Failure, failure};
 use crate::db::{self, ChatPatch, MediaKeys, NameRank, StoredMessage};
 use crate::marked::{PinChange, PinFor, note_pin, note_star, pins_in_history, read_pin, save_pin, set_star};
 use crate::mentions::{show_names, user_of, wire_text};
@@ -248,7 +249,8 @@ pub enum Inbound {
     Reload,
     History,
     Error(String),
-    StartFailed(String),
+    Stopped(String),
+    Trouble(String),
     Call(CallUpdate),
     StatusPosted(Result<usize, String>),
     ChatMenu(MenuAnswer),
@@ -298,7 +300,7 @@ type Shared = Arc<Mutex<State>>;
  * start(inbound_tx, commands);
  */
 pub fn start(inbound: ChannelSender<Inbound>, command_rx: Receiver<Command>) {
-    let failures = inbound.clone();
+    let spare = inbound.clone();
     let spawned = std::thread::Builder::new()
         .name("whatsapp".into())
         .spawn(move || {
@@ -308,29 +310,52 @@ pub fn start(inbound: ChannelSender<Inbound>, command_rx: Receiver<Command>) {
                 .build()
             {
                 Ok(runtime) => runtime.block_on(run(inbound.clone(), command_rx)),
-                Err(error) => format!("Could not start the connection to WhatsApp: {error}"),
+                Err(error) => not_started("Could not start the connection to WhatsApp", error),
             };
-            start_failed(&inbound, reason);
+            report_stop(&inbound, reason);
         });
     if let Err(error) = spawned {
-        start_failed(&failures, format!("Could not start the connection to WhatsApp: {error}"));
+        report_stop(&spare, not_started("Could not start the connection to WhatsApp", error));
     }
 }
 
-fn start_failed(inbound: &ChannelSender<Inbound>, reason: String) {
+fn not_started(problem: &str, error: impl std::fmt::Display) -> String {
+    format!("{problem}: {error}. Nothing is sent or received until this is fixed.")
+}
+
+fn report_stop(inbound: &ChannelSender<Inbound>, reason: String) {
     eprintln!("{reason}");
-    inbound.try_send(Inbound::StartFailed(reason)).ok();
+    inbound.try_send(Inbound::Stopped(reason)).ok();
+}
+
+enum SessionEnd {
+    LoggedOut,
+    Retry,
+    Stopped(String),
+}
+
+#[derive(Default)]
+struct StopWatch(Mutex<Option<String>>);
+
+impl EventHandler for StopWatch {
+    fn handle_event(&self, event: Arc<Event>) {
+        if let Some(Failure::Stops(message)) = failure(&event)
+            && let Ok(mut reason) = self.0.lock()
+        {
+            reason.get_or_insert(message);
+        }
+    }
 }
 
 async fn run(inbound: ChannelSender<Inbound>, commands: Receiver<Command>) -> String {
     let dir = db::data_dir();
     let db_key = match crate::security::data_key() {
         Ok(key) => key,
-        Err(error) => return format!("Could not access the system keyring: {error}"),
+        Err(error) => return not_started("Could not access the system keyring", error),
     };
     let db = match db::open_secure(&dir.join("messages.db"), &db_key) {
         Ok(db) => db,
-        Err(error) => return format!("Could not open the message database: {error}"),
+        Err(error) => return not_started("Could not open the message database", error),
     };
     let aliases = db::load_aliases(&db).unwrap_or_default().into_iter().collect();
     let me = db::meta(&db, "me_jid").unwrap_or_default();
@@ -343,12 +368,11 @@ async fn run(inbound: ChannelSender<Inbound>, commands: Receiver<Command>) -> St
 
     loop {
         inbound.send(Inbound::Connecting).await.ok();
-        let logged_out = session(&dir, state.clone(), inbound.clone(), commands.clone()).await;
-        if logged_out {
-            remove_session(&dir);
-            continue;
+        match session(&dir, state.clone(), inbound.clone(), commands.clone()).await {
+            SessionEnd::LoggedOut => remove_session(&dir),
+            SessionEnd::Retry => tokio::time::sleep(RECONNECT_AFTER).await,
+            SessionEnd::Stopped(reason) => return reason,
         }
-        tokio::time::sleep(RECONNECT_AFTER).await;
     }
 }
 
@@ -363,18 +387,18 @@ async fn session(
     state: Shared,
     inbound: ChannelSender<Inbound>,
     commands: Receiver<Command>,
-) -> bool {
+) -> SessionEnd {
     let path = dir.join("session.db");
     let session_key = match crate::security::data_key() {
         Ok(key) => key,
         Err(error) => {
             inbound.send(Inbound::Error(format!("Could not access the system keyring: {error}"))).await.ok();
-            return false;
+            return SessionEnd::Retry;
         }
     };
     if let Err(error) = crate::security::protect_database(&path, &session_key) {
         inbound.send(Inbound::Error(format!("Could not encrypt the WhatsApp session: {error}"))).await.ok();
-        return false;
+        return SessionEnd::Retry;
     }
     let sql_key = crate::security::sqlcipher_key(&session_key);
     let config = whatsapp_rust::store::SqliteDatabaseConfig::default().with_connection_init(move |connection| {
@@ -387,7 +411,7 @@ async fn session(
         Err(error) => {
             eprintln!("could not open the session store: {error}");
             inbound.send(Inbound::Error(format!("Could not open the WhatsApp session: {error}"))).await.ok();
-            return false;
+            return SessionEnd::Retry;
         }
     };
     let store = database.store(1);
@@ -418,10 +442,12 @@ async fn session(
         Err(error) => {
             eprintln!("could not start WhatsApp: {error}");
             inbound.send(Inbound::Error(format!("Could not start WhatsApp: {error}"))).await.ok();
-            return false;
+            return SessionEnd::Retry;
         }
     };
     let client = bot.client();
+    let stop_watch = Arc::new(StopWatch::default());
+    let _watching = client.subscribe_handler(stop_watch.clone());
     if crate::plus::current().hide_online {
         client.set_presence_policy(PresencePolicy::Manual);
     }
@@ -431,7 +457,13 @@ async fn session(
     handle.await;
     worker.abort();
     calls.hang_up();
-    logged_out.load(std::sync::atomic::Ordering::SeqCst)
+    if logged_out.load(std::sync::atomic::Ordering::SeqCst) {
+        return SessionEnd::LoggedOut;
+    }
+    match stop_watch.0.lock().ok().and_then(|mut reason| reason.take()) {
+        Some(reason) => SessionEnd::Stopped(reason),
+        None => SessionEnd::Retry,
+    }
 }
 
 async fn serve_commands(
@@ -1593,6 +1625,19 @@ async fn handle(
         }
         Event::Disconnected(_) => {
             inbound.send(Inbound::Connecting).await.ok();
+        }
+        Event::ConnectFailure(_)
+        | Event::StreamError(_)
+        | Event::PairError(_)
+        | Event::QrScannedWithoutMultidevice(_) => {
+            match &*event {
+                Event::PairError(error) => eprintln!("linking failed: {}", error.error),
+                Event::StreamError(error) => eprintln!("WhatsApp stream error: {}", error.code),
+                _ => {}
+            }
+            if let Some(Failure::Passes(message)) = failure(&event) {
+                inbound.send(Inbound::Trouble(message)).await.ok();
+            }
         }
         Event::LoggedOut(_) => {
             logged_out.store(true, std::sync::atomic::Ordering::SeqCst);

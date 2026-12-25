@@ -1239,7 +1239,7 @@ impl Messenger {
 
     fn render_pairing(&self, cx: &App) -> impl IntoElement {
         let store = self.store.read(cx);
-        let failed = store.start_failure().is_some();
+        let failed = store.stopped().is_some();
         let connecting = store.link() == Link::Connecting && self.qr.is_none();
         let step = |number: &'static str, text: &'static str| {
             div()
@@ -1328,7 +1328,7 @@ impl Render for Messenger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let linked = self.store.read(cx).linked();
         let error = self.store.read(cx).error().cloned();
-        let start_failure = self.store.read(cx).start_failure().cloned();
+        let stopped = self.store.read(cx).stopped().cloned();
         let side = self.sidebar_width(window, cx);
         let root = div()
             .key_context("Messenger")
@@ -1357,13 +1357,12 @@ impl Render for Messenger {
                 ));
                 el.child(banner("app-error", message, dismiss))
             })
-            .when_some(start_failure, |el, reason| {
-                let message: SharedString = format!("{reason}. Nothing is sent or received until it connects.").into();
+            .when_some(stopped, |el, reason| {
                 let retry = banner_button("retry-connection", "Try to connect to WhatsApp again", "Try again")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.store.update(cx, |store, cx| store.retry_connection(cx));
                     }));
-                el.child(banner("start-failure", message, retry))
+                el.child(banner("connection-stopped", reason, retry))
             });
         if let Some(reason) = self.store.read(cx).closed().cloned() {
             return root.child(self.render_closed(reason, cx));

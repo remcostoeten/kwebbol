@@ -191,7 +191,8 @@ pub struct Store {
     error: Option<SharedString>,
     closed: Option<SharedString>,
     channels: (async_channel::Sender<Inbound>, async_channel::Receiver<Command>),
-    start_failure: Option<SharedString>,
+    stopped: Option<SharedString>,
+    trouble: Option<SharedString>,
     call: Option<Call>,
     status_post: StatusPost,
     reload_generation: u64,
@@ -277,7 +278,8 @@ impl Store {
             error: None,
             closed: None,
             channels: (inbound_tx, command_rx),
-            start_failure: None,
+            stopped: None,
+            trouble: None,
             call: None,
             status_post: StatusPost::Draft,
             reload_generation: 0,
@@ -366,13 +368,13 @@ impl Store {
 
     /**
      * @name retry_connection
-     * @description Starts the WhatsApp connection again after it could not start. Commands sent in between are still waiting.
+     * @description Starts the WhatsApp connection again after it stopped. Commands sent in between are still waiting.
      *
      * @example
      * store.retry_connection(cx);
      */
     pub fn retry_connection(&mut self, cx: &mut Context<Self>) {
-        if self.start_failure.take().is_some() {
+        if self.stopped.take().is_some() {
             self.link = Link::Connecting;
             self.connect();
             self.changed(cx);
@@ -380,14 +382,14 @@ impl Store {
     }
 
     /**
-     * @name start_failure
-     * @description Says why the WhatsApp connection could not start, if it could not.
+     * @name stopped
+     * @description Says why Kwebbol gave up on the WhatsApp connection, if it did.
      *
      * @example
-     * let stopped = store.start_failure().is_some();
+     * let offline = store.stopped().is_some();
      */
-    pub fn start_failure(&self) -> Option<&SharedString> {
-        self.start_failure.as_ref()
+    pub fn stopped(&self) -> Option<&SharedString> {
+        self.stopped.as_ref()
     }
 
     fn prepare_for_use(&self, cx: &mut Context<Self>) {
@@ -736,7 +738,7 @@ impl Store {
      * store.start_call(cx);
      */
     pub fn start_call(&mut self, cx: &mut Context<Self>) {
-        if self.start_failure.is_some() {
+        if self.stopped.is_some() {
             self.report_error("Could not start the call. Connect to WhatsApp first.", cx);
             return;
         }
@@ -1008,7 +1010,7 @@ impl Store {
             .collect();
         let connection = if self.opening() {
             ConnectionState::Connecting
-        } else if let Some(error) = self.start_failure.as_ref().or(self.error.as_ref()) {
+        } else if let Some(error) = self.stopped.as_ref().or(self.error.as_ref()) {
             ConnectionState::Error(error.to_string())
         } else if !self.linked {
             ConnectionState::NotLinked
@@ -2430,13 +2432,14 @@ impl Store {
             | Inbound::Avatar { .. }
             | Inbound::Syncing(_)
             | Inbound::Synced
-            | Inbound::StartFailed(_)
+            | Inbound::Stopped(_)
             | Inbound::Me(_) => Touched::LIST,
             Inbound::Presence { .. }
             | Inbound::Reload
             | Inbound::History
             | Inbound::Thread(_)
             | Inbound::Error(_)
+            | Inbound::Trouble(_)
             | Inbound::Call(_)
             | Inbound::Members { .. }
             | Inbound::StatusPosted(_) => Touched::NEITHER,
@@ -2469,6 +2472,11 @@ impl Store {
             Inbound::Connecting => self.link = Link::Connecting,
             Inbound::Online => {
                 self.link = Link::Online;
+                if let Some(trouble) = self.trouble.take()
+                    && self.error.as_ref() == Some(&trouble)
+                {
+                    self.error = None;
+                }
                 self.bridge.send(Command::FetchAvatars);
                 self.refresh_people();
                 if let Some(id) = &self.current {
@@ -2591,7 +2599,11 @@ impl Store {
             Inbound::Reload => self.schedule_reload(false, cx),
             Inbound::History => self.schedule_reload(true, cx),
             Inbound::Error(message) => self.error = Some(message.into()),
-            Inbound::StartFailed(reason) => self.start_failure = Some(reason.into()),
+            Inbound::Stopped(reason) => self.stopped = Some(reason.into()),
+            Inbound::Trouble(message) => {
+                self.trouble = Some(message.into());
+                self.error = self.trouble.clone();
+            }
             Inbound::Call(update) => self.apply_call(update, cx),
             Inbound::StatusPosted(posted) => {
                 self.status_post = match posted {

@@ -514,7 +514,7 @@ impl Render for Sidebar {
         let groups = store.group_chats();
         let archived = store.archived_count();
         let summary = match (store.link(), store.syncing()) {
-            _ if store.start_failure().is_some() => "Not connected".to_string(),
+            _ if store.stopped().is_some() => "Not connected".to_string(),
             (Link::Connecting, _) => "Connecting…".to_string(),
             (Link::Online, Some(Some(progress))) => format!("Syncing history · {progress}%"),
             (Link::Online, Some(None)) => "Syncing history…".to_string(),
