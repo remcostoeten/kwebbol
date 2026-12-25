@@ -10,8 +10,8 @@ use whatsapp_rust::schemas;
 use whatsapp_rust::types::events::{FavoriteStickerUpdate, RemoveRecentStickerUpdate};
 
 use super::{
-    Inbound, Shared, download, ensure_private_cache_dir, media_dir, outgoing, record_sent, report,
-    store_locally, with_chat_timer,
+    Inbound, QuoteTarget, Shared, download, ensure_private_cache_dir, media_dir, outgoing, quote_context,
+    record_sent, report, store_locally, stored_quote, with_chat_timer,
 };
 use crate::db::MediaKeys;
 use crate::model::{Attachment, Media, MessageId, Transfer};
@@ -22,6 +22,7 @@ pub enum StickerRequest {
         chat: String,
         path: String,
         local: MessageId,
+        quote: Option<QuoteTarget>,
     },
     SendMessage {
         chat: String,
@@ -48,8 +49,8 @@ pub(super) async fn run(
     inbound: &ChannelSender<Inbound>,
 ) {
     match request {
-        StickerRequest::Send { chat, path, local } => {
-            send(client, state, inbound, chat, Some(path), local).await;
+        StickerRequest::Send { chat, path, local, quote } => {
+            send(client, state, inbound, chat, Some(path), local, quote).await;
         }
         StickerRequest::SendMessage {
             chat,
@@ -58,7 +59,7 @@ pub(super) async fn run(
             local,
         } => {
             let path = downloaded(client, state, inbound, from, wire_id).await;
-            send(client, state, inbound, chat, path, local).await;
+            send(client, state, inbound, chat, path, local, None).await;
         }
         StickerRequest::Keep {
             chat,
@@ -128,10 +129,11 @@ async fn send(
     chat: String,
     path: Option<String>,
     local: MessageId,
+    quote: Option<QuoteTarget>,
 ) {
     let sent_at = chrono::Local::now().timestamp();
     let sent = match &path {
-        Some(path) => deliver(client, state, inbound, &chat, path, sent_at).await,
+        Some(path) => deliver(client, state, inbound, &chat, path, quote.as_ref(), sent_at).await,
         None => Err("its file could not be downloaded".to_string()),
     };
     if let Err(problem) = &sent {
@@ -166,6 +168,7 @@ async fn deliver(
     inbound: &ChannelSender<Inbound>,
     chat: &str,
     path: &str,
+    quote: Option<&QuoteTarget>,
     sent_at: i64,
 ) -> Result<String, String> {
     let jid = chat.parse::<Jid>().map_err(|error| error.to_string())?;
@@ -198,6 +201,11 @@ async fn deliver(
     sticker.width = Some(width);
     sticker.height = Some(height);
     sticker.is_animated = Some(animated);
+    let me = state.with(|state| state.me.clone());
+    if let Some(quote) = quote {
+        sticker.context_info = MessageField::some(quote_context(quote, &me));
+    }
+    let shown = quote.map(|quote| stored_quote(state, quote, &me));
     let mut message = wa::Message::default();
     message.sticker_message = MessageField::some(sticker);
     with_chat_timer(state, chat, &mut message);
@@ -232,13 +240,14 @@ async fn deliver(
         path: Some(path.to_string().into()),
         transfer: Transfer::Idle,
     };
-    let stored = outgoing(
+    let mut stored = outgoing(
         &id,
         sent_at,
         SharedString::default(),
         Media::Sticker,
         Some(attachment),
     );
+    stored.quote = shown;
     if let Err(error) = record_sent(state, chat, stored, Some(keys), None, sent_at) {
         report(
             inbound,

@@ -3,13 +3,13 @@ use std::path::Path;
 
 use gpui_kit::{Context, SharedString};
 
-use super::Store;
+use super::{Store, quoted};
 use crate::db;
 use crate::model::{
     Attachment, ChatId, Delivery, Media, Message, MessageId, Sender, Transfer, now,
 };
 use crate::stickers::{self, Sticker};
-use crate::wa::{Command, StickerRequest};
+use crate::wa::{Command, QuoteTarget, StickerRequest};
 
 #[derive(Default)]
 pub struct StickerShelf {
@@ -109,16 +109,22 @@ impl Store {
      * @description Sends a sticker from its cached file to the open chat.
      *
      * @example
-     * store.send_sticker(path, cx);
+     * store.send_sticker(path, None, cx);
      */
-    pub fn send_sticker(&mut self, path: SharedString, cx: &mut Context<Self>) {
-        let Some((chat, local)) = self.queue_sticker(Some(path.clone()), cx) else {
+    pub fn send_sticker(
+        &mut self,
+        path: SharedString,
+        reply: Option<MessageId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((chat, local, quote)) = self.queue_sticker(Some(path.clone()), reply, cx) else {
             return;
         };
         self.ask_stickers(StickerRequest::Send {
             chat: chat.to_string(),
             path: path.to_string(),
             local,
+            quote,
         });
     }
 
@@ -134,10 +140,10 @@ impl Store {
             return;
         };
         if let Some(path) = path {
-            self.send_sticker(path, cx);
+            self.send_sticker(path, None, cx);
             return;
         }
-        let Some((chat, local)) = self.queue_sticker(None, cx) else {
+        let Some((chat, local, _)) = self.queue_sticker(None, None, cx) else {
             return;
         };
         self.ask_stickers(StickerRequest::SendMessage {
@@ -209,12 +215,14 @@ impl Store {
     fn queue_sticker(
         &mut self,
         path: Option<SharedString>,
+        reply: Option<MessageId>,
         cx: &mut Context<Self>,
-    ) -> Option<(ChatId, MessageId)> {
+    ) -> Option<(ChatId, MessageId, Option<QuoteTarget>)> {
         let chat_id = self.current.clone()?;
         self.next_id += 1;
         let local = self.next_id;
         let chat = self.chat_mut(&chat_id)?;
+        let (target, quote) = quoted(chat, reply);
         chat.messages.push(Message {
             id: local,
             wire_id: None,
@@ -224,7 +232,7 @@ impl Store {
             text: SharedString::default(),
             media: Media::Sticker,
             link: None,
-            quote: None,
+            quote,
             delivery: Delivery::Pending,
             attachment: Some(Attachment {
                 width: 0,
@@ -241,7 +249,7 @@ impl Store {
         });
         self.thread_revision = self.thread_revision.wrapping_add(1);
         self.changed(cx);
-        Some((chat_id, local))
+        Some((chat_id, local, target))
     }
 
     fn ask_stickers(&self, request: StickerRequest) {

@@ -48,6 +48,10 @@ pub struct StickerPicker {
 impl EventEmitter<StickerEvent> for StickerPicker {}
 
 impl StickerPicker {
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx) || self.trap.contains_focused(window, cx)
+    }
+
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&store, |this, store, cx| {
             let revision = store.read(cx).stickers().revision;

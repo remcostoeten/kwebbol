@@ -271,6 +271,8 @@ impl Messenger {
                 this.open_message_info(event.0, window, cx);
             }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+            // A focused button can leave the screen, and keys stop arriving when nothing has the focus.
+            cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
                 this.store.update(cx, |store, cx| store.set_window_active(active, cx));
@@ -1110,10 +1112,16 @@ impl Messenger {
         {
             return;
         }
-        if self.conversation.update(cx, |c, cx| c.cancel_compose(window, cx)) {
+        if self.conversation.update(cx, |c, cx| {
+            let closed = c.close_menu(cx);
+            if closed {
+                c.focus_composer(window, cx);
+            }
+            closed
+        }) {
             return;
         }
-        if self.conversation.update(cx, |c, cx| c.close_menu(cx)) {
+        if self.conversation.update(cx, |c, cx| c.cancel_compose(window, cx)) {
             return;
         }
         if self.conversation.update(cx, |c, cx| c.cancel_save_contact(window, cx)) {
