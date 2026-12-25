@@ -1369,6 +1369,34 @@ pub fn load_thread(db: &Connection, jid: &str, limit: i64) -> rusqlite::Result<V
     Ok(messages)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SharedKind {
+    Media,
+    Files,
+    Links,
+}
+
+/**
+ * @name shared_in_chat
+ * @description The photos and videos, the files, or the messages with a link in a chat, newest first. Deleted messages are left out.
+ *
+ * @example
+ * let files = shared_in_chat(&db, "31612345678@s.whatsapp.net", SharedKind::Files, 20)?;
+ */
+pub fn shared_in_chat(db: &Connection, jid: &str, kind: SharedKind, limit: i64) -> rusqlite::Result<Vec<Message>> {
+    let filter = match kind {
+        SharedKind::Media => "m.media IN ('photo', 'video', 'gif')",
+        SharedKind::Files => "m.media = 'file'",
+        SharedKind::Links => "(m.text LIKE '%http://%' OR m.text LIKE '%https://%')",
+    };
+    let mut query = db.prepare_cached(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.chat = ?1 AND m.revoked = 0 AND {filter} ORDER BY m.ts DESC, m.rowid DESC LIMIT ?2"
+    ))?;
+    let rows = query.query_map(params![jid, limit], message_from_row)?;
+    rows.collect()
+}
+
 /**
  * @name load_messages
  * @description Reloads selected stored messages and their reactions or poll state.

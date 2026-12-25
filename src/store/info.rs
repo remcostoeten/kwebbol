@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use gpui_kit::{Context, SharedString};
 
 use super::Store;
-use crate::model::{ChatId, GroupDetails, GroupInvite};
+use crate::model::{ChatId, CommonGroup, GroupDetails, GroupInvite};
 use crate::wa::{Command, InfoAnswer, InfoRequest, Membership};
 
 #[derive(Default)]
@@ -11,6 +11,14 @@ pub struct GroupInfo {
     pub details: Option<GroupDetails>,
     pub failed: bool,
     pub left: bool,
+}
+
+#[derive(Default)]
+pub struct ContactInfo {
+    pub about: Option<SharedString>,
+    pub groups: Option<Vec<CommonGroup>>,
+    pub about_failed: bool,
+    pub groups_failed: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -32,12 +40,14 @@ pub struct Invite {
 #[derive(Default)]
 pub(super) struct InfoState {
     groups: HashMap<ChatId, GroupInfo>,
+    contacts: HashMap<ChatId, ContactInfo>,
     invite: Option<Invite>,
 }
 
 impl InfoState {
     pub(super) fn forget(&mut self, chat: &str) {
         self.groups.remove(chat);
+        self.contacts.remove(chat);
     }
 }
 
@@ -81,6 +91,34 @@ impl Store {
             chat: chat.to_string(),
         });
         cx.notify();
+    }
+
+    /**
+     * @name load_contact_info
+     * @description Asks WhatsApp for the about text of a person and the groups you share. What is already known stays in view.
+     *
+     * @example
+     * store.load_contact_info(&chat, cx);
+     */
+    pub fn load_contact_info(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        let info = self.info.contacts.entry(chat.clone()).or_default();
+        info.about_failed = false;
+        info.groups_failed = false;
+        self.ask_info(InfoRequest::Contact {
+            chat: chat.to_string(),
+        });
+        cx.notify();
+    }
+
+    /**
+     * @name contact_info
+     * @description What is known about a person, once their info has been asked for.
+     *
+     * @example
+     * let about = store.contact_info(&chat).and_then(|info| info.about.clone());
+     */
+    pub fn contact_info(&self, chat: &str) -> Option<&ContactInfo> {
+        self.info.contacts.get(chat)
     }
 
     /**
@@ -154,6 +192,20 @@ impl Store {
             }
             InfoAnswer::Left { chat, left } => {
                 self.info.groups.entry(chat.into()).or_default().left = left;
+            }
+            InfoAnswer::About { chat, about } => {
+                let info = self.info.contacts.entry(chat.into()).or_default();
+                match about {
+                    Some(about) => info.about = Some(about.into()),
+                    None => info.about_failed = true,
+                }
+            }
+            InfoAnswer::CommonGroups { chat, groups } => {
+                let info = self.info.contacts.entry(chat.into()).or_default();
+                match groups {
+                    Some(groups) => info.groups = Some(groups),
+                    None => info.groups_failed = true,
+                }
             }
             InfoAnswer::Invite { code, group } => {
                 if let Some(invite) = self.invite_for(&code) {

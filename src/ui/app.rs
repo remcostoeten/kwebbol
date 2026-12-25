@@ -25,7 +25,7 @@ use crate::ui::command_palette::{CommandPalette, PaletteEvent};
 use crate::ui::contact::ContactSheet;
 use crate::ui::conversation::{Conversation, ForwardMessage, MessageContact, OpenCard, OpenInfo};
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
-use crate::ui::info::{InfoClosed, InfoPage};
+use crate::ui::info::{InfoEvent, InfoPage};
 use crate::ui::invite::{GroupJoined, InviteSheet};
 use crate::ui::location::LocationSheet;
 use crate::ui::parts::{text_button, window_button};
@@ -687,8 +687,14 @@ impl Messenger {
         };
         self.palette_open = false;
         let page = cx.new(|cx| InfoPage::new(self.store.clone(), chat, window, cx));
-        let events = cx.subscribe_in(&page, window, |this, _, _: &InfoClosed, window, cx| {
-            this.close_page(window, cx);
+        let events = cx.subscribe_in(&page, window, |this, _, event: &InfoEvent, window, cx| match event {
+            InfoEvent::Closed => this.close_page(window, cx),
+            InfoEvent::ShowMessage(wire_id) => {
+                this.close_page(window, cx);
+                this.conversation
+                    .update(cx, |conversation, cx| conversation.show_message(wire_id.clone(), cx));
+            }
+            InfoEvent::OpenChat { jid, name } => this.start_chat(jid.clone(), name.clone(), window, cx),
         });
         self.page = Some((Page::Info(page), events));
         cx.notify();

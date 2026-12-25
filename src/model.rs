@@ -272,6 +272,12 @@ pub struct GroupInvite {
     pub members: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonGroup {
+    pub jid: SharedString,
+    pub name: SharedString,
+}
+
 impl GroupDetails {
     pub fn includes_me(&self) -> bool {
         self.members.iter().any(|member| member.me)

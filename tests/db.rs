@@ -1061,3 +1061,32 @@ fn a_group_line_is_shown_but_not_searched_or_sent_to_the_phone() {
     assert_eq!(found.len(), 3);
     assert!(found.iter().all(|message| message.wire_id != "line"));
 }
+
+#[test]
+fn what_was_shared_in_a_chat_is_listed_newest_first_without_deleted_messages() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    db.execute_batch(
+        "INSERT INTO messages (chat, wire_id, from_me, ts, text, media, revoked) VALUES
+            ('chat@s.whatsapp.net', 'photo', 0, 100, '', 'photo', 0),
+            ('chat@s.whatsapp.net', 'gif', 1, 200, '', 'gif', 0),
+            ('chat@s.whatsapp.net', 'file', 0, 300, '', 'file', 0),
+            ('chat@s.whatsapp.net', 'link', 0, 400, 'See HTTPS://example.com', '', 0),
+            ('chat@s.whatsapp.net', 'gone', 0, 500, 'https://example.com', 'photo', 1),
+            ('chat@s.whatsapp.net', 'voice', 0, 600, 'no address', 'voice', 0),
+            ('other@s.whatsapp.net', 'else', 0, 700, 'https://example.com', 'video', 0);",
+    )
+    .expect("messages are stored");
+
+    let shared = |kind, limit| -> Vec<String> {
+        db::shared_in_chat(db, "chat@s.whatsapp.net", kind, limit)
+            .expect("shared messages are read")
+            .into_iter()
+            .filter_map(|message| message.wire_id.map(|id| id.to_string()))
+            .collect()
+    };
+    assert_eq!(shared(db::SharedKind::Media, 10), ["gif", "photo"]);
+    assert_eq!(shared(db::SharedKind::Media, 1), ["gif"]);
+    assert_eq!(shared(db::SharedKind::Files, 10), ["file"]);
+    assert_eq!(shared(db::SharedKind::Links, 10), ["link"]);
+}

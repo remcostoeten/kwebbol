@@ -2,18 +2,19 @@ use std::sync::Arc;
 
 use async_channel::Sender as ChannelSender;
 use gpui_kit::SharedString;
-use whatsapp_rust::prelude::Client;
-use whatsapp_rust::{JoinGroupResult, MemberLinkMode};
+use whatsapp_rust::prelude::{Client, Jid};
+use whatsapp_rust::{GroupLookupResult, JoinGroupResult, MemberLinkMode};
 
 use super::chat_menu::target;
 use super::{Inbound, Shared, participant_identity, report};
-use crate::model::{GroupDetails, GroupInvite, GroupMember, phone_label, tint_for};
+use crate::model::{CommonGroup, GroupDetails, GroupInvite, GroupMember, phone_label, tint_for};
 
 pub enum InfoRequest {
     Group { chat: String },
     Leave { chat: String },
     Invite { code: String },
     Join { code: String },
+    Contact { chat: String },
 }
 
 pub enum Membership {
@@ -37,6 +38,14 @@ pub enum InfoAnswer {
     Joined {
         code: String,
         membership: Option<Membership>,
+    },
+    About {
+        chat: String,
+        about: Option<String>,
+    },
+    CommonGroups {
+        chat: String,
+        groups: Option<Vec<CommonGroup>>,
     },
 }
 
@@ -85,7 +94,27 @@ pub(super) async fn run(
                 answer(&inbound, InfoAnswer::Joined { code, membership }).await;
             });
         }
+        InfoRequest::Contact { chat } => {
+            tokio::spawn(report_about(client.clone(), chat.clone(), inbound.clone()));
+            tokio::spawn(report_common_groups(client.clone(), chat, inbound.clone()));
+        }
     }
+}
+
+async fn report_about(client: Arc<Client>, chat: String, inbound: ChannelSender<Inbound>) {
+    let about = about(&client, &chat)
+        .await
+        .map_err(|error| eprintln!("could not load an about text: {error}"))
+        .ok();
+    answer(&inbound, InfoAnswer::About { chat, about }).await;
+}
+
+async fn report_common_groups(client: Arc<Client>, chat: String, inbound: ChannelSender<Inbound>) {
+    let groups = common_groups(&client, &chat)
+        .await
+        .map_err(|error| eprintln!("could not load the groups in common: {error}"))
+        .ok();
+    answer(&inbound, InfoAnswer::CommonGroups { chat, groups }).await;
 }
 
 async fn answer(inbound: &ChannelSender<Inbound>, answer: InfoAnswer) {
@@ -193,4 +222,76 @@ async fn own_group(client: &Arc<Client>, state: &Shared, code: &str) -> Option<S
         .iter()
         .any(|participant| participant_identity(&state, participant).0 == state.me)
         .then(|| meta.id.to_non_ad().to_string())
+}
+
+async fn about(client: &Arc<Client>, chat: &str) -> Result<String, String> {
+    let jid = target(client, chat)?;
+    let found = client
+        .contacts()
+        .get_user_info(std::slice::from_ref(&jid))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(found
+        .into_values()
+        .next()
+        .and_then(|info| info.status)
+        .unwrap_or_default())
+}
+
+async fn common_groups(client: &Arc<Client>, chat: &str) -> Result<Vec<CommonGroup>, String> {
+    let jid = target(client, chat)?;
+    let mut wanted = vec![jid.to_non_ad()];
+    if let Ok(Some(known)) = client.get_lid_pn_entry(&jid).await {
+        wanted.push(Jid::pn(&*known.phone_number));
+        wanted.push(Jid::lid(&*known.lid));
+    }
+    let groups = client.groups();
+    let ids: Vec<Jid> = groups
+        .list_participating()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|group| group.id)
+        .collect();
+    let lookups = groups
+        .fetch_metadata_batch(&ids)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut common = Vec::new();
+    for lookup in lookups {
+        let meta = match lookup {
+            GroupLookupResult::Found(meta) => *meta,
+            // A large group comes without its members and has to be asked on its own.
+            GroupLookupResult::Truncated { id, .. } => match groups.fetch_metadata(&id).await {
+                Ok(meta) => meta,
+                Err(error) => {
+                    eprintln!("could not load a large group: {error}");
+                    continue;
+                }
+            },
+            _ => continue,
+        };
+        let shared = meta.participants.iter().any(|participant| {
+            [
+                Some(&participant.jid),
+                participant.phone_number.as_ref(),
+                participant.lid.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|address| wanted.contains(&address.to_non_ad()))
+        });
+        if shared && !meta.is_parent_group {
+            common.push(CommonGroup {
+                jid: meta.id.to_non_ad().to_string().into(),
+                name: meta
+                    .subject
+                    .filter(|subject| !subject.is_empty())
+                    .unwrap_or_else(|| "Group without a name".to_string())
+                    .into(),
+            });
+        }
+    }
+    common.sort_by_cached_key(|group| group.name.to_lowercase());
+    Ok(common)
 }
