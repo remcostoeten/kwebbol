@@ -25,6 +25,7 @@ pub mod placeholder;
 pub mod places;
 pub mod plus;
 mod programs;
+pub mod receipts;
 pub mod renamed;
 pub mod running;
 pub mod search;

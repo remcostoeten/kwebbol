@@ -108,6 +108,12 @@ CREATE TABLE IF NOT EXISTS unsent_marks (chat TEXT PRIMARY KEY, as_read INTEGER 
 CREATE TABLE IF NOT EXISTS unsent_receipts (
     chat TEXT NOT NULL, wire_id TEXT NOT NULL, sender TEXT NOT NULL DEFAULT '', PRIMARY KEY (chat, wire_id)
 );
+CREATE TABLE IF NOT EXISTS receipts (
+    chat TEXT NOT NULL, wire_id TEXT NOT NULL, person TEXT NOT NULL, expected INTEGER NOT NULL DEFAULT 0,
+    delivered_at INTEGER NOT NULL DEFAULT 0, read_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat, wire_id, person)
+);
+CREATE INDEX IF NOT EXISTS receipts_by_person ON receipts (person);
 ";
 
 const NEARBY: usize = 3000;
@@ -512,7 +518,8 @@ pub fn clear_account(db: &Connection) -> rusqlite::Result<()> {
          DELETE FROM search_queue; DELETE FROM searches;
          DELETE FROM messages; DELETE FROM chats; DELETE FROM names; DELETE FROM aliases;
          DELETE FROM reactions; DELETE FROM polls; DELETE FROM poll_votes; DELETE FROM meta;
-         DELETE FROM stars; DELETE FROM pins; DELETE FROM unsent_marks; DELETE FROM unsent_receipts;",
+         DELETE FROM stars; DELETE FROM pins; DELETE FROM unsent_marks; DELETE FROM unsent_receipts;
+         DELETE FROM receipts;",
     )?;
     tx.execute_batch(SCHEMA)?;
     tx.commit()
@@ -674,6 +681,7 @@ fn erase_messages(db: &Connection, messages: &[(&str, &str)]) -> rusqlite::Resul
         "DELETE FROM messages WHERE chat = ?1 AND wire_id = ?2",
         "DELETE FROM stars WHERE chat = ?1 AND wire_id = ?2",
         "DELETE FROM pins WHERE chat = ?1 AND wire_id = ?2",
+        "DELETE FROM receipts WHERE chat = ?1 AND wire_id = ?2",
     ] {
         let mut delete = db.prepare(statement)?;
         for (chat, wire_id) in messages {
@@ -773,6 +781,7 @@ pub fn delete_chat(db: &Connection, chat: &str, until: i64) -> rusqlite::Result<
             "DELETE FROM stars WHERE chat = ?1",
             "DELETE FROM pins WHERE chat = ?1",
             "DELETE FROM unsent_marks WHERE chat = ?1",
+            "DELETE FROM receipts WHERE chat = ?1",
             "UPDATE chats SET last_ts = 0, unread = 0, pinned = 0, archived = 0, emptied = 0 WHERE jid = ?1",
         ] {
             tx.execute(statement, [chat])?;
