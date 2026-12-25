@@ -141,6 +141,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, size: f32, pressed: boo
         "more" => "More options",
         "plus" => "Attach a file, poll, contact or location",
         "emoji" => "Choose an emoji",
+        "sticker" => "Send a sticker",
         "send" => "Send message",
         "mic" => "Record a voice note",
         "phone" => "Call",

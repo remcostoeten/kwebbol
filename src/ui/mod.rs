@@ -24,4 +24,5 @@ pub mod search_field;
 pub mod settings;
 pub mod sidebar;
 pub mod status;
+pub mod sticker_picker;
 pub mod link_preview;

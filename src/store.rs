@@ -32,6 +32,7 @@ mod marked;
 mod profile;
 mod receipts;
 mod removal;
+mod stickers;
 
 const NOTIFY_WITHIN_SECONDS: i64 = 120;
 
@@ -228,6 +229,7 @@ pub struct Store {
     menu: chat_menu::MenuState,
     info: info::InfoState,
     receipts: receipts::ReceiptState,
+    stickers: stickers::StickerShelf,
     profile: profile::Profile,
     snooze_wake: Option<Task<()>>,
 }
@@ -320,6 +322,7 @@ impl Store {
             menu: Default::default(),
             info: Default::default(),
             receipts: Default::default(),
+            stickers: Default::default(),
             profile: Default::default(),
             snooze_wake: None,
         };
@@ -385,6 +388,7 @@ impl Store {
                 }
                 self.connect();
                 self.prepare_for_use(cx);
+                self.reload_stickers(cx);
             }
             Err(error) => {
                 eprintln!("could not open the message database: {error}");
@@ -2502,6 +2506,11 @@ impl Store {
         };
         found.delivery = Delivery::Pending;
         let command = match (&found.media, found.attachment.as_ref().and_then(|a| a.path.clone())) {
+            (Media::Sticker, Some(path)) => Command::Sticker(wa::StickerRequest::Send {
+                chat: chat_id.to_string(),
+                path: path.to_string(),
+                local: message,
+            }),
             (Media::None, _) => Command::Send {
                 chat: chat_id.to_string(),
                 text: found.text.to_string(),
@@ -2655,6 +2664,7 @@ impl Store {
             | Inbound::Info(_)
             | Inbound::Profile(_)
             | Inbound::Recipients { .. }
+            | Inbound::Stickers
             | Inbound::StatusPosted(_) => Touched::NEITHER,
             Inbound::Avatar { chat, .. }
             | Inbound::Receipt { chat, .. }
@@ -2751,6 +2761,7 @@ impl Store {
                 self.menu = Default::default();
                 self.info = Default::default();
                 self.receipts = Default::default();
+                self.stickers = Default::default();
                 self.profile = Default::default();
                 self.me = SharedString::default();
                 self.thread_revision = self.thread_revision.wrapping_add(1);
@@ -2767,9 +2778,20 @@ impl Store {
                 })
                 .detach();
             }
-            Inbound::Synced => self.sync.finish(),
+            Inbound::Synced => {
+                self.sync.finish();
+                self.reload_stickers(cx);
+            }
             Inbound::Me(name) => self.me = name.into(),
-            Inbound::Messages(messages) => self.receive(messages, cx),
+            Inbound::Messages(messages) => {
+                let used_sticker = messages
+                    .iter()
+                    .any(|stored| stored.message.sender.is_me() && matches!(stored.message.media, Media::Sticker));
+                if used_sticker {
+                    self.reload_stickers(cx);
+                }
+                self.receive(messages, cx)
+            }
             Inbound::FileSent {
                 chat,
                 local,
@@ -2845,7 +2867,10 @@ impl Store {
             }
             Inbound::Restore(chat) => self.restore_removed(&chat, cx),
             Inbound::Reload => self.schedule_reload(false, cx),
-            Inbound::History => self.schedule_reload(true, cx),
+            Inbound::History => {
+                self.schedule_reload(true, cx);
+                self.reload_stickers(cx);
+            }
             Inbound::Error(message) => self.error = Some(message.into()),
             Inbound::Stopped(reason) => {
                 self.stopped = Some(reason.into());
@@ -2926,6 +2951,7 @@ impl Store {
             }
             Inbound::ChatMenu(answer) => self.apply_menu(answer),
             Inbound::Info(answer) => self.apply_info(answer),
+            Inbound::Stickers => self.reload_stickers(cx),
             Inbound::Recipients { chat, wire_id, failed } => {
                 self.apply_recipients(&chat, &wire_id, failed, cx)
             }

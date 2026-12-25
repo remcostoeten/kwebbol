@@ -67,7 +67,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Partly, "Groups", "Read and send messages, see the description, members and admins, copy the invite link and leave, and join one from an invite link. Renames, joins, leaves and admin changes show in the chat. You can't create or manage groups."),
     feature(Coverage::Covered, "Videos", "They play in the photo viewer with sound, and GIFs repeat without sound. You can still open them in your video player."),
     feature(Coverage::Covered, "Voice notes", "Pause, jump to any point and play at 1.5x or 2x. Pause and listen back before you send."),
-    feature(Coverage::Partly, "Stickers", "View the ones you receive. You can't send them."),
+    feature(Coverage::Partly, "Stickers", "Send recent and favourite ones, and save a received one with the heart. Animated ones show still, and you can't make your own."),
     feature(Coverage::Covered, "Contacts and locations", "Send one with the plus next to the message field. A location is sent by its coordinates or a map link. Message or save contacts you receive."),
     feature(Coverage::Covered, "Polls", "Make one with the plus next to the message field, vote and see the results."),
     feature(Coverage::Covered, "Disappearing messages", "They are removed when their timer ends, unless you keep them in Settings. Change the timer in the chat menu."),

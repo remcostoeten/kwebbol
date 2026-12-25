@@ -43,6 +43,7 @@ use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustrati
 use crate::ui::app::{NewChat, Search};
 use crate::ui::attach::{AttachChoice, AttachEvent, AttachMenu};
 use crate::ui::emoji::{EMOJI_FONT, EmojiPicker, PickerEvent};
+use crate::ui::sticker_picker::{StickerEvent, StickerPicker};
 use crate::ui::link_preview::{LinkPreviewBar, LinkPreviewRemoved};
 use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, text_button, tick};
 use crate::ui::player::VideoPlayer;
@@ -141,6 +142,7 @@ enum Menu {
     More,
     Emoji,
     Attach,
+    Stickers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -203,6 +205,7 @@ pub struct Conversation {
     menu: Option<Menu>,
     menu_closed: Option<(Menu, Instant)>,
     picker: Option<(Entity<EmojiPicker>, Subscription)>,
+    sticker_picker: Option<(Entity<StickerPicker>, Subscription)>,
     reacting: Option<MessageId>,
     hovered: Option<MessageId>,
     revealed: HashSet<MessageId>,
@@ -364,6 +367,7 @@ impl Conversation {
             menu: None,
             menu_closed: None,
             picker: None,
+            sticker_picker: None,
             reacting: None,
             hovered: None,
             focused_message: None,
@@ -499,6 +503,7 @@ impl Conversation {
         self.stop_playback(cx);
         self.menu = None;
         self.picker = None;
+        self.sticker_picker = None;
         self.rows.clear();
         self.rebuild(cx);
         self.thread_revision = self.store.read(cx).thread_revision();
@@ -510,6 +515,7 @@ impl Conversation {
             return false;
         };
         self.picker = None;
+        self.sticker_picker = None;
         self.reacting = None;
         self.menu_closed = Some((menu, Instant::now()));
         cx.notify();
@@ -1093,8 +1099,32 @@ impl Conversation {
             return;
         }
         self.picker = None;
+        self.sticker_picker = None;
         self.menu = Some(menu);
         cx.notify();
+    }
+
+    pub fn toggle_stickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_id.is_none() || self.recorder.is_some() {
+            return;
+        }
+        self.toggle_menu(Menu::Stickers, cx);
+        if self.menu != Some(Menu::Stickers) {
+            self.focus_composer(window, cx);
+            return;
+        }
+        let store = self.store.clone();
+        let picker = cx.new(|cx| StickerPicker::new(store, window, cx));
+        let events = cx.subscribe_in(&picker, window, |this, _, event: &StickerEvent, window, cx| {
+            if let StickerEvent::Picked(path) = event {
+                let path = path.clone();
+                this.store.update(cx, |store, cx| store.send_sticker(path, cx));
+                this.show_newest(cx);
+            }
+            this.close_menu(cx);
+            this.focus_composer(window, cx);
+        });
+        self.sticker_picker = Some((picker, events));
     }
 
     pub fn toggle_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2020,7 +2050,13 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = message.id;
-        let ActionSet { sent, mine, copyable, forwardable, editable } = set;
+        let ActionSet { sent, mine, copyable, forwardable, editable, sticker } = set;
+        let favorite = sticker
+            && message
+                .attachment
+                .as_ref()
+                .and_then(|attachment| attachment.path.as_ref())
+                .is_some_and(|path| self.store.read(cx).is_favorite_sticker(path));
         let copied = self.copied == Some(id);
         let confirming = self.confirm_delete == Some(id);
         let starred = message.starred;
@@ -2033,6 +2069,9 @@ impl Conversation {
                 "copy" => "Copy text",
                 "forward" => "Forward",
                 "info" => "Message info",
+                "resend" => "Send this sticker again",
+                "keep" if favorite => "Remove from favourite stickers",
+                "keep" => "Add to favourite stickers",
                 "edit" => "Edit message",
                 "star" if starred => "Remove star",
                 "star" => "Star message",
@@ -2077,6 +2116,17 @@ impl Conversation {
                 el.child(button("forward", "forward").on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(ForwardMessage(id));
                 })))
+            })
+            .when(sticker, |el| {
+                el.child(button("resend", "send").on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |store, cx| store.resend_sticker(id, cx));
+                    this.show_newest(cx);
+                })))
+                .child(button("keep", if favorite { "heart-filled" } else { "heart" }).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| store.toggle_message_sticker(id, cx))
+                    },
+                )))
             })
             .when(mine, |el| {
                 el.child(button("info", "info").on_click(cx.listener(move |_, _, _, cx| {
@@ -3460,6 +3510,11 @@ impl Conversation {
                         .rounded(px(10.))
                         .bg(themed_rgb(BAND))
                         .children(self.picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(1)))
+                        .children(
+                            self.sticker_picker
+                                .as_ref()
+                                .map(|(picker, _)| deferred(picker.clone()).with_priority(1)),
+                        )
                         .children(self.completion.as_ref().map(|completion| name_list(completion, cx)))
                         .when(self.menu == Some(Menu::Attach), |el| {
                             el.child(deferred(self.attach_menu.clone()).with_priority(1))
@@ -3477,6 +3532,12 @@ impl Conversation {
                                     icon_button("emoji", "emoji", 19., self.menu == Some(Menu::Emoji) && self.reacting.is_none())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_emoji(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    icon_button("stickers", "sticker", 19., self.menu == Some(Menu::Stickers))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_stickers(window, cx)
                                         })),
                                 )
                                 .child(send_button),
@@ -3639,6 +3700,7 @@ struct ActionSet {
     copyable: bool,
     forwardable: bool,
     editable: bool,
+    sticker: bool,
 }
 
 impl ActionSet {
@@ -3650,6 +3712,7 @@ impl ActionSet {
             mine,
             copyable: !message.text.is_empty(),
             forwardable: message.can_forward(),
+            sticker: sent && !message.revoked && matches!(message.media, Media::Sticker),
             editable: mine
                 && message.media.icon().is_none()
                 && !message.text.is_empty()
@@ -3661,6 +3724,7 @@ impl ActionSet {
         let count = [self.sent, self.sent, self.copyable, self.forwardable, self.mine, self.editable, self.sent]
             .into_iter()
             .chain([self.sent; 2])
+            .chain([self.sticker; 2])
             .filter(|shown| *shown)
             .count() as f32;
         count * ACTION_SIZE + (count - 1.).max(0.) * ACTION_GAP

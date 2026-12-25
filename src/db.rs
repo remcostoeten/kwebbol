@@ -115,6 +115,12 @@ CREATE TABLE IF NOT EXISTS receipts (
 );
 CREATE INDEX IF NOT EXISTS receipts_by_person ON receipts (person);
 CREATE TABLE IF NOT EXISTS drafts (chat TEXT PRIMARY KEY, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS stickers (
+    sha BLOB PRIMARY KEY, direct_path TEXT NOT NULL DEFAULT '', media_key BLOB NOT NULL DEFAULT x'',
+    enc_sha BLOB, length INTEGER NOT NULL DEFAULT 0, mime TEXT NOT NULL DEFAULT 'image/webp',
+    width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0,
+    favorited_at INTEGER NOT NULL DEFAULT 0, used_at INTEGER NOT NULL DEFAULT 0, local_path TEXT
+);
 ";
 
 const NEARBY: usize = 3000;
@@ -304,7 +310,7 @@ pub fn follow_media_folder(db: &Connection, old: &Path, new: &Path) -> rusqlite:
     if meta(db, "media_folder").as_deref() == Some(new.as_str()) {
         return Ok(());
     }
-    for (table, column) in [("messages", "local_path"), ("chats", "avatar")] {
+    for (table, column) in [("messages", "local_path"), ("chats", "avatar"), ("stickers", "local_path")] {
         db.execute(
             &format!(
                 "UPDATE {table} SET {column} = ?2 || substr({column}, length(?1) + 1)
@@ -520,7 +526,7 @@ pub fn clear_account(db: &Connection) -> rusqlite::Result<()> {
          DELETE FROM messages; DELETE FROM chats; DELETE FROM names; DELETE FROM aliases;
          DELETE FROM reactions; DELETE FROM polls; DELETE FROM poll_votes; DELETE FROM meta;
          DELETE FROM stars; DELETE FROM pins; DELETE FROM unsent_marks; DELETE FROM unsent_receipts;
-         DELETE FROM receipts; DELETE FROM drafts;",
+         DELETE FROM receipts; DELETE FROM drafts; DELETE FROM stickers;",
     )?;
     tx.execute_batch(SCHEMA)?;
     tx.commit()
@@ -725,7 +731,10 @@ fn unused_files(db: &Connection, files: Vec<String>) -> rusqlite::Result<Vec<Str
         return Ok(files);
     }
     let used = db
-        .prepare("SELECT local_path FROM messages WHERE local_path IS NOT NULL")?
+        .prepare(
+            "SELECT local_path FROM messages WHERE local_path IS NOT NULL
+             UNION SELECT local_path FROM stickers WHERE local_path IS NOT NULL",
+        )?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<HashSet<String>>>()?;
     Ok(files
