@@ -26,6 +26,7 @@ use crate::tray::{CallState, ConnectionState, MAX_UNREAD_ITEMS, NotificationSnoo
 use crate::wa::{self, Bridge, Command, Inbound, QuoteTarget};
 
 mod marked;
+mod removal;
 
 const NOTIFY_WITHIN_SECONDS: i64 = 120;
 
@@ -2569,6 +2570,7 @@ impl Store {
             | Inbound::Messages(_)
             | Inbound::Changed(_)
             | Inbound::Removed { .. }
+            | Inbound::Restore(_)
             | Inbound::ChatMenu(_) => Touched::EVERYTHING,
         }
     }
@@ -2728,6 +2730,7 @@ impl Store {
                 self.forget_removed(&chat, &wire_ids, gone);
                 self.schedule_reload(false, cx);
             }
+            Inbound::Restore(chat) => self.restore_removed(&chat, cx),
             Inbound::Reload => self.schedule_reload(false, cx),
             Inbound::History => self.schedule_reload(true, cx),
             Inbound::Error(message) => self.error = Some(message.into()),

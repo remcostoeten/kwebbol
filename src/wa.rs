@@ -26,6 +26,7 @@ mod chat_menu;
 mod removal;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
+pub use removal::Removal;
 
 use crate::call::{CallUpdate, Calls};
 use crate::cards::{card_message, selectable, shared_contact};
@@ -193,6 +194,7 @@ pub enum Command {
         pinned_for: Option<PinFor>,
     },
     ChatMenu(MenuRequest),
+    Remove(Removal),
     SaveContact {
         jid: String,
         name: String,
@@ -264,6 +266,7 @@ pub enum Inbound {
         wire_ids: Vec<String>,
         gone: bool,
     },
+    Restore(String),
     Reload,
     History,
     Error(String),
@@ -841,6 +844,7 @@ async fn serve_commands(
                 inbound.send(Inbound::Thread(chat)).await.ok();
             }
             Command::ChatMenu(request) => chat_menu::run(request, &client, &state, &inbound).await,
+            Command::Remove(removal) => removal::run(removal, &client, &state, &inbound).await,
             Command::SaveContact { jid, name } => {
                 if let Err(error) = save_contact(&client, &state, &jid, &name).await {
                     report(&inbound, format!("Could not save the contact: {error}")).await;

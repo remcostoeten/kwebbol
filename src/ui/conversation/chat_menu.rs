@@ -21,6 +21,8 @@ enum Page {
     Mute,
     Timer,
     Report,
+    Clear,
+    Delete,
 }
 
 pub(super) struct ChatMenu {
@@ -136,6 +138,7 @@ impl Conversation {
             Page::Mute => self.mute_page(window, cx),
             Page::Timer => self.timer_page(window, cx),
             Page::Report => self.report_page(window, cx),
+            Page::Clear | Page::Delete => self.removal_page(window, cx),
         }
     }
 
@@ -217,6 +220,20 @@ impl Conversation {
                 "Report this person",
                 None,
                 Page::Report,
+                cx,
+            ),
+        ]
+    }
+
+    pub(super) fn removal_items(&self, cx: &mut Context<Self>) -> [Stateful<Div>; 2] {
+        [
+            self.page_item("clear-chat", "close", "Clear chat", None, Page::Clear, cx),
+            self.page_item(
+                "delete-chat",
+                "trash",
+                "Delete chat",
+                None,
+                Page::Delete,
                 cx,
             ),
         ]
@@ -375,6 +392,43 @@ impl Conversation {
                 ))
                 .children(block)
                 .child(div().flex().justify_end().p(px(6.)).child(send)),
+        )
+    }
+
+    fn removal_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let delete = self.chat_menu.page == Page::Delete;
+        let (title, note) = if delete {
+            (
+                "Delete chat",
+                "Removes this chat and its messages here and on your phone.",
+            )
+        } else {
+            (
+                "Clear chat",
+                "Removes the messages here and on your phone. The chat and your starred messages stay.",
+            )
+        };
+        let back = self.back_item(title, cx).track_focus(&self.chat_menu.first);
+        let confirm = text_button("chat-removal", title, true).on_click(cx.listener(
+            move |this, _, window, cx| {
+                this.store.update(cx, |store, cx| {
+                    if delete {
+                        store.delete_chat(cx);
+                    } else {
+                        store.clear_chat(cx);
+                    }
+                });
+                this.finish_chat_menu(window, cx);
+                if delete {
+                    this.focus.focus(window, cx);
+                }
+            },
+        ));
+        self.show_panel(
+            self.chat_menu_panel(window, cx)
+                .child(back)
+                .child(explanation(note))
+                .child(div().flex().justify_end().p(px(6.)).child(confirm)),
         )
     }
 
