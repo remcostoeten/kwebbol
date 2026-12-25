@@ -248,6 +248,7 @@ pub enum Inbound {
     Reload,
     History,
     Error(String),
+    StartFailed(String),
     Call(CallUpdate),
     StatusPosted(Result<usize, String>),
     ChatMenu(MenuAnswer),
@@ -260,7 +261,9 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn send(&self, command: Command) {
-        self.commands.try_send(command).ok();
+        if let Err(error) = self.commands.try_send(command) {
+            eprintln!("could not hand a command to WhatsApp: {error}");
+        }
     }
 }
 
@@ -295,41 +298,39 @@ type Shared = Arc<Mutex<State>>;
  * start(inbound_tx, commands);
  */
 pub fn start(inbound: ChannelSender<Inbound>, command_rx: Receiver<Command>) {
-    std::thread::Builder::new()
+    let failures = inbound.clone();
+    let spawned = std::thread::Builder::new()
         .name("whatsapp".into())
         .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
+            let reason = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("could not start the WhatsApp runtime: {error}");
-                    return;
-                }
+                Ok(runtime) => runtime.block_on(run(inbound.clone(), command_rx)),
+                Err(error) => format!("Could not start the connection to WhatsApp: {error}"),
             };
-            runtime.block_on(run(inbound, command_rx));
-        })
-        .ok();
+            start_failed(&inbound, reason);
+        });
+    if let Err(error) = spawned {
+        start_failed(&failures, format!("Could not start the connection to WhatsApp: {error}"));
+    }
 }
 
-async fn run(inbound: ChannelSender<Inbound>, commands: Receiver<Command>) {
+fn start_failed(inbound: &ChannelSender<Inbound>, reason: String) {
+    eprintln!("{reason}");
+    inbound.try_send(Inbound::StartFailed(reason)).ok();
+}
+
+async fn run(inbound: ChannelSender<Inbound>, commands: Receiver<Command>) -> String {
     let dir = db::data_dir();
     let db_key = match crate::security::data_key() {
         Ok(key) => key,
-        Err(error) => {
-            inbound.send(Inbound::Error(format!("Could not access the system keyring: {error}"))).await.ok();
-            return;
-        }
+        Err(error) => return format!("Could not access the system keyring: {error}"),
     };
     let db = match db::open_secure(&dir.join("messages.db"), &db_key) {
         Ok(db) => db,
-        Err(error) => {
-            eprintln!("could not open the message database: {error}");
-            inbound.send(Inbound::Error(format!("Could not open the message database: {error}"))).await.ok();
-            return;
-        }
+        Err(error) => return format!("Could not open the message database: {error}"),
     };
     let aliases = db::load_aliases(&db).unwrap_or_default().into_iter().collect();
     let me = db::meta(&db, "me_jid").unwrap_or_default();

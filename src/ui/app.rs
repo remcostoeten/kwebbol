@@ -1238,7 +1238,9 @@ impl Messenger {
     }
 
     fn render_pairing(&self, cx: &App) -> impl IntoElement {
-        let connecting = self.store.read(cx).link() == Link::Connecting && self.qr.is_none();
+        let store = self.store.read(cx);
+        let failed = store.start_failure().is_some();
+        let connecting = store.link() == Link::Connecting && self.qr.is_none();
         let step = |number: &'static str, text: &'static str| {
             div()
                 .flex()
@@ -1274,7 +1276,11 @@ impl Messenger {
                 .items_center()
                 .justify_center()
                 .text_color(themed_rgb(tertiary()))
-                .child(if connecting { "Connecting to WhatsApp…" } else { "Preparing a code…" })
+                .child(match (failed, connecting) {
+                    (true, _) => "Not connected",
+                    (false, true) => "Connecting to WhatsApp…",
+                    (false, false) => "Preparing a code…",
+                })
                 .into_any_element(),
         };
         div()
@@ -1322,6 +1328,7 @@ impl Render for Messenger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let linked = self.store.read(cx).linked();
         let error = self.store.read(cx).error().cloned();
+        let start_failure = self.store.read(cx).start_failure().cloned();
         let side = self.sidebar_width(window, cx);
         let root = div()
             .key_context("Messenger")
@@ -1343,40 +1350,20 @@ impl Render for Messenger {
             .on_action(cx.listener(|this, _: &OpenAbout, window, cx| this.toggle_about(window, cx)))
             .when(cfg!(target_os = "linux"), |el| el.child(self.render_title_bar(window, cx)))
             .when_some(error, |el, message| {
-                el.child(
-                    div()
-                        .id("app-error")
-                        .role(Role::Alert)
-                        .aria_label(message.clone())
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .px(px(16.))
-                        .py(px(10.))
-                        .bg(themed_rgb(ACCENT))
-                        .text_color(themed_rgb(ON_ACCENT))
-                        .child(message)
-                        .child(
-                            div()
-                                .id("dismiss-app-error")
-                                .role(Role::Button)
-                                .aria_label("Dismiss error")
-                                .focusable()
-                                .tab_index(0)
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(themed_rgb(MENU_HOVER)).text_color(themed_rgb(STRONG)))
-                                .focus_visible(|style| style.bg(themed_rgb(FOCUS)).text_color(themed_rgb(STRONG)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.update(cx, |store, cx| store.clear_error(cx));
-                                }))
-                                .child("Dismiss"),
-                        ),
-                )
+                let dismiss = banner_button("dismiss-app-error", "Dismiss error", "Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| store.clear_error(cx));
+                    },
+                ));
+                el.child(banner("app-error", message, dismiss))
+            })
+            .when_some(start_failure, |el, reason| {
+                let message: SharedString = format!("{reason}. Nothing is sent or received until it connects.").into();
+                let retry = banner_button("retry-connection", "Try to connect to WhatsApp again", "Try again")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |store, cx| store.retry_connection(cx));
+                    }));
+                el.child(banner("start-failure", message, retry))
             });
         if let Some(reason) = self.store.read(cx).closed().cloned() {
             return root.child(self.render_closed(reason, cx));
@@ -1478,6 +1465,41 @@ impl Render for Messenger {
                 .child(self.render_edge(side, cx)),
         )
     }
+}
+
+fn banner(id: &'static str, message: SharedString, action: Stateful<Div>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(message.clone())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(16.))
+        .py(px(10.))
+        .bg(themed_rgb(ACCENT))
+        .text_color(themed_rgb(ON_ACCENT))
+        .child(div().min_w(px(0.)).child(message))
+        .child(action)
+}
+
+fn banner_button(id: &'static str, name: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(name)
+        .focusable()
+        .tab_index(0)
+        .flex_none()
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|style| style.bg(themed_rgb(MENU_HOVER)).text_color(themed_rgb(STRONG)))
+        .focus_visible(|style| style.bg(themed_rgb(FOCUS)).text_color(themed_rgb(STRONG)))
+        .child(label)
 }
 
 fn qr_image(code: &str) -> Option<Arc<Image>> {

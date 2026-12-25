@@ -190,7 +190,8 @@ pub struct Store {
     settings: Settings,
     error: Option<SharedString>,
     closed: Option<SharedString>,
-    startup: Option<(async_channel::Sender<Inbound>, async_channel::Receiver<Command>)>,
+    channels: (async_channel::Sender<Inbound>, async_channel::Receiver<Command>),
+    start_failure: Option<SharedString>,
     call: Option<Call>,
     status_post: StatusPost,
     reload_generation: u64,
@@ -275,7 +276,8 @@ impl Store {
             settings,
             error: None,
             closed: None,
-            startup: Some((inbound_tx, command_rx)),
+            channels: (inbound_tx, command_rx),
+            start_failure: None,
             call: None,
             status_post: StatusPost::Draft,
             reload_generation: 0,
@@ -346,9 +348,7 @@ impl Store {
                 if let Some(id) = self.current.clone() {
                     self.auto_download(&id, cx);
                 }
-                if let Some((inbound, commands)) = self.startup.take() {
-                    wa::start(inbound, commands);
-                }
+                self.connect();
                 self.prepare_for_use(cx);
             }
             Err(error) => {
@@ -357,6 +357,37 @@ impl Store {
             }
         }
         self.changed(cx);
+    }
+
+    fn connect(&self) {
+        let (inbound, commands) = self.channels.clone();
+        wa::start(inbound, commands);
+    }
+
+    /**
+     * @name retry_connection
+     * @description Starts the WhatsApp connection again after it could not start. Commands sent in between are still waiting.
+     *
+     * @example
+     * store.retry_connection(cx);
+     */
+    pub fn retry_connection(&mut self, cx: &mut Context<Self>) {
+        if self.start_failure.take().is_some() {
+            self.link = Link::Connecting;
+            self.connect();
+            self.changed(cx);
+        }
+    }
+
+    /**
+     * @name start_failure
+     * @description Says why the WhatsApp connection could not start, if it could not.
+     *
+     * @example
+     * let stopped = store.start_failure().is_some();
+     */
+    pub fn start_failure(&self) -> Option<&SharedString> {
+        self.start_failure.as_ref()
     }
 
     fn prepare_for_use(&self, cx: &mut Context<Self>) {
@@ -705,6 +736,10 @@ impl Store {
      * store.start_call(cx);
      */
     pub fn start_call(&mut self, cx: &mut Context<Self>) {
+        if self.start_failure.is_some() {
+            self.report_error("Could not start the call. Connect to WhatsApp first.", cx);
+            return;
+        }
         let Some(chat) = self.current().filter(|chat| !chat.group && self.call.is_none()) else {
             return;
         };
@@ -973,7 +1008,7 @@ impl Store {
             .collect();
         let connection = if self.opening() {
             ConnectionState::Connecting
-        } else if let Some(error) = &self.error {
+        } else if let Some(error) = self.start_failure.as_ref().or(self.error.as_ref()) {
             ConnectionState::Error(error.to_string())
         } else if !self.linked {
             ConnectionState::NotLinked
@@ -2395,6 +2430,7 @@ impl Store {
             | Inbound::Avatar { .. }
             | Inbound::Syncing(_)
             | Inbound::Synced
+            | Inbound::StartFailed(_)
             | Inbound::Me(_) => Touched::LIST,
             Inbound::Presence { .. }
             | Inbound::Reload
@@ -2555,6 +2591,7 @@ impl Store {
             Inbound::Reload => self.schedule_reload(false, cx),
             Inbound::History => self.schedule_reload(true, cx),
             Inbound::Error(message) => self.error = Some(message.into()),
+            Inbound::StartFailed(reason) => self.start_failure = Some(reason.into()),
             Inbound::Call(update) => self.apply_call(update, cx),
             Inbound::StatusPosted(posted) => {
                 self.status_post = match posted {
