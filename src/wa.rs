@@ -970,7 +970,7 @@ async fn save_contact(client: &Arc<Client>, state: &Shared, jid: &str, name: &st
         .save_contact(&id, Some(name.to_string()), first, true)
         .await
         .map_err(|error| error.to_string())?;
-    store_locally(state, |db| db::save_name(db, jid, name, NameRank::Contact))
+    store_locally(state, |db| db::save_contact_name(db, jid, name))
 }
 
 async fn post_status(client: &Arc<Client>, text: &str, recipients: &[String]) -> Result<usize, String> {

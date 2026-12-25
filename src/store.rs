@@ -1809,6 +1809,10 @@ impl Store {
         self.contacts.retain(|(known, _, _)| *known != jid);
         self.contacts.push((jid.clone(), name.clone(), NameRank::Contact as i64));
         self.contacts_revision = self.contacts_revision.wrapping_add(1);
+        if let Some(chat) = self.chat_mut(&jid).filter(|chat| !chat.group) {
+            chat.initials = crate::model::initials(&name);
+            chat.name = name.clone().into();
+        }
         self.bridge.send(Command::SaveContact { jid, name });
         self.changed(cx);
     }
