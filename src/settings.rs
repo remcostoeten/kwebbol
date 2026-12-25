@@ -31,6 +31,7 @@ pub struct Settings {
     pub hide_online: bool,
     pub hide_typing: bool,
     pub keep_deleted: bool,
+    pub keep_disappearing: bool,
 }
 
 impl Default for Settings {
@@ -59,6 +60,7 @@ impl Default for Settings {
             hide_online: false,
             hide_typing: false,
             keep_deleted: false,
+            keep_disappearing: false,
         }
     }
 }
@@ -262,12 +264,24 @@ pub fn settings_path() -> PathBuf {
  * let settings = load();
  */
 pub fn load() -> Settings {
+    let settings = read();
+    apply(&settings);
+    settings
+}
+
+/**
+ * @name read
+ * @description Reads the settings file like `load`, without changing what is on screen, so a background thread can use it.
+ *
+ * @example
+ * let keep = read().keep_disappearing;
+ */
+pub fn read() -> Settings {
     let mut settings: Settings = std::fs::read_to_string(settings_path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     settings.zoom = settings.zoom.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
-    apply(&settings);
     settings
 }
 
