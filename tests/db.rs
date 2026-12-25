@@ -941,7 +941,7 @@ fn a_deleted_chat_leaves_the_list_unless_a_newer_message_is_left() {
     add_messages_to_remove(db);
     let chat = "chat@s.whatsapp.net";
 
-    let mut removed = db::delete_chat(db, chat, 200).expect("older messages are deleted");
+    let mut removed = db::delete_chat(db, chat, 200, 0).expect("older messages are deleted");
     removed.wire_ids.sort();
     assert_eq!(removed.wire_ids, ["old", "starred"]);
     assert_eq!(removed.files, ["/cache/old.jpg"]);
@@ -949,7 +949,7 @@ fn a_deleted_chat_leaves_the_list_unless_a_newer_message_is_left() {
     assert_eq!(db::load_chats(db).expect("chats are read").len(), 1);
 
     assert!(
-        db::delete_chat(db, chat, 300)
+        db::delete_chat(db, chat, 300, 0)
             .expect("chat is deleted")
             .gone
     );
@@ -962,15 +962,36 @@ fn a_deleted_chat_leaves_the_list_unless_a_newer_message_is_left() {
 }
 
 #[test]
+fn a_removal_asked_for_here_keeps_what_arrives_afterwards() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_messages_to_remove(db);
+    let chat = "chat@s.whatsapp.net";
+    let seen = db::newest_row(db).expect("row is read");
+    db.execute(
+        "INSERT INTO messages (chat, wire_id, from_me, ts) VALUES (?1, 'late', 0, 9000)",
+        [chat],
+    )
+    .expect("message arrives");
+
+    assert!(
+        !db::delete_chat(db, chat, 300, seen)
+            .expect("chat is deleted")
+            .gone
+    );
+    assert_eq!(wire_ids(db), ["late"]);
+}
+
+#[test]
 fn a_cleared_chat_stays_in_the_list_and_keeps_its_stars_when_asked() {
     let database = TemporaryDatabase::new();
     let db = database.connection();
     add_messages_to_remove(db);
     let chat = "chat@s.whatsapp.net";
 
-    db::clear_chat(db, chat, 300, false).expect("chat is cleared");
+    db::clear_chat(db, chat, 300, 0, false).expect("chat is cleared");
     assert_eq!(wire_ids(db), ["starred"]);
-    db::clear_chat(db, chat, 300, true).expect("chat is cleared");
+    db::clear_chat(db, chat, 300, 0, true).expect("chat is cleared");
     assert!(wire_ids(db).is_empty());
 
     let chats = db::load_chats(db).expect("chats are read");
@@ -1022,7 +1043,7 @@ fn a_chat_can_be_emptied_after_an_upgrade() {
     let db = database.connection();
     add_messages_to_remove(db);
 
-    db::clear_chat(db, "chat@s.whatsapp.net", 300, true).expect("chat is cleared");
+    db::clear_chat(db, "chat@s.whatsapp.net", 300, 0, true).expect("chat is cleared");
 
     assert_eq!(db::load_chats(db).expect("chats are read").len(), 1);
 }
@@ -1165,6 +1186,6 @@ fn drafts_survive_a_restart_until_they_are_blanked_or_their_chat_is_deleted() {
         ]
     );
     db::save_draft(&db, chat, "  \n").expect("blank text removes the draft");
-    db::delete_chat(&db, other, i64::MAX).expect("chat is deleted");
+    db::delete_chat(&db, other, i64::MAX, 0).expect("chat is deleted");
     assert!(db::load_drafts(&db).expect("drafts load").is_empty());
 }

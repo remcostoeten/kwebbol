@@ -91,8 +91,8 @@ impl ProfilePanel {
 
     fn save_about(&mut self, cx: &mut Context<Self>) {
         let about = self.about.read(cx).value().trim().to_string();
-        // An empty field before the text is loaded must not remove the one on your phone.
-        if about.is_empty() && self.store.read(cx).profile().about.is_none() {
+        // The loaded text can be older than the one on your phone, so only a change is sent.
+        if about == self.shown_about.trim() {
             return;
         }
         self.problem = (about.chars().count() > LONGEST_ABOUT)

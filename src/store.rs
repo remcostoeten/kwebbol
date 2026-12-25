@@ -2712,7 +2712,6 @@ impl Store {
                     self.error = None;
                 }
                 self.bridge.send(Command::FetchAvatars);
-                self.bridge.send(Command::RetryReads);
                 self.refresh_people();
                 if let Some(id) = &self.current {
                     self.bridge.send(Command::Watch { chat: id.to_string() });
@@ -2780,6 +2779,7 @@ impl Store {
             }
             Inbound::Synced => {
                 self.sync.finish();
+                self.bridge.send(Command::RetryReads);
                 self.reload_stickers(cx);
             }
             Inbound::Me(name) => self.me = name.into(),
