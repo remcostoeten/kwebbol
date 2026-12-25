@@ -2805,15 +2805,40 @@ fn protect_cache() -> std::io::Result<()> {
     let media = wa::media_dir();
     crate::security::migrate_media_cache(&media.with_file_name("avatars"), &key)?;
     crate::security::migrate_media_cache(&media, &key)?;
-    let opened = opened_files_dir();
+    let former = std::env::temp_dir().join("kwebbol");
+    if former.symlink_metadata().is_ok_and(|details| details.is_dir()) {
+        std::fs::remove_dir_all(former.join("open")).ok();
+    }
+    let opened = crate::folders::opened_folder();
     if opened.exists() {
         std::fs::remove_dir_all(opened)?;
     }
     Ok(())
 }
 
-fn opened_files_dir() -> PathBuf {
-    std::env::temp_dir().join("kwebbol/open")
+fn opened_prefix() -> String {
+    format!("open-{}-", std::process::id())
+}
+
+/**
+ * @name remove_opened_files
+ * @description Removes the decrypted copies this process made for other apps.
+ *
+ * @example
+ * remove_opened_files();
+ */
+pub fn remove_opened_files() {
+    let Ok(entries) = std::fs::read_dir(crate::folders::opened_folder()) else {
+        return;
+    };
+    let prefix = opened_prefix();
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            eprintln!("could not remove an opened file: {error}");
+        }
+    }
 }
 
 /**
@@ -2834,14 +2859,14 @@ pub fn open_path(target: &str) -> Result<(), String> {
     let unreadable = |error: std::io::Error| format!("Could not open this file: {error}");
     let key = crate::security::data_key().map_err(unreadable)?;
     let bytes = crate::security::read_media_file(path, &key).map_err(unreadable)?;
-    let directory = opened_files_dir();
+    let directory = crate::folders::opened_folder();
     crate::security::secure_media_directory(&directory).map_err(unreadable)?;
     let mut random = [0; 8];
     getrandom::fill(&mut random).map_err(|error| format!("Could not open this file: {error}"))?;
     let extension = path.extension().unwrap_or_default();
     let file = directory.join(format!(
-        "open-{}-{}.{}",
-        std::process::id(),
+        "{}{}.{}",
+        opened_prefix(),
         random.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
         extension.to_string_lossy()
     ));
