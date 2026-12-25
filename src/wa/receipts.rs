@@ -103,6 +103,40 @@ pub(super) async fn received(
     }
 }
 
+pub(super) fn gather(
+    chat: String,
+    wire_id: String,
+    client: &Arc<Client>,
+    state: &Shared,
+    inbound: &ChannelSender<Inbound>,
+) {
+    let (client, state, inbound) = (client.clone(), state.clone(), inbound.clone());
+    tokio::spawn(async move {
+        let group = chat.parse::<Jid>().ok().filter(|jid| jid.is_group());
+        let needed = group.filter(|_| {
+            state.lock().is_ok_and(|state| {
+                receipts::needs_audience(&state.db, &chat, &wire_id).unwrap_or(false)
+            })
+        });
+        let failed = match needed {
+            Some(jid) => !audience(&client, &state, &jid).await.is_some_and(|people| {
+                state.lock().is_ok_and(|state| {
+                    receipts::save_audience(&state.db, &chat, &wire_id, &people).is_ok()
+                })
+            }),
+            None => false,
+        };
+        inbound
+            .send(Inbound::Recipients {
+                chat,
+                wire_id,
+                failed,
+            })
+            .await
+            .ok();
+    });
+}
+
 async fn audience(client: &Arc<Client>, state: &Shared, group: &Jid) -> Option<Vec<String>> {
     let info = client
         .groups()

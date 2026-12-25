@@ -30,6 +30,7 @@ mod info;
 pub use info::InviteStep;
 mod marked;
 mod profile;
+mod receipts;
 mod removal;
 
 const NOTIFY_WITHIN_SECONDS: i64 = 120;
@@ -224,6 +225,7 @@ pub struct Store {
     pin_generations: HashMap<ChatId, u64>,
     menu: chat_menu::MenuState,
     info: info::InfoState,
+    receipts: receipts::ReceiptState,
     profile: profile::Profile,
     snooze_wake: Option<Task<()>>,
 }
@@ -315,6 +317,7 @@ impl Store {
             pin_generations: HashMap::new(),
             menu: Default::default(),
             info: Default::default(),
+            receipts: Default::default(),
             profile: Default::default(),
             snooze_wake: None,
         };
@@ -2580,6 +2583,7 @@ impl Store {
             | Inbound::MembersChanged(_)
             | Inbound::Info(_)
             | Inbound::Profile(_)
+            | Inbound::Recipients { .. }
             | Inbound::StatusPosted(_) => Touched::NEITHER,
             Inbound::Avatar { chat, .. }
             | Inbound::Receipt { chat, .. }
@@ -2675,6 +2679,7 @@ impl Store {
                 self.pins.clear();
                 self.menu = Default::default();
                 self.info = Default::default();
+                self.receipts = Default::default();
                 self.profile = Default::default();
                 self.me = SharedString::default();
                 self.thread_revision = self.thread_revision.wrapping_add(1);
@@ -2736,6 +2741,7 @@ impl Store {
                 }
             }
             Inbound::Receipt { chat, ids, delivery } => {
+                self.follow_receipts(&chat, &ids, cx);
                 if let Some(chat) = self.chat_mut(&chat) {
                     let matches = |m: &Message| {
                         m.sender.is_me()
@@ -2849,6 +2855,9 @@ impl Store {
             }
             Inbound::ChatMenu(answer) => self.apply_menu(answer),
             Inbound::Info(answer) => self.apply_info(answer),
+            Inbound::Recipients { chat, wire_id, failed } => {
+                self.apply_recipients(&chat, &wire_id, failed, cx)
+            }
             Inbound::Profile(answer) => self.apply_profile(answer),
         }
     }

@@ -101,6 +101,10 @@ pub enum Command {
     FetchMembers {
         chat: String,
     },
+    Recipients {
+        chat: String,
+        wire_id: String,
+    },
     Edit {
         chat: String,
         wire_id: String,
@@ -245,6 +249,11 @@ pub enum Inbound {
         chat: String,
         ids: Vec<String>,
         delivery: Delivery,
+    },
+    Recipients {
+        chat: String,
+        wire_id: String,
+        failed: bool,
     },
     Typing {
         chat: String,
@@ -800,6 +809,9 @@ async fn serve_commands(
                         inbound.send(Inbound::Members { chat, members }).await.ok();
                     }
                 });
+            }
+            Command::Recipients { chat, wire_id } => {
+                receipts::gather(chat, wire_id, &client, &state, &inbound);
             }
             Command::FetchAvatars => {
                 let client = client.clone();

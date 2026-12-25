@@ -23,11 +23,14 @@ use crate::ui::attach::{AttachChoice, CardClosed};
 use crate::ui::call::CallBar;
 use crate::ui::command_palette::{CommandPalette, PaletteEvent};
 use crate::ui::contact::ContactSheet;
-use crate::ui::conversation::{Conversation, ForwardMessage, MessageContact, OpenCard, OpenInfo};
+use crate::ui::conversation::{
+    Conversation, ForwardMessage, MessageContact, OpenCard, OpenInfo, OpenMessageInfo,
+};
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
 use crate::ui::info::{InfoEvent, InfoPage};
 use crate::ui::invite::{GroupJoined, InviteSheet};
 use crate::ui::location::LocationSheet;
+use crate::ui::message_info::MessageInfoSheet;
 use crate::ui::parts::{text_button, window_button};
 use crate::ui::phone_link::{PhoneLink, PhoneLinkClosed};
 use crate::ui::poll::PollSheet;
@@ -263,6 +266,9 @@ impl Messenger {
             }),
             cx.subscribe_in(&conversation, window, |this, _, _: &OpenInfo, window, cx| {
                 this.open_info(window, cx);
+            }),
+            cx.subscribe_in(&conversation, window, |this, _, event: &OpenMessageInfo, window, cx| {
+                this.open_message_info(event.0, window, cx);
             }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -750,6 +756,14 @@ impl Messenger {
     fn close_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.forward = None;
         self.conversation.update(cx, |c, cx| c.focus_composer(window, cx));
+        cx.notify();
+    }
+
+    fn open_message_info(&mut self, message: MessageId, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let sheet = cx.new(|cx| MessageInfoSheet::new(store, message, window, cx));
+        let closed = cx.subscribe_in(&sheet, window, Self::on_card_closed);
+        self.card = Some((sheet.into(), closed));
         cx.notify();
     }
 
