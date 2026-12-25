@@ -287,7 +287,6 @@ async fn change_favorite(
     value.timestamp = Some(now);
     let index = stickers::filehash(sha);
     let synced = client
-        .chat_actions()
         .send_app_state_action(&schemas::FAVORITE_STICKER, &[index.as_str()], &value)
         .await;
     if let Err(error) = synced {
