@@ -490,6 +490,41 @@ impl Store {
         self.changed(cx);
     }
 
+    fn forget_removed(&mut self, id: &str, wire_ids: &[String], gone: bool) {
+        self.next_thread_generation(id);
+        self.next_refresh_generation(id);
+        self.loading_threads.remove(id);
+        self.history_requested.remove(id);
+        if gone {
+            self.chats.retain(|chat| chat.id.as_ref() != id);
+            self.index_chats();
+            self.drafts.remove(id);
+            self.members.remove(id);
+            self.pins.remove(id);
+            self.pending_receipts.remove(id);
+            self.history_exhausted.remove(id);
+            self.newer_exhausted.remove(id);
+        } else if let Some(chat) = self.chat_mut(id) {
+            let wire_ids: HashSet<&str> = wire_ids.iter().map(String::as_str).collect();
+            let removed = |message: &Message| {
+                message
+                    .wire_id
+                    .as_ref()
+                    .is_some_and(|wire| wire_ids.contains(wire.as_str()))
+            };
+            chat.messages.retain(|message| !removed(message));
+            if chat.preview.as_ref().is_some_and(removed) {
+                chat.preview = None;
+            }
+        }
+        if self.current.as_deref() == Some(id) {
+            if gone {
+                self.current = None;
+            }
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
+    }
+
     fn index_chats(&mut self) {
         self.positions = self
             .chats
@@ -2533,6 +2568,7 @@ impl Store {
             | Inbound::LoggedOut
             | Inbound::Messages(_)
             | Inbound::Changed(_)
+            | Inbound::Removed { .. }
             | Inbound::ChatMenu(_) => Touched::EVERYTHING,
         }
     }
@@ -2683,6 +2719,14 @@ impl Store {
                 if changed && self.current.as_deref() == Some(chat.as_str()) {
                     self.thread_revision = self.thread_revision.wrapping_add(1);
                 }
+            }
+            Inbound::Removed {
+                chat,
+                wire_ids,
+                gone,
+            } => {
+                self.forget_removed(&chat, &wire_ids, gone);
+                self.schedule_reload(false, cx);
             }
             Inbound::Reload => self.schedule_reload(false, cx),
             Inbound::History => self.schedule_reload(true, cx),
@@ -2909,6 +2953,7 @@ impl Store {
                 return;
             }
         };
+        let first_chats = self.chats.is_empty();
         let mut previous: HashMap<ChatId, Chat> = std::mem::replace(&mut self.chats, chats)
             .into_iter()
             .map(|chat| (chat.id.clone(), chat))
@@ -2934,7 +2979,7 @@ impl Store {
             self.chats.push(chat);
             self.index_chats();
         }
-        if self.current.is_none() {
+        if self.current.is_none() && first_chats {
             self.current = self.visible(Filter::All, "").first().cloned();
         }
         if self.current != previous_current {

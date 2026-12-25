@@ -9,7 +9,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, InterruptHandle, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use whatsapp_rust::wacore::poll::compute_option_hash;
 
@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS unsent_receipts (
 const NEARBY: usize = 3000;
 const SEARCH_ROW: &str = "(s.rowid & 1073741823)";
 
-const MIGRATIONS: [&str; 22] = [
+const MIGRATIONS: [&str; 23] = [
     "ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE chats ADD COLUMN avatar TEXT",
     "ALTER TABLE chats ADD COLUMN avatar_checked INTEGER NOT NULL DEFAULT 0",
@@ -137,6 +137,7 @@ const MIGRATIONS: [&str; 22] = [
     "INSERT OR IGNORE INTO search_queue (message) SELECT rowid FROM messages
      WHERE text <> '' AND (ts << 30) | rowid NOT IN (SELECT id FROM message_search_docsize)",
     "ALTER TABLE chats ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE chats ADD COLUMN emptied INTEGER NOT NULL DEFAULT 0",
 ];
 
 const SCHEMA_VERSION: i32 = schema_version();
@@ -205,6 +206,12 @@ pub struct Expired {
     pub chat: String,
     pub wire_id: String,
     pub file: Option<String>,
+}
+
+pub struct Removed {
+    pub wire_ids: Vec<String>,
+    pub files: Vec<String>,
+    pub gone: bool,
 }
 
 /**
@@ -622,6 +629,18 @@ pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    erase_messages(
+        &tx,
+        &expired
+            .iter()
+            .map(|gone| (gone.chat.as_str(), gone.wire_id.as_str()))
+            .collect::<Vec<_>>(),
+    )?;
+    tx.commit()?;
+    Ok(expired)
+}
+
+fn erase_messages(db: &Connection, messages: &[(&str, &str)]) -> rusqlite::Result<()> {
     for statement in [
         "DELETE FROM reactions WHERE chat = ?1 AND target = ?2",
         "DELETE FROM poll_votes WHERE chat = ?1 AND poll_id = ?2",
@@ -630,13 +649,169 @@ pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired
         "DELETE FROM stars WHERE chat = ?1 AND wire_id = ?2",
         "DELETE FROM pins WHERE chat = ?1 AND wire_id = ?2",
     ] {
-        let mut delete = tx.prepare(statement)?;
-        for gone in &expired {
-            delete.execute(params![gone.chat, gone.wire_id])?;
+        let mut delete = db.prepare(statement)?;
+        for (chat, wire_id) in messages {
+            delete.execute(params![chat, wire_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_messages(
+    db: &Connection,
+    chat: &str,
+    select: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Removed> {
+    let (wire_ids, files): (Vec<String>, Vec<Option<String>>) = db
+        .prepare(select)?
+        .query_map(params, |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    erase_messages(
+        db,
+        &wire_ids
+            .iter()
+            .map(|wire_id| (chat, wire_id.as_str()))
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(Removed {
+        files: unused_files(db, files.into_iter().flatten().collect())?,
+        wire_ids,
+        gone: false,
+    })
+}
+
+fn unused_files(db: &Connection, files: Vec<String>) -> rusqlite::Result<Vec<String>> {
+    if files.is_empty() {
+        return Ok(files);
+    }
+    let used = db
+        .prepare("SELECT local_path FROM messages WHERE local_path IS NOT NULL")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<String>>>()?;
+    Ok(files
+        .into_iter()
+        .filter(|file| !used.contains(file))
+        .collect())
+}
+
+/**
+ * @name removal_cutoff
+ * @description The moment in unix seconds up to which the phone deleted or cleared a chat: the newest message it named, else when it did so, else everything.
+ *
+ * @example
+ * assert_eq!(removal_cutoff(Some(100), None, Some(200)), 100);
+ */
+pub fn removal_cutoff(
+    last_message: Option<i64>,
+    last_system_message: Option<i64>,
+    acted: Option<i64>,
+) -> i64 {
+    last_message
+        .max(last_system_message)
+        .filter(|seconds| *seconds > 0)
+        .or(acted)
+        .unwrap_or(i64::MAX)
+}
+
+/**
+ * @name delete_chat
+ * @description Removes the messages of a deleted chat up to a moment in unix seconds. The chat leaves the list, unless a newer message is left.
+ *
+ * @example
+ * let removed = delete_chat(&db, "31612345678@s.whatsapp.net", now)?;
+ */
+pub fn delete_chat(db: &Connection, chat: &str, until: i64) -> rusqlite::Result<Removed> {
+    let tx = db.unchecked_transaction()?;
+    let mut removed = remove_messages(
+        &tx,
+        chat,
+        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND ts <= ?2",
+        params![chat, until],
+    )?;
+    let kept: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1)",
+        [chat],
+        |row| row.get(0),
+    )?;
+    removed.gone = !kept;
+    if removed.gone {
+        for statement in [
+            "DELETE FROM reactions WHERE chat = ?1",
+            "DELETE FROM poll_votes WHERE chat = ?1",
+            "DELETE FROM polls WHERE chat = ?1",
+            "DELETE FROM stars WHERE chat = ?1",
+            "DELETE FROM pins WHERE chat = ?1",
+            "DELETE FROM unsent_marks WHERE chat = ?1",
+            "UPDATE chats SET last_ts = 0, unread = 0, pinned = 0, archived = 0, emptied = 0 WHERE jid = ?1",
+        ] {
+            tx.execute(statement, [chat])?;
         }
     }
     tx.commit()?;
-    Ok(expired)
+    Ok(removed)
+}
+
+/**
+ * @name clear_chat
+ * @description Removes the messages of a chat up to a moment in unix seconds and keeps the chat in the list. Starred messages stay, unless they are to be removed too.
+ *
+ * @example
+ * let removed = clear_chat(&db, "31612345678@s.whatsapp.net", now, false)?;
+ */
+pub fn clear_chat(
+    db: &Connection,
+    chat: &str,
+    until: i64,
+    delete_starred: bool,
+) -> rusqlite::Result<Removed> {
+    let tx = db.unchecked_transaction()?;
+    let removed = remove_messages(
+        &tx,
+        chat,
+        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND ts <= ?2
+         AND (?3 OR wire_id NOT IN (SELECT wire_id FROM stars WHERE chat = ?1 AND starred = 1))",
+        params![chat, until, delete_starred],
+    )?;
+    tx.execute(
+        "UPDATE chats SET emptied = 1, unread = CASE WHEN EXISTS
+             (SELECT 1 FROM messages WHERE chat = ?1 AND ts > ?2 AND from_me = 0) THEN unread ELSE 0 END
+         WHERE jid = ?1",
+        params![chat, until],
+    )?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+/**
+ * @name delete_message
+ * @description Removes one message that was deleted for you only. The chat stays in the list, also when it was the last one.
+ *
+ * @example
+ * let removed = delete_message(&db, "31612345678@s.whatsapp.net", "3EB0")?;
+ */
+pub fn delete_message(db: &Connection, chat: &str, wire_id: &str) -> rusqlite::Result<Removed> {
+    let tx = db.unchecked_transaction()?;
+    let removed = remove_messages(
+        &tx,
+        chat,
+        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND wire_id = ?2",
+        params![chat, wire_id],
+    )?;
+    if !removed.wire_ids.is_empty() {
+        tx.execute(
+            "UPDATE chats SET emptied = 1,
+                 unread = CASE WHEN EXISTS(SELECT 1 FROM messages WHERE chat = ?1) THEN unread ELSE 0 END
+             WHERE jid = ?1",
+            [chat],
+        )?;
+    }
+    tx.commit()?;
+    Ok(removed)
 }
 
 /**
@@ -1100,12 +1275,12 @@ pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
                 c.muted, c.unread, c.archived, c.avatar, c.timer, c.muted_until, {MESSAGE_COLUMNS}
              FROM chats c
              LEFT JOIN names chat_names ON chat_names.jid = c.jid
-             JOIN messages m ON m.rowid = (
+             LEFT JOIN messages m ON m.rowid = (
                 SELECT latest.rowid FROM messages latest
                 WHERE latest.chat = c.jid ORDER BY latest.ts DESC, latest.rowid DESC LIMIT 1
              )
              LEFT JOIN names n ON n.jid = m.sender
-             WHERE c.last_ts > 0"
+             WHERE c.last_ts > 0 AND (m.rowid IS NOT NULL OR c.emptied = 1)"
     ))?;
     let rows = chats_query.query_map([], |row| {
         Ok((
@@ -1119,7 +1294,9 @@ pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
             row.get::<_, Option<String>>(7)?,
             row.get::<_, u32>(8)?,
             row.get::<_, i64>(9)?,
-            message_from_row_at(row, 10)?,
+            row.get::<_, Option<String>>(10)?
+                .map(|_| message_from_row_at(row, 10))
+                .transpose()?,
         ))
     })?;
     let now = chrono::Local::now().timestamp();
@@ -1154,7 +1331,7 @@ pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
                 .filter(|path| Path::new(path).exists())
                 .map(SharedString::from),
             presence: None,
-            preview: Some(preview),
+            preview,
             messages: Vec::new(),
             loaded: false,
             timer,

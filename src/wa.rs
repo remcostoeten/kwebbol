@@ -23,6 +23,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 mod marked;
 mod chat_menu;
+mod removal;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
 
@@ -257,6 +258,11 @@ pub enum Inbound {
         chat: String,
         wire_id: String,
         path: Option<String>,
+    },
+    Removed {
+        chat: String,
+        wire_ids: Vec<String>,
+        gone: bool,
     },
     Reload,
     History,
@@ -1880,6 +1886,32 @@ async fn handle(
                 }),
             };
             inbound.send(Inbound::Presence { chat, text }).await.ok();
+        }
+        Event::DeleteChatUpdate(update) => {
+            let until = removal::cutoff(
+                update.action.message_range.as_option(),
+                update.action_timestamp,
+            );
+            removal::from_phone(&state, &inbound, &update.jid, |db, chat| {
+                db::delete_chat(db, chat, until)
+            })
+            .await;
+        }
+        Event::ClearChatUpdate(update) => {
+            let until = removal::cutoff(
+                update.action.message_range.as_option(),
+                update.action_timestamp,
+            );
+            removal::from_phone(&state, &inbound, &update.jid, |db, chat| {
+                db::clear_chat(db, chat, until, update.delete_starred)
+            })
+            .await;
+        }
+        Event::DeleteMessageForMeUpdate(update) => {
+            removal::from_phone(&state, &inbound, &update.chat_jid, |db, chat| {
+                db::delete_message(db, chat, &update.message_id)
+            })
+            .await;
         }
         Event::ArchiveUpdate(update) => {
             if let Ok(state) = state.lock() {
