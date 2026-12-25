@@ -34,6 +34,7 @@ pub mod searches;
 pub mod security;
 pub mod settings;
 pub mod smileys;
+pub mod stickers;
 mod store;
 pub mod suggest;
 pub mod tray;

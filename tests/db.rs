@@ -97,6 +97,7 @@ fn account_cleanup_removes_all_account_rows() {
     kwebbol::receipts::save_receipt(connection, "chat@s.whatsapp.net", "message", "contact", 1, 0)
         .expect("receipt is stored");
     db::save_draft(connection, "chat@s.whatsapp.net", "half a sentence").expect("draft is kept");
+    kwebbol::stickers::save_sticker(connection, &Default::default(), None).expect("sticker is stored");
 
     db::clear_account(connection).expect("account cleanup succeeds");
 
@@ -116,6 +117,7 @@ fn account_cleanup_removes_all_account_rows() {
         "unsent_receipts",
         "receipts",
         "drafts",
+        "stickers",
     ] {
         let count = connection
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {

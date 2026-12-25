@@ -87,6 +87,8 @@ To keep a message at hand, move to it with the mouse or `Tab` and choose the sta
 
 Choose **Message info** on a message you sent to see who received and read it, and when. The times are kept for messages from this version on and for what your phone sends with its history.
 
+Choose the sticker button next to the emoji button to send one of your recent or favourite stickers. They come from your phone when Kwebbol is linked and as you use them after that. `Left`, `Right`, `Up` and `Down` move, `Enter` sends and `F` adds or removes a favourite. A sticker in a chat has a button to send it again and a heart to save it as a favourite.
+
 To send a voice note, choose the microphone next to the message field or press `Ctrl+Shift+R`. You can pause, listen back, continue, delete or send. `Escape` pauses the recording. A paused recording stays in its chat until you send it, delete it or quit Kwebbol.
 
 To send files, choose **File** under the plus next to the message field, press `Ctrl+O`, drop them on the chat or paste them. They wait above the message field until you send. Text you type goes along with the first file. H.264 MP4 videos and GIFs play in the chat of the other person, which needs `ffmpeg` and `ffprobe`. Other videos are sent as files.

@@ -28,11 +28,13 @@ mod info;
 mod profile;
 mod receipts;
 mod removal;
+mod stickers;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
 pub use info::{InfoAnswer, InfoRequest, Membership};
 pub use profile::{ProfileAnswer, ProfileRequest};
 pub use removal::Removal;
+pub use stickers::StickerRequest;
 
 use crate::call::{CallUpdate, Calls};
 use crate::cards::{card_message, selectable, shared_contact};
@@ -206,6 +208,7 @@ pub enum Command {
     },
     ChatMenu(MenuRequest),
     Info(InfoRequest),
+    Sticker(StickerRequest),
     Profile(ProfileRequest),
     Remove(Removal),
     SaveContact {
@@ -295,6 +298,7 @@ pub enum Inbound {
     StatusPosted(Result<usize, String>),
     ChatMenu(MenuAnswer),
     Info(InfoAnswer),
+    Stickers,
     Profile(ProfileAnswer),
 }
 
@@ -871,6 +875,7 @@ async fn serve_commands(
             }
             Command::ChatMenu(request) => chat_menu::run(request, &client, &state, &inbound).await,
             Command::Info(request) => info::run(request, &client, &state, &inbound).await,
+            Command::Sticker(request) => stickers::run(request, &client, &state, &inbound).await,
             Command::Profile(request) => profile::run(request, &client, &state, &inbound),
             Command::Remove(removal) => removal::run(removal, &client, &state, &inbound).await,
             Command::SaveContact { jid, name } => {
@@ -1766,7 +1771,7 @@ async fn download(
     };
     let dir = media_dir();
     ensure_private_cache_dir(&dir).ok()?;
-    let stem: String = keys.sha.iter().take(10).map(|b| format!("{b:02x}")).collect();
+    let stem = crate::stickers::file_stem(&keys.sha);
     let file = dir.join(crate::files::cached_name(&stem, name, &keys.mime));
     let key = crate::security::data_key().ok()?;
     let output_file = file.clone();
@@ -1928,6 +1933,12 @@ async fn handle(
                 _ => return,
             };
             receipts::received(receipt, delivery, &client, &state, &inbound).await;
+        }
+        Event::FavoriteStickerUpdate(update) => {
+            stickers::favorite_from_phone(update, &state, &inbound).await;
+        }
+        Event::RemoveRecentStickerUpdate(update) => {
+            stickers::removed_from_phone(update, &state, &inbound).await;
         }
         Event::ChatPresence(update) => {
             let chat = {
@@ -2400,6 +2411,23 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
             live.timer_changed = true;
         }
         let sender_name = if source.is_from_me { String::new() } else { push_name };
+        if source.is_from_me
+            && matches!(content.media, Media::Sticker)
+            && let Some(keys) = &content.keys
+        {
+            let file = crate::stickers::StickerFile {
+                sha: keys.sha.clone(),
+                direct_path: keys.direct_path.clone(),
+                media_key: keys.media_key.clone(),
+                enc_sha: keys.enc.clone(),
+                length: keys.len,
+                mime: keys.mime.clone(),
+                width: content.width,
+                height: content.height,
+            };
+            crate::stickers::save_sticker(&state.db, &file, None)?;
+            crate::stickers::mark_used(&state.db, &file.sha, crate::stickers::millis(ts))?;
+        }
         if let Some(poll) = &content.poll {
             let creator = if source.is_from_me {
                 state.me.clone()
@@ -2561,6 +2589,24 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
             let jid = normalize(&state.aliases, &jid);
             keep(db::save_name(&state.db, &jid, name, NameRank::PushName));
         }
+    }
+    for sticker in &history.recent_stickers {
+        let Some(sha) = sticker.file_sha256.clone() else {
+            continue;
+        };
+        let file = crate::stickers::StickerFile {
+            sha,
+            direct_path: sticker.direct_path.clone().unwrap_or_default(),
+            media_key: sticker.media_key.clone().unwrap_or_default(),
+            enc_sha: sticker.file_enc_sha256.clone(),
+            length: sticker.file_length.unwrap_or(0),
+            mime: sticker.mimetype.clone().unwrap_or_else(|| "image/webp".to_string()),
+            width: sticker.width.unwrap_or(0),
+            height: sticker.height.unwrap_or(0),
+        };
+        let used = crate::stickers::millis(sticker.last_sticker_sent_ts.unwrap_or(0)).max(1);
+        keep(crate::stickers::save_sticker(&state.db, &file, None));
+        keep(crate::stickers::mark_used(&state.db, &file.sha, used));
     }
     let now = chrono::Local::now().timestamp();
     for conversation in &history.conversations {
