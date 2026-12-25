@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeDelta};
 use gpui_kit::{Image, ImageFormat, SharedString};
 
 pub type ChatId = SharedString;
@@ -148,6 +148,37 @@ pub struct SharedContact {
     pub number: SharedString,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveLocation {
+    pub lat: f64,
+    pub lng: f64,
+    pub until: Option<Timestamp>,
+    pub stopped: bool,
+}
+
+impl LiveLocation {
+    /**
+     * @name status
+     * @description Whether the location is still shared, and until when or that it ended. A share without a known end lasts 8 hours at most.
+     *
+     * @example
+     * let line = location.status(message.sent_at, now());
+     */
+    pub fn status(&self, sent_at: Timestamp, now: Timestamp) -> String {
+        let ends = self.until.unwrap_or(sent_at + TimeDelta::hours(8));
+        if !self.stopped && now < ends {
+            return match self.until {
+                Some(until) => format!("Live until {}, follow it on your phone", until.format("%H:%M")),
+                None => "Live, follow it on your phone".to_string(),
+            };
+        }
+        match self.until {
+            Some(until) if until <= now => format!("Sharing ended at {}", until.format("%H:%M")),
+            _ => "Sharing ended".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Media {
     None,
@@ -163,6 +194,7 @@ pub enum Media {
         lat: f64,
         lng: f64,
     },
+    LiveLocation(LiveLocation),
     Contact {
         name: SharedString,
         number: SharedString,
@@ -438,6 +470,7 @@ impl Media {
             Media::Voice(note) => Some(format!("Voice note {}", duration(note.seconds)).into()),
             Media::File(file) => Some(file.name.clone()),
             Media::Location { .. } => Some("Location".into()),
+            Media::LiveLocation(_) => Some("Live location".into()),
             Media::Contact { name, .. } => Some(format!("Contact: {name}").into()),
             Media::Contacts(people) => Some(format!("{} contacts", people.len()).into()),
             Media::Poll(poll) => Some(format!("Poll: {}", poll.question).into()),
@@ -453,7 +486,7 @@ impl Media {
             Media::Photo | Media::Video { .. } | Media::Sticker | Media::ViewOnce(_) => Some("photo"),
             Media::Voice(_) => Some("mic"),
             Media::File(_) | Media::Contact { .. } | Media::Contacts(_) | Media::Poll(_) => Some("doc"),
-            Media::Location { .. } => Some("place"),
+            Media::Location { .. } | Media::LiveLocation(_) => Some("place"),
         }
     }
 }

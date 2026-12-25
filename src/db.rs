@@ -15,7 +15,7 @@ use whatsapp_rust::wacore::poll::compute_option_hash;
 
 use crate::mentions::{decode_mentions, encode_mentions};
 use crate::model::{
-    Attachment, Chat, Delivery, FileInfo, LinkPreview, Media, Message, PollInfo, PollOption, Quote,
+    Attachment, Chat, Delivery, FileInfo, LinkPreview, LiveLocation, Media, Message, PollInfo, PollOption, Quote,
     Reaction, Sender, SharedContact, Transfer, VoiceNote, initials, local_time, phone_label, thumbnail, tint_for,
     unix_seconds,
 };
@@ -1060,6 +1060,8 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
                 text = CASE WHEN messages.edited = 1 OR messages.revoked = 1 THEN messages.text ELSE excluded.text END,
                 mentions = CASE WHEN messages.edited = 1 OR messages.revoked = 1 THEN messages.mentions ELSE excluded.mentions END,
                 delivery = MAX(messages.delivery, excluded.delivery),
+                media_meta = CASE WHEN messages.media = 'location' AND excluded.media_meta LIKE '%,live,%,stopped'
+                    THEN excluded.media_meta ELSE messages.media_meta END,
                 dl_path = COALESCE(messages.dl_path, excluded.dl_path),
                 dl_key = COALESCE(messages.dl_key, excluded.dl_key),
                 dl_sha = COALESCE(messages.dl_sha, excluded.dl_sha),
@@ -1198,6 +1200,11 @@ fn media_columns(media: &Media) -> (&'static str, String) {
         Media::Voice(note) => ("voice", voice_meta(note)),
         Media::File(file) => ("file", format!("{}\u{1f}{}", file.name, file.meta)),
         Media::Location { lat, lng } => ("location", format!("{lat},{lng}")),
+        Media::LiveLocation(live) => {
+            let until = live.until.map(|until| unix_seconds(until).to_string()).unwrap_or_default();
+            let stopped = if live.stopped { "stopped" } else { "" };
+            ("location", format!("{},{},live,{until},{stopped}", live.lat, live.lng))
+        }
         Media::Contact { name, number } => ("contact", format!("{name}\u{1f}{number}")),
         Media::Contacts(people) => {
             let entries: Vec<String> =
@@ -1247,11 +1254,18 @@ fn media_from(kind: &str, meta: &str) -> Media {
             })
         }
         "location" => {
-            let (lat, lng) = meta.split_once(',').unwrap_or(("0", "0"));
-            Media::Location {
-                lat: lat.parse().unwrap_or(0.),
-                lng: lng.parse().unwrap_or(0.),
+            let mut parts = meta.split(',');
+            let mut degrees = || parts.next().and_then(|part| part.parse::<f64>().ok()).unwrap_or(0.);
+            let (lat, lng) = (degrees(), degrees());
+            if parts.next() != Some("live") {
+                return Media::Location { lat, lng };
             }
+            Media::LiveLocation(LiveLocation {
+                lat,
+                lng,
+                until: parts.next().and_then(|part| part.parse::<i64>().ok()).map(local_time),
+                stopped: parts.next() == Some("stopped"),
+            })
         }
         "contact" => Media::contacts(
             meta.split('\u{1e}')

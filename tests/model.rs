@@ -1,4 +1,4 @@
-use kwebbol::model::{Delivery, HistorySync, Media, Message, Sender, now, timer_label};
+use kwebbol::model::{Delivery, HistorySync, LiveLocation, Media, Message, Sender, local_time, now, timer_label};
 
 #[test]
 fn history_sync_stops_once_it_is_finished() {
@@ -78,4 +78,24 @@ fn disappearing_timers_read_as_whatsapp_shows_them() {
     assert_eq!(timer_label(7_776_000), "90 days");
     assert_eq!(timer_label(3_600), "1 hour");
     assert_eq!(timer_label(90), "2 minutes");
+}
+
+#[test]
+fn a_live_location_says_until_when_and_when_it_ended() {
+    let sent = local_time(1_000_000);
+    let at = |minutes: i64| local_time(1_000_000 + minutes * 60);
+    let mut live = LiveLocation {
+        lat: 52.37,
+        lng: 4.89,
+        until: Some(at(15)),
+        stopped: false,
+    };
+    assert!(live.status(sent, at(1)).starts_with("Live until "));
+    assert!(live.status(sent, at(16)).starts_with("Sharing ended at "));
+    live.stopped = true;
+    assert_eq!(live.status(sent, at(1)), "Sharing ended");
+    live.stopped = false;
+    live.until = None;
+    assert_eq!(live.status(sent, at(479)), "Live, follow it on your phone");
+    assert_eq!(live.status(sent, at(480)), "Sharing ended");
 }

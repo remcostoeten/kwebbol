@@ -2938,24 +2938,12 @@ impl Conversation {
                     .into_any_element()
             }
             Media::Location { lat, lng } => {
-                let url: SharedString =
-                    format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=16/{lat}/{lng}").into();
-                pressable(
-                    div().id(SharedString::from(format!("place-{id}"))),
-                    Role::Link,
-                    "Open location on the map",
-                )
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |store, cx| store.open_outside(url.clone(), cx));
-                    }))
-                    .child(media_card(
-                        "place",
-                        "Location".into(),
-                        format!("{lat:.5}, {lng:.5}").into(),
-                        nest,
-                    ))
-                    .into_any_element()
+                let meta = format!("{lat:.5}, {lng:.5}").into();
+                self.place_card(id, (*lat, *lng), "Location", meta, nest, cx)
+            }
+            Media::LiveLocation(live) => {
+                let meta = live.status(message.sent_at, crate::model::now()).into();
+                self.place_card(id, (live.lat, live.lng), "Live location", meta, nest, cx)
             }
             Media::Contact { name, number } => {
                 let person = SharedContact {
@@ -2975,6 +2963,29 @@ impl Conversation {
                 media_card("photo", label.clone(), "Open it on your phone to see it".into(), nest).into_any_element()
             }
         }
+    }
+
+    fn place_card(
+        &self,
+        id: MessageId,
+        (lat, lng): (f64, f64),
+        title: &'static str,
+        meta: SharedString,
+        nest: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let url: SharedString = format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=16/{lat}/{lng}").into();
+        pressable(
+            div().id(SharedString::from(format!("place-{id}"))),
+            Role::Link,
+            format!("Open {} on the map", title.to_lowercase()),
+        )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.store.update(cx, |store, cx| store.open_outside(url.clone(), cx));
+            }))
+            .child(media_card("place", title.into(), meta, nest))
+            .into_any_element()
     }
 
     fn contact_card(
