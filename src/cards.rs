@@ -1,6 +1,6 @@
 use whatsapp_rust::prelude::*;
 
-use crate::model::{Media, PollInfo, PollOption};
+use crate::model::{Media, PollInfo, PollOption, SharedContact};
 
 pub const FEWEST_OPTIONS: usize = 2;
 pub const MOST_OPTIONS: usize = 12;
@@ -107,6 +107,84 @@ pub fn vcard(name: &str, number: &str) -> String {
     format!(
         "BEGIN:VCARD\nVERSION:3.0\nN:;{name};;;\nFN:{name}\nTEL;type=CELL;type=VOICE;waid={digits}:+{digits}\nEND:VCARD"
     )
+}
+
+/**
+ * @name vcard_number
+ * @description The number on a contact card. The one WhatsApp knows wins, written with its country code.
+ *
+ * @example
+ * assert_eq!(vcard_number("TEL;waid=31612345678:06 12345678"), "+31612345678");
+ */
+pub fn vcard_number(vcard: &str) -> String {
+    let mut first = None;
+    for line in vcard.lines() {
+        let Some((property, value)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = property.split(';');
+        let name = parts.next().and_then(|name| name.rsplit('.').next());
+        if !name.is_some_and(|name| name.eq_ignore_ascii_case("TEL")) {
+            continue;
+        }
+        let known = parts
+            .filter_map(|part| part.split_once('='))
+            .find(|(key, _)| key.eq_ignore_ascii_case("waid"))
+            .map(|(_, id)| id.trim());
+        if let Some(id) = known.filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())) {
+            return format!("+{id}");
+        }
+        first.get_or_insert_with(|| clean(value.rsplit(':').next().unwrap_or_default()));
+    }
+    first.unwrap_or_default()
+}
+
+/**
+ * @name shared_contact
+ * @description The name and number on a received contact card.
+ *
+ * @example
+ * let people: Vec<_> = list.contacts.iter().map(shared_contact).collect();
+ */
+pub fn shared_contact(card: &wa::message::ContactMessage) -> SharedContact {
+    let number = vcard_number(card.vcard.as_deref().unwrap_or_default());
+    let name = clean(card.display_name.as_deref().unwrap_or_default());
+    let name = match (name.is_empty(), number.is_empty()) {
+        (false, _) => name,
+        (true, false) => number.clone(),
+        (true, true) => "Contact".to_string(),
+    };
+    SharedContact {
+        name: name.into(),
+        number: number.into(),
+    }
+}
+
+/**
+ * @name contact_jid
+ * @description The WhatsApp id of a shared number. A number without a country code has none.
+ *
+ * @example
+ * assert_eq!(contact_jid("+31 6 12345678").as_deref(), Some("31612345678@s.whatsapp.net"));
+ */
+pub fn contact_jid(number: &str) -> Option<String> {
+    let number = number.trim();
+    let international = number.strip_prefix('+').or_else(|| number.strip_prefix("00"))?;
+    let digits: String = international.replace("(0)", "").chars().filter(char::is_ascii_digit).collect();
+    (8..=15).contains(&digits.len()).then(|| format!("{digits}@s.whatsapp.net"))
+}
+
+/**
+ * @name savable_number
+ * @description Whether a chat id is the phone number of a person, which can be saved as a contact.
+ *
+ * @example
+ * assert!(savable_number("31612345678@s.whatsapp.net"));
+ */
+pub fn savable_number(jid: &str) -> bool {
+    jid.strip_suffix("@s.whatsapp.net").is_some_and(|number| {
+        (7..=15).contains(&number.len()) && number.bytes().all(|digit| digit.is_ascii_digit())
+    })
 }
 
 fn escape(text: &str) -> String {

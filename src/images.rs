@@ -3,9 +3,15 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::{App, EntityId, RenderImage, SharedString, Window};
+use image::imageops::FilterType;
 use image::{DynamicImage, Frame, ImageDecoder, ImageReader};
+
+const RETRY_AFTER: Duration = Duration::from_secs(15);
+const MAX_DECODED_BYTES: u64 = 160 << 20;
+const PROFILE_SIDE: u32 = 640;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fit {
@@ -41,7 +47,7 @@ enum Slot {
         bytes: usize,
         used: u64,
     },
-    Failed,
+    Failed(Vec<EntityId>),
 }
 
 #[derive(Default)]
@@ -68,13 +74,12 @@ impl Images {
                 *used = self.clock;
                 Found::Ready(image.clone())
             }
-            Some(Slot::Loading(views)) => {
+            Some(Slot::Loading(views) | Slot::Failed(views)) => {
                 if !views.contains(&view) {
                     views.push(view);
                 }
                 Found::Waiting
             }
-            Some(Slot::Failed) => Found::Waiting,
             None => {
                 self.slots.insert(key.clone(), Slot::Loading(vec![view]));
                 Found::Missing
@@ -83,16 +88,25 @@ impl Images {
     }
 
     fn finish(&mut self, key: &Key, loaded: Option<(Arc<RenderImage>, usize)>) -> Vec<EntityId> {
+        let views = match self.slots.remove(key) {
+            Some(Slot::Loading(views)) => views,
+            _ => Vec::new(),
+        };
         let slot = match loaded {
             Some((image, bytes)) => Slot::Ready {
                 image,
                 bytes,
                 used: self.clock,
             },
-            None => Slot::Failed,
+            None => Slot::Failed(views.clone()),
         };
-        match self.slots.insert(key.clone(), slot) {
-            Some(Slot::Loading(views)) => views,
+        self.slots.insert(key.clone(), slot);
+        views
+    }
+
+    fn forget_failed(&mut self, key: &Key) -> Vec<EntityId> {
+        match self.slots.remove(key) {
+            Some(Slot::Failed(views)) => views,
             _ => Vec::new(),
         }
     }
@@ -131,7 +145,7 @@ impl Images {
 
 /**
  * @name picture
- * @description A cached media file, scaled down to the size it is shown at. Returns None while it loads in the background and redraws the view when it is ready.
+ * @description A cached media file, scaled down to the size it is shown at. Returns None while it loads in the background and redraws the view when it is ready. A file that could not be loaded is tried again after a short wait.
  *
  * @example
  * let photo = picture(&path, Fit::Bubble, window, cx);
@@ -149,6 +163,7 @@ pub fn picture(path: &SharedString, fit: Fit, window: &Window, cx: &mut App) -> 
             .background_executor()
             .spawn(async move { load(Path::new(path.as_ref()), fit) })
             .await;
+        let failed = loaded.is_none();
         cx.update(|cx| {
             let (views, dropped) =
                 IMAGES.with_borrow_mut(|images| (images.finish(&key, loaded), images.evict(&key)));
@@ -159,6 +174,14 @@ pub fn picture(path: &SharedString, fit: Fit, window: &Window, cx: &mut App) -> 
                 cx.notify(view);
             }
         });
+        if failed {
+            cx.background_executor().timer(RETRY_AFTER).await;
+            cx.update(|cx| {
+                for view in IMAGES.with_borrow_mut(|images| images.forget_failed(&key)) {
+                    cx.notify(view);
+                }
+            });
+        }
     })
     .detach();
     None
@@ -177,7 +200,7 @@ fn load(path: &Path, fit: Fit) -> Option<(Arc<RenderImage>, usize)> {
 
 /**
  * @name decode
- * @description Decodes a photo upright and scales it down until neither side is longer than the limit.
+ * @description Decodes a photo upright and scales it down until neither side is longer than the limit. A photo that would take more than 160 MiB to decode is refused.
  *
  * @example
  * let photo = decode(&std::fs::read("photo.jpg")?, 800);
@@ -188,6 +211,9 @@ pub fn decode(data: &[u8], longest_side: u32) -> Option<DynamicImage> {
         .ok()?
         .into_decoder()
         .ok()?;
+    if decoder.total_bytes() > MAX_DECODED_BYTES {
+        return None;
+    }
     let orientation = decoder.orientation().ok()?;
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
     if image.width().max(image.height()) > longest_side {
@@ -195,4 +221,22 @@ pub fn decode(data: &[u8], longest_side: u32) -> Option<DynamicImage> {
     }
     image.apply_orientation(orientation);
     Some(image)
+}
+
+/**
+ * @name profile_picture
+ * @description Cuts a photo to a square around its middle, at most 640 pixels wide, as the JPEG WhatsApp takes for a profile picture. Gives nothing for what is not a photo.
+ *
+ * @example
+ * let jpeg = profile_picture(&std::fs::read("photo.png")?);
+ */
+pub fn profile_picture(data: &[u8]) -> Option<Vec<u8>> {
+    let image = decode(data, 2560)?;
+    let side = image.width().min(image.height()).min(PROFILE_SIDE);
+    let square = image
+        .resize_to_fill(side, side, FilterType::Lanczos3)
+        .to_rgb8();
+    let mut jpeg = Cursor::new(Vec::new());
+    square.write_to(&mut jpeg, image::ImageFormat::Jpeg).ok()?;
+    Some(jpeg.into_inner())
 }

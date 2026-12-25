@@ -23,10 +23,16 @@ use crate::ui::attach::{AttachChoice, CardClosed};
 use crate::ui::call::CallBar;
 use crate::ui::command_palette::{CommandPalette, PaletteEvent};
 use crate::ui::contact::ContactSheet;
-use crate::ui::conversation::{Conversation, ForwardMessage, OpenCard};
+use crate::ui::conversation::{
+    Conversation, ForwardMessage, MessageContact, OpenCard, OpenInfo, OpenMessageInfo,
+};
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
+use crate::ui::info::{InfoEvent, InfoPage};
+use crate::ui::invite::{GroupJoined, InviteSheet};
 use crate::ui::location::LocationSheet;
+use crate::ui::message_info::MessageInfoSheet;
 use crate::ui::parts::{text_button, window_button};
+use crate::ui::phone_link::{PhoneLink, PhoneLinkClosed};
 use crate::ui::poll::PollSheet;
 use crate::ui::settings::{SettingsEvent, SettingsPage};
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
@@ -60,6 +66,7 @@ impl Render for SidebarEdge {
 enum Page {
     About(Entity<About>),
     Settings(Entity<SettingsPage>),
+    Info(Entity<InfoPage>),
 }
 
 impl Page {
@@ -67,6 +74,7 @@ impl Page {
         match self {
             Self::About(page) => page.clone().into(),
             Self::Settings(page) => page.clone().into(),
+            Self::Info(page) => page.clone().into(),
         }
     }
 }
@@ -81,6 +89,7 @@ pub struct Messenger {
     page: Option<(Page, Subscription)>,
     saving: Option<Task<()>>,
     qr: Option<(SharedString, Arc<Image>)>,
+    phone_link: Option<(Entity<PhoneLink>, Subscription)>,
     focus: FocusHandle,
     dialog_focus: FocusHandle,
     tray: Option<Tray>,
@@ -252,7 +261,18 @@ impl Messenger {
             cx.subscribe_in(&conversation, window, |this, _, event: &OpenCard, window, cx| {
                 this.open_card(event.0, window, cx);
             }),
+            cx.subscribe_in(&conversation, window, |this, _, event: &MessageContact, window, cx| {
+                this.start_chat(event.jid.clone(), event.name.clone(), window, cx);
+            }),
+            cx.subscribe_in(&conversation, window, |this, _, _: &OpenInfo, window, cx| {
+                this.open_info(window, cx);
+            }),
+            cx.subscribe_in(&conversation, window, |this, _, event: &OpenMessageInfo, window, cx| {
+                this.open_message_info(event.0, window, cx);
+            }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
+            // A focused button can leave the screen, and keys stop arriving when nothing has the focus.
+            cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
                 this.store.update(cx, |store, cx| store.set_window_active(active, cx));
@@ -262,6 +282,16 @@ impl Messenger {
                 let code = store.read(cx).qr().cloned();
                 if this.qr.as_ref().map(|(c, _)| c) != code.as_ref() {
                     this.qr = code.and_then(|code| qr_image(&code).map(|image| (code, image)));
+                }
+                if store.read(cx).linked() {
+                    this.phone_link = None;
+                }
+                if let Some((Page::Info(info), _)) = &this.page {
+                    let chat = info.read(cx).chat().clone();
+                    let store = store.read(cx);
+                    if !store.linked() || store.chat(&chat).is_none() {
+                        this.page = None;
+                    }
                 }
                 let revision = store.read(cx).contacts_revision();
                 if this.new_chat_contacts_revision != revision {
@@ -307,6 +337,7 @@ impl Messenger {
             page: None,
             saving: None,
             qr: None,
+            phone_link: None,
             focus: cx.focus_handle(),
             dialog_focus: cx.focus_handle(),
             tray,
@@ -398,6 +429,13 @@ impl Messenger {
                 window.activate_window();
                 self.open_chat(chat.into(), window, cx);
             }
+            Action::MarkRead(chat) => {
+                self.store.update(cx, |store, cx| store.read_chat(&chat, cx));
+            }
+            Action::Reply { chat, text } => {
+                self.store
+                    .update(cx, |store, cx| store.reply_to_chat(&chat, text.into(), cx));
+            }
             Action::NewChat => {
                 window.activate_window();
                 self.page = None;
@@ -454,6 +492,10 @@ impl Messenger {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let StoreEvent::Invite(code) = event {
+            self.open_invite(code.clone(), window, cx);
+            return;
+        }
         let now = chrono::Local::now().timestamp();
         let settings = store.read(cx).settings().clone();
         if !settings.notifications_enabled(now) {
@@ -476,6 +518,7 @@ impl Messenger {
                 crate::tray::announce(announcement, self.actions.clone(), cx);
                 return;
             }
+            StoreEvent::Invite(_) => return,
         };
         let current = store.read(cx).current_id().cloned();
         for notice in notices {
@@ -653,10 +696,46 @@ impl Messenger {
         cx.notify();
     }
 
+    fn open_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.store.read(cx).current_id().cloned() else {
+            return;
+        };
+        self.palette_open = false;
+        let page = cx.new(|cx| InfoPage::new(self.store.clone(), chat, window, cx));
+        let events = cx.subscribe_in(&page, window, |this, _, event: &InfoEvent, window, cx| match event {
+            InfoEvent::Closed => this.close_page(window, cx),
+            InfoEvent::ShowMessage(wire_id) => {
+                this.close_page(window, cx);
+                this.conversation
+                    .update(cx, |conversation, cx| conversation.show_message(wire_id.clone(), cx));
+            }
+            InfoEvent::OpenChat { jid, name } => this.start_chat(jid.clone(), name.clone(), window, cx),
+        });
+        self.page = Some((Page::Info(page), events));
+        cx.notify();
+    }
+
     fn close_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page = None;
         self.conversation.update(cx, |c, cx| c.focus_composer(window, cx));
         cx.notify();
+    }
+
+    fn open_phone_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| PhoneLink::new(self.store.clone(), window, cx));
+        let closed = cx.subscribe_in(&view, window, |this, _, _: &PhoneLinkClosed, window, cx| {
+            this.close_phone_link(window, cx);
+        });
+        self.phone_link = Some((view, closed));
+        cx.notify();
+    }
+
+    fn close_phone_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phone_link.take().is_some() {
+            self.store.update(cx, |store, cx| store.cancel_link_code(cx));
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn open_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -689,6 +768,14 @@ impl Messenger {
         cx.notify();
     }
 
+    fn open_message_info(&mut self, message: MessageId, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let sheet = cx.new(|cx| MessageInfoSheet::new(store, message, window, cx));
+        let closed = cx.subscribe_in(&sheet, window, Self::on_card_closed);
+        self.card = Some((sheet.into(), closed));
+        cx.notify();
+    }
+
     fn open_card(&mut self, choice: AttachChoice, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = self.store.read(cx).current_id().cloned() else {
             return;
@@ -712,6 +799,19 @@ impl Messenger {
                 Some((sheet.into(), closed))
             }
         };
+        cx.notify();
+    }
+
+    fn open_invite(&mut self, code: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        let store = self.store.clone();
+        let sheet = cx.new(|cx| InviteSheet::new(store, code, window, cx));
+        let closed = cx.subscribe_in(&sheet, window, Self::on_card_closed);
+        let joined = cx.subscribe_in(&sheet, window, |this, _, event: &GroupJoined, window, cx| {
+            this.close_card(window, cx);
+            this.start_chat(event.jid.clone(), event.name.clone(), window, cx);
+        });
+        self.card = Some((sheet.into(), Subscription::join(closed, joined)));
         cx.notify();
     }
 
@@ -902,8 +1002,12 @@ impl Messenger {
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.store.read(cx).linked() {
-            if event.keystroke.key == "escape" && self.page.is_some() {
-                self.close_page(window, cx);
+            if event.keystroke.key == "escape" {
+                if self.page.is_some() {
+                    self.close_page(window, cx);
+                } else {
+                    self.close_phone_link(window, cx);
+                }
             }
             return;
         }
@@ -1002,16 +1106,26 @@ impl Messenger {
             self.close_page(window, cx);
             return;
         }
-        if self.conversation.update(cx, |c, cx| c.close_pin_menu(window, cx))
+        if self.conversation.update(cx, |c, cx| c.cancel_delete(cx))
+            || self.conversation.update(cx, |c, cx| c.close_pin_menu(window, cx))
             || self.conversation.update(cx, |c, cx| c.leave_chat_menu(window, cx))
             || self.conversation.update(cx, |c, cx| c.close_attach(window, cx))
         {
             return;
         }
+        if self.conversation.update(cx, |c, cx| {
+            let closed = c.close_menu(cx);
+            if closed {
+                c.focus_composer(window, cx);
+            }
+            closed
+        }) {
+            return;
+        }
         if self.conversation.update(cx, |c, cx| c.cancel_compose(window, cx)) {
             return;
         }
-        if self.conversation.update(cx, |c, cx| c.close_menu(cx)) {
+        if self.conversation.update(cx, |c, cx| c.cancel_save_contact(window, cx)) {
             return;
         }
         if self.conversation.update(cx, |c, cx| c.pause_recording(cx)) {
@@ -1234,8 +1348,10 @@ impl Messenger {
             )
     }
 
-    fn render_pairing(&self, cx: &App) -> impl IntoElement {
-        let connecting = self.store.read(cx).link() == Link::Connecting && self.qr.is_none();
+    fn render_pairing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.read(cx);
+        let failed = store.stopped().is_some();
+        let connecting = store.link() == Link::Connecting && self.qr.is_none();
         let step = |number: &'static str, text: &'static str| {
             div()
                 .flex()
@@ -1255,7 +1371,12 @@ impl Messenger {
                 )
                 .child(div().text_color(themed_rgb(SECONDARY)).line_height(text_px(22.)).child(text))
         };
-        let code: AnyElement = match &self.qr {
+        let scan_step = if self.phone_link.is_some() {
+            "Tap Link a device, then Link with phone number instead."
+        } else {
+            "Tap Link a device and scan this code."
+        };
+        let qr: AnyElement = match &self.qr {
             Some((_, image)) => div()
                 .size(px(280.))
                 .rounded(px(12.))
@@ -1271,7 +1392,27 @@ impl Messenger {
                 .items_center()
                 .justify_center()
                 .text_color(themed_rgb(tertiary()))
-                .child(if connecting { "Connecting to WhatsApp…" } else { "Preparing a code…" })
+                .child(match (failed, connecting) {
+                    (true, _) => "Not connected",
+                    (false, true) => "Connecting to WhatsApp…",
+                    (false, false) => "Preparing a code…",
+                })
+                .into_any_element(),
+        };
+        let code: AnyElement = match &self.phone_link {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .child(qr)
+                .when(!failed, |el| {
+                    el.child(
+                        text_button("link-with-number", "Link with phone number", false)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_phone_link(window, cx))),
+                    )
+                })
                 .into_any_element(),
         };
         div()
@@ -1308,7 +1449,7 @@ impl Messenger {
                             )
                             .child(step("1", "Open WhatsApp on your phone."))
                             .child(step("2", "Go to Settings, then Linked devices."))
-                            .child(step("3", "Tap Link a device and scan this code.")),
+                            .child(step("3", scan_step)),
                     )
                     .child(code),
             )
@@ -1319,6 +1460,7 @@ impl Render for Messenger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let linked = self.store.read(cx).linked();
         let error = self.store.read(cx).error().cloned();
+        let stopped = self.store.read(cx).stopped().cloned();
         let side = self.sidebar_width(window, cx);
         let root = div()
             .key_context("Messenger")
@@ -1340,40 +1482,19 @@ impl Render for Messenger {
             .on_action(cx.listener(|this, _: &OpenAbout, window, cx| this.toggle_about(window, cx)))
             .when(cfg!(target_os = "linux"), |el| el.child(self.render_title_bar(window, cx)))
             .when_some(error, |el, message| {
-                el.child(
-                    div()
-                        .id("app-error")
-                        .role(Role::Alert)
-                        .aria_label(message.clone())
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .px(px(16.))
-                        .py(px(10.))
-                        .bg(themed_rgb(ACCENT))
-                        .text_color(themed_rgb(ON_ACCENT))
-                        .child(message)
-                        .child(
-                            div()
-                                .id("dismiss-app-error")
-                                .role(Role::Button)
-                                .aria_label("Dismiss error")
-                                .focusable()
-                                .tab_index(0)
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(themed_rgb(MENU_HOVER)).text_color(themed_rgb(STRONG)))
-                                .focus_visible(|style| style.bg(themed_rgb(FOCUS)).text_color(themed_rgb(STRONG)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.update(cx, |store, cx| store.clear_error(cx));
-                                }))
-                                .child("Dismiss"),
-                        ),
-                )
+                let dismiss = banner_button("dismiss-app-error", "Dismiss error", "Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| store.clear_error(cx));
+                    },
+                ));
+                el.child(banner("app-error", message, dismiss))
+            })
+            .when_some(stopped, |el, reason| {
+                let retry = banner_button("retry-connection", "Try to connect to WhatsApp again", "Try again")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |store, cx| store.retry_connection(cx));
+                    }));
+                el.child(banner("connection-stopped", reason, retry))
             });
         if let Some(reason) = self.store.read(cx).closed().cloned() {
             return root.child(self.render_closed(reason, cx));
@@ -1475,6 +1596,41 @@ impl Render for Messenger {
                 .child(self.render_edge(side, cx)),
         )
     }
+}
+
+fn banner(id: &'static str, message: SharedString, action: Stateful<Div>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(message.clone())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(16.))
+        .py(px(10.))
+        .bg(themed_rgb(ACCENT))
+        .text_color(themed_rgb(ON_ACCENT))
+        .child(div().min_w(px(0.)).child(message))
+        .child(action)
+}
+
+fn banner_button(id: &'static str, name: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(name)
+        .focusable()
+        .tab_index(0)
+        .flex_none()
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|style| style.bg(themed_rgb(MENU_HOVER)).text_color(themed_rgb(STRONG)))
+        .focus_visible(|style| style.bg(themed_rgb(FOCUS)).text_color(themed_rgb(STRONG)))
+        .child(label)
 }
 
 fn qr_image(code: &str) -> Option<Arc<Image>> {

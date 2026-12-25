@@ -4654,11 +4654,13 @@ name = "kwebbol"
 version = "0.1.0-alpha.8"
 dependencies = [
  "async-channel",
+ "base64 0.22.1",
  "chacha20poly1305",
  "chrono",
  "cpal",
  "diesel",
  "embed-resource",
+ "futures-lite",
  "getrandom 0.3.4",
  "gpui-empty-states",
  "gpui-kit",
@@ -4680,6 +4682,7 @@ dependencies = [
  "ureq",
  "whatsapp-rust",
  "windows-registry 0.6.1",
+ "zbus 6.6.0",
 ]
 
 [[package]]

@@ -1,16 +1,19 @@
 pub mod about;
 mod assets;
+pub mod audio;
 pub mod autostart;
 mod call;
 pub mod call_audio;
 pub mod cards;
 pub mod commands;
+pub mod connection;
 pub mod db;
 pub mod devices;
 pub mod emoji;
 pub mod files;
 mod folders;
 pub mod formatting;
+pub mod group_events;
 pub mod images;
 pub mod links;
 pub mod marked;
@@ -18,9 +21,11 @@ pub mod player;
 pub mod mentions;
 pub mod model;
 mod palette;
+pub mod placeholder;
 pub mod places;
 pub mod plus;
 mod programs;
+pub mod receipts;
 pub mod renamed;
 pub mod running;
 pub mod search;
@@ -29,6 +34,7 @@ pub mod searches;
 pub mod security;
 pub mod settings;
 pub mod smileys;
+pub mod stickers;
 mod store;
 pub mod suggest;
 pub mod tray;
@@ -70,6 +76,11 @@ pub fn run() {
     app.run(|cx| {
         init(cx);
         cx.set_quit_mode(QuitMode::LastWindowClosed);
+        cx.on_app_quit(|_| {
+            store::remove_opened_files();
+            async {}
+        })
+        .detach();
         #[cfg(not(target_os = "linux"))]
         cx.set_app_identity(APP_ID, "Kwebbol");
         #[cfg(target_os = "windows")]

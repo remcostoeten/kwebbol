@@ -1,8 +1,9 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::{Image, ImageFormat};
-use kwebbol::files::{PendingFile, can_paste, is_photo, runs_code, safe_name};
+use kwebbol::files::{PendingFile, cached_name, can_paste, create_unused, is_photo, runs_code, safe_name};
 use kwebbol::security::read_media_file;
 
 static NEXT_FOLDER: AtomicU64 = AtomicU64::new(0);
@@ -97,4 +98,27 @@ fn programs_are_told_apart_from_documents() {
     assert!(runs_code(Path::new("setup.command")));
     assert!(!runs_code(Path::new("invoice.pdf")));
     assert!(!runs_code(Path::new("README")));
+}
+
+#[test]
+fn a_taken_name_gets_a_number_instead_of_being_replaced() {
+    let folder = TemporaryFolder::new();
+    std::fs::write(folder.0.join("scan.pdf"), b"first").expect("file is written");
+    let taken: Vec<_> = (0..2)
+        .map(|_| create_unused(&folder.0, OsStr::new("scan.pdf")).expect("file is created").1)
+        .collect();
+    assert_eq!(taken, [folder.0.join("scan (1).pdf"), folder.0.join("scan (2).pdf")]);
+    assert_eq!(std::fs::read(folder.0.join("scan.pdf")).expect("file is read"), b"first");
+    let (_, bare) = create_unused(&folder.0, OsStr::new("notes")).expect("file is created");
+    assert_eq!(bare, folder.0.join("notes"));
+}
+
+#[test]
+fn downloads_keep_their_extension_or_take_one_from_the_type() {
+    assert_eq!(cached_name("4f2a", Some("song.flac"), "audio/mpeg"), "4f2a-song.flac");
+    assert_eq!(cached_name("4f2a", Some("report"), "application/pdf"), "4f2a-report.pdf");
+    assert_eq!(cached_name("4f2a", Some("Dr. Smith notes"), "text/plain"), "4f2a-Dr. Smith notes.txt");
+    assert_eq!(cached_name("4f2a", Some("setup"), "application/x-msdownload"), "4f2a-setup");
+    assert_eq!(cached_name("4f2a", None, "audio/ogg; codecs=opus"), "4f2a.ogg");
+    assert_eq!(cached_name("4f2a", None, "application/x-unknown"), "4f2a.bin");
 }

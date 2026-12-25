@@ -2,12 +2,13 @@ name: Rust CI
 
 on:
   push:
+    branches: [pre-release]
     tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/pre-release' }}
 
 jobs:
   check-and-test:

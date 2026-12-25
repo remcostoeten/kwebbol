@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeDelta};
 use gpui_kit::{Image, ImageFormat, SharedString};
 
 pub type ChatId = SharedString;
@@ -142,6 +142,43 @@ pub struct VoiceNote {
     pub waveform: Arc<[u8]>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedContact {
+    pub name: SharedString,
+    pub number: SharedString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveLocation {
+    pub lat: f64,
+    pub lng: f64,
+    pub until: Option<Timestamp>,
+    pub stopped: bool,
+}
+
+impl LiveLocation {
+    /**
+     * @name status
+     * @description Whether the location is still shared, and until when or that it ended. A share without a known end lasts 8 hours at most.
+     *
+     * @example
+     * let line = location.status(message.sent_at, now());
+     */
+    pub fn status(&self, sent_at: Timestamp, now: Timestamp) -> String {
+        let ends = self.until.unwrap_or(sent_at + TimeDelta::hours(8));
+        if !self.stopped && now < ends {
+            return match self.until {
+                Some(until) => format!("Live until {}, follow it on your phone", until.format("%H:%M")),
+                None => "Live, follow it on your phone".to_string(),
+            };
+        }
+        match self.until {
+            Some(until) if until <= now => format!("Sharing ended at {}", until.format("%H:%M")),
+            _ => "Sharing ended".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Media {
     None,
@@ -157,12 +194,16 @@ pub enum Media {
         lat: f64,
         lng: f64,
     },
+    LiveLocation(LiveLocation),
     Contact {
         name: SharedString,
         number: SharedString,
     },
+    Contacts(Arc<[SharedContact]>),
     Poll(PollInfo),
     ViewOnce(SharedString),
+    Unsupported,
+    Notice(SharedString),
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +280,40 @@ pub struct Mention {
 pub struct Member {
     pub jid: SharedString,
     pub name: SharedString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMember {
+    pub name: SharedString,
+    pub number: SharedString,
+    pub tint: Tint,
+    pub admin: bool,
+    pub me: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupDetails {
+    pub description: SharedString,
+    pub members: Vec<GroupMember>,
+    pub invite_link: Option<SharedString>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupInvite {
+    pub name: SharedString,
+    pub members: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonGroup {
+    pub jid: SharedString,
+    pub name: SharedString,
+}
+
+impl GroupDetails {
+    pub fn includes_me(&self) -> bool {
+        self.members.iter().any(|member| member.me)
+    }
 }
 
 impl Message {
@@ -369,6 +444,23 @@ impl Delivery {
 }
 
 impl Media {
+    /**
+     * @name contacts
+     * @description A contact card for one person, or a list for more.
+     *
+     * @example
+     * let media = Media::contacts(people);
+     */
+    pub fn contacts(mut people: Vec<SharedContact>) -> Media {
+        match people.pop() {
+            Some(SharedContact { name, number }) if people.is_empty() => Media::Contact { name, number },
+            last => {
+                people.extend(last);
+                Media::Contacts(people.into())
+            }
+        }
+    }
+
     pub fn summary(&self) -> Option<SharedString> {
         match self {
             Media::None => None,
@@ -378,19 +470,23 @@ impl Media {
             Media::Voice(note) => Some(format!("Voice note {}", duration(note.seconds)).into()),
             Media::File(file) => Some(file.name.clone()),
             Media::Location { .. } => Some("Location".into()),
+            Media::LiveLocation(_) => Some("Live location".into()),
             Media::Contact { name, .. } => Some(format!("Contact: {name}").into()),
+            Media::Contacts(people) => Some(format!("{} contacts", people.len()).into()),
             Media::Poll(poll) => Some(format!("Poll: {}", poll.question).into()),
             Media::ViewOnce(label) => Some(label.clone()),
+            Media::Unsupported => Some("This message can be seen on your phone".into()),
+            Media::Notice(line) => Some(line.clone()),
         }
     }
 
     pub fn icon(&self) -> Option<&'static str> {
         match self {
-            Media::None => None,
+            Media::None | Media::Unsupported | Media::Notice(_) => None,
             Media::Photo | Media::Video { .. } | Media::Sticker | Media::ViewOnce(_) => Some("photo"),
             Media::Voice(_) => Some("mic"),
-            Media::File(_) | Media::Contact { .. } | Media::Poll(_) => Some("doc"),
-            Media::Location { .. } => Some("place"),
+            Media::File(_) | Media::Contact { .. } | Media::Contacts(_) | Media::Poll(_) => Some("doc"),
+            Media::Location { .. } | Media::LiveLocation(_) => Some("place"),
         }
     }
 }

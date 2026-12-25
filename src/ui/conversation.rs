@@ -18,6 +18,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 
 mod chat_menu;
+mod save_contact;
 
 use chat_menu::ChatMenu;
 
@@ -25,10 +26,11 @@ use crate::emoji::{self, Emoji};
 use crate::files::{PendingFile, can_paste};
 use crate::formatting::{self, Formatted, Mark};
 use crate::images::{Fit, picture};
+use crate::cards::contact_jid;
 use crate::links::find_links;
 use crate::model::{
-    Attachment, Chat, ChatId, Delivery, Media, Member, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
-    duration, today,
+    Attachment, Chat, ChatId, Delivery, Media, Member, Message, MessageId, PollInfo, Sender, SharedContact, Transfer,
+    VoiceNote, WireId, duration, today,
 };
 use crate::palette::px;
 use crate::palette::*;
@@ -41,6 +43,7 @@ use gpui_empty_states::{EmptyState, EmptyStateAction, EmptyStateSize, Illustrati
 use crate::ui::app::{NewChat, Search};
 use crate::ui::attach::{AttachChoice, AttachEvent, AttachMenu};
 use crate::ui::emoji::{EMOJI_FONT, EmojiPicker, PickerEvent};
+use crate::ui::sticker_picker::{StickerEvent, StickerPicker};
 use crate::ui::link_preview::{LinkPreviewBar, LinkPreviewRemoved};
 use crate::ui::parts::{avatar, empty_colors, icon, icon_button, pressable, text_button, tick};
 use crate::ui::player::VideoPlayer;
@@ -83,7 +86,18 @@ type OpenRecorder = (Entity<Recorder>, Subscription);
 
 pub struct ForwardMessage(pub MessageId);
 
+pub struct OpenMessageInfo(pub MessageId);
+
 pub struct OpenCard(pub AttachChoice);
+
+pub struct OpenInfo;
+
+pub const REPORT_NOTE: &str = "WhatsApp gets this person's phone number, and which message they sent you last and when. It does not get the text. They are not told about the report.";
+
+pub struct MessageContact {
+    pub jid: String,
+    pub name: String,
+}
 
 struct Completion {
     range: Range<usize>,
@@ -128,6 +142,7 @@ enum Menu {
     More,
     Emoji,
     Attach,
+    Stickers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,6 +205,7 @@ pub struct Conversation {
     menu: Option<Menu>,
     menu_closed: Option<(Menu, Instant)>,
     picker: Option<(Entity<EmojiPicker>, Subscription)>,
+    sticker_picker: Option<(Entity<StickerPicker>, Subscription)>,
     reacting: Option<MessageId>,
     hovered: Option<MessageId>,
     revealed: HashSet<MessageId>,
@@ -213,7 +229,7 @@ pub struct Conversation {
     react_menu: Option<MessageId>,
     lightbox: Option<MessageId>,
     video: Option<(MessageId, Entity<VideoPlayer>)>,
-    saved: Option<MessageId>,
+    saved: Option<(MessageId, SharedString)>,
     compose: Option<Compose>,
     confirm_delete: Option<MessageId>,
     copied: Option<MessageId>,
@@ -226,6 +242,7 @@ pub struct Conversation {
     pin_focus: FocusHandle,
     chat_menu: ChatMenu,
     attach_menu: Entity<AttachMenu>,
+    naming: Option<(Entity<InputState>, Subscription)>,
 }
 
 enum Compose {
@@ -242,6 +259,12 @@ enum Compose {
 impl EventEmitter<ForwardMessage> for Conversation {}
 
 impl EventEmitter<OpenCard> for Conversation {}
+
+impl EventEmitter<OpenInfo> for Conversation {}
+
+impl EventEmitter<OpenMessageInfo> for Conversation {}
+
+impl EventEmitter<MessageContact> for Conversation {}
 
 impl Conversation {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -282,6 +305,7 @@ impl Conversation {
                 match event {
                     InputEvent::Change => {
                         this.on_edit(window, cx);
+                        this.keep_draft(cx);
                         this.on_typing(cx);
                         this.follow_link(cx);
                         this.redraw_composer(cx);
@@ -343,6 +367,7 @@ impl Conversation {
             menu: None,
             menu_closed: None,
             picker: None,
+            sticker_picker: None,
             reacting: None,
             hovered: None,
             focused_message: None,
@@ -379,6 +404,7 @@ impl Conversation {
             pin_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             chat_menu: ChatMenu::new(cx),
             attach_menu,
+            naming: None,
         };
         let weak = cx.entity().downgrade();
         conversation.list.set_scroll_handler(move |event, _, cx| {
@@ -398,7 +424,23 @@ impl Conversation {
             }
         });
         conversation.rebuild(cx);
+        let draft = conversation
+            .chat_id
+            .as_ref()
+            .and_then(|id| conversation.store.read(cx).draft(id).cloned());
+        if let Some(draft) = draft {
+            conversation.set_draft(Draft::typed(&draft), window, cx);
+        }
         conversation
+    }
+
+    fn keep_draft(&self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat_id.clone().filter(|_| !self.is_editing()) else {
+            return;
+        };
+        let text = self.composer.read(cx).value();
+        self.store
+            .update(cx, |store, _| store.keep_draft(&chat, text));
     }
 
     fn redraw_composer(&self, cx: &mut Context<Self>) {
@@ -417,7 +459,11 @@ impl Conversation {
     }
 
     pub fn open(&mut self, id: ChatId, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.composer.read(cx).value();
+        // While editing, the field holds the old message and not the draft of this chat.
+        let draft = match self.chat_id.as_ref().filter(|_| self.is_editing()) {
+            Some(chat) => self.store.read(cx).draft(chat).cloned().unwrap_or_default(),
+            None => self.composer.read(cx).value(),
+        };
         self.store
             .update(cx, |store, cx| store.open(id.clone(), draft, cx));
         if self.chat_id.as_ref() != Some(&id) {
@@ -429,10 +475,10 @@ impl Conversation {
 
     fn switch_to(&mut self, id: Option<ChatId>, window: &mut Window, cx: &mut Context<Self>) {
         let previous = std::mem::replace(&mut self.chat_id, id.clone());
-        let next = match &id {
-            Some(id) => self.store.update(cx, |store, _| store.take_draft(id)),
-            None => SharedString::default(),
-        };
+        let next = id
+            .as_ref()
+            .and_then(|id| self.store.read(cx).draft(id).cloned())
+            .unwrap_or_default();
         let placeholder = placeholder_for(&self.store, cx);
         if let Some(previous) = &previous {
             self.kept_drafts.insert(previous.clone(), std::mem::take(&mut self.draft));
@@ -447,6 +493,7 @@ impl Conversation {
             .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
         self.close_find(window, cx);
         self.compose = None;
+        self.naming = None;
         self.follow_link(cx);
         self.confirm_delete = None;
         self.pin_menu = None;
@@ -460,10 +507,26 @@ impl Conversation {
         self.stop_playback(cx);
         self.menu = None;
         self.picker = None;
+        self.sticker_picker = None;
         self.rows.clear();
         self.rebuild(cx);
         self.thread_revision = self.store.read(cx).thread_revision();
         self.list.scroll_to_end();
+    }
+
+    /**
+     * @name cancel_delete
+     * @description Takes back the question whether to delete a message. Returns whether it was asked.
+     *
+     * @example
+     * if conversation.cancel_delete(cx) { return; }
+     */
+    pub fn cancel_delete(&mut self, cx: &mut Context<Self>) -> bool {
+        let asked = self.confirm_delete.take().is_some();
+        if asked {
+            cx.notify();
+        }
+        asked
     }
 
     pub fn close_menu(&mut self, cx: &mut Context<Self>) -> bool {
@@ -471,6 +534,7 @@ impl Conversation {
             return false;
         };
         self.picker = None;
+        self.sticker_picker = None;
         self.reacting = None;
         self.menu_closed = Some((menu, Instant::now()));
         cx.notify();
@@ -509,7 +573,8 @@ impl Conversation {
         }
         match &self.chat_id {
             Some(id) => self.recorder = self.kept_recorders.remove(id),
-            None => self.kept_recorders.clear(),
+            None if !self.store.read(cx).linked() => self.kept_recorders.clear(),
+            None => {}
         }
     }
 
@@ -944,6 +1009,8 @@ impl Conversation {
                 if next.sender != first.sender
                     || next.sent_at.date() != date
                     || (next.sent_at.hour(), next.sent_at.minute()) != minute
+                    || matches!(next.media, Media::Notice(_))
+                        != matches!(first.media, Media::Notice(_))
                 {
                     break;
                 }
@@ -1051,8 +1118,47 @@ impl Conversation {
             return;
         }
         self.picker = None;
+        self.sticker_picker = None;
         self.menu = Some(menu);
         cx.notify();
+    }
+
+    pub fn toggle_stickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_id.is_none() || self.recorder.is_some() {
+            return;
+        }
+        self.toggle_menu(Menu::Stickers, cx);
+        if self.menu != Some(Menu::Stickers) {
+            self.focus_composer(window, cx);
+            return;
+        }
+        let store = self.store.clone();
+        let picker = cx.new(|cx| StickerPicker::new(store, window, cx));
+        let events = cx.subscribe_in(&picker, window, |this, picker, event: &StickerEvent, window, cx| match event {
+            StickerEvent::Picked(path) => {
+                let path = path.clone();
+                let reply = match &this.compose {
+                    Some(Compose::Reply { id, .. }) => Some(*id),
+                    _ => None,
+                };
+                if reply.is_some() {
+                    this.compose = None;
+                }
+                this.store.update(cx, |store, cx| store.send_sticker(path, reply, cx));
+                this.show_newest(cx);
+                this.close_menu(cx);
+                this.focus_composer(window, cx);
+            }
+            StickerEvent::Closed => {
+                // A click into another field closes the picker too, and the cursor belongs there then.
+                let focused = picker.read(cx).is_focused(window, cx);
+                this.close_menu(cx);
+                if focused {
+                    this.focus_composer(window, cx);
+                }
+            }
+        });
+        self.sticker_picker = Some((picker, events));
     }
 
     pub fn toggle_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1307,6 +1413,7 @@ impl Conversation {
 
     fn finish_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_draft(Draft::default(), window, cx);
+        self.keep_draft(cx);
         self.list.scroll_to_end();
         self.focus_composer(window, cx);
         cx.notify();
@@ -1527,6 +1634,15 @@ impl Conversation {
         let Some(first) = messages.first() else {
             return div().into_any_element();
         };
+        if matches!(first.media, Media::Notice(_)) {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .children(messages.iter().map(notice_line))
+                .into_any_element();
+        }
         let out = first.sender.is_me();
         let with_avatar = group && !out;
         let label = first.sender.label();
@@ -1669,7 +1785,7 @@ impl Conversation {
                 None => card.into_any_element(),
             });
         }
-        if !matches!(message.media, Media::None) && !hidden {
+        if !matches!(message.media, Media::None | Media::Unsupported) && !hidden {
             body = body.child(self.render_media(&message, nest, window, cx));
         }
         let Formatted { text: shown, marks } = if hidden {
@@ -1750,6 +1866,9 @@ impl Conversation {
             } else {
                 self.render_links(id, links.clone(), urls, chosen, styled, cx).into_any_element()
             })
+        } else if matches!(message.media, Media::Unsupported) {
+            let line = message.media.summary().unwrap_or_default();
+            Some(div().text_color(themed_rgb(tertiary())).child(line).into_any_element())
         } else {
             None
         };
@@ -1965,7 +2084,13 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = message.id;
-        let ActionSet { sent, mine, copyable, forwardable, editable } = set;
+        let ActionSet { sent, mine, copyable, forwardable, editable, sticker } = set;
+        let favorite = sticker
+            && message
+                .attachment
+                .as_ref()
+                .and_then(|attachment| attachment.path.as_ref())
+                .is_some_and(|path| self.store.read(cx).is_favorite_sticker(path));
         let copied = self.copied == Some(id);
         let confirming = self.confirm_delete == Some(id);
         let starred = message.starred;
@@ -1977,6 +2102,10 @@ impl Conversation {
                 "copy" if copied => "Copied",
                 "copy" => "Copy text",
                 "forward" => "Forward",
+                "info" => "Message info",
+                "resend" => "Send this sticker again",
+                "keep" if favorite => "Remove from favourite stickers",
+                "keep" => "Add to favourite stickers",
                 "edit" => "Edit message",
                 "star" if starred => "Remove star",
                 "star" => "Star message",
@@ -2022,6 +2151,22 @@ impl Conversation {
                     cx.emit(ForwardMessage(id));
                 })))
             })
+            .when(sticker, |el| {
+                el.child(button("resend", "send").on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |store, cx| store.resend_sticker(id, cx));
+                    this.show_newest(cx);
+                })))
+                .child(button("keep", if favorite { "heart-filled" } else { "heart" }).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| store.toggle_message_sticker(id, cx))
+                    },
+                )))
+            })
+            .when(mine, |el| {
+                el.child(button("info", "info").on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(OpenMessageInfo(id));
+                })))
+            })
             .when(sent, |el| {
                 el.child(button("star", if starred { "star-filled" } else { "star" }).on_click(cx.listener(
                     move |this, _, _, cx| this.store.update(cx, |store, cx| store.toggle_star(id, cx)),
@@ -2035,32 +2180,32 @@ impl Conversation {
                     this.start_edit(id, window, cx)
                 })))
             })
-            .when(mine, |el| {
-                el.child(if confirming {
-                    pressable(
-                        div().id(SharedString::from(format!("confirm-delete-{id}"))),
-                        Role::Button,
-                        "Delete for everyone",
-                    )
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(px(7.))
-                        .flex()
-                        .items_center()
-                        .bg(themed_rgb(FOCUS))
-                        .text_size(text_px(12.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(themed_rgb(MENU_HOVER)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+            .when(sent, |el| {
+                if !confirming {
+                    return el.child(button("delete", "trash").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.confirm_delete = Some(id);
+                            cx.notify();
+                        },
+                    )));
+                }
+                el.child(
+                    confirm_button(format!("delete-for-me-{id}"), "Delete for me").on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.confirm_delete = None;
-                            this.store.update(cx, |store, cx| store.delete(id, cx));
-                        }))
-                        .child("Delete for everyone")
-                } else {
-                    button("delete", "trash").on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_delete = Some(id);
-                        cx.notify();
-                    }))
+                            this.store
+                                .update(cx, |store, cx| store.delete_for_me(id, cx));
+                        }),
+                    ),
+                )
+                .when(mine, |el| {
+                    el.child(
+                        confirm_button(format!("confirm-delete-{id}"), "Delete for everyone")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_delete = None;
+                                this.store.update(cx, |store, cx| store.delete(id, cx));
+                            })),
+                    )
                 })
             })
     }
@@ -2146,6 +2291,7 @@ impl Conversation {
         };
         if matches!(mode, Compose::Edit { .. }) {
             self.set_draft(Draft::default(), window, cx);
+            self.keep_draft(cx);
         }
         cx.notify();
         true
@@ -2341,8 +2487,8 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let saved = cx.background_executor().spawn(async move { copy_to_downloads(&path) }).await;
             this.update(cx, |this, cx| {
-                if saved.is_ok() {
-                    this.saved = shown;
+                if let Ok(destination) = saved {
+                    this.saved = shown.map(|id| (id, format!("Saved to {}", destination.display()).into()));
                     cx.notify();
                 } else {
                     this.store.update(cx, |store, cx| {
@@ -2447,6 +2593,8 @@ impl Conversation {
         };
         let open_path_target = path.clone();
         let save_path = path.clone();
+        let saved = self.saved.as_ref().filter(|(owner, _)| *owner == id).map(|(_, text)| text.clone());
+        let saved_label = if saved.is_some() { "Saved to Downloads" } else { "Save" };
         let element = div()
             .id("lightbox")
             .occlude()
@@ -2500,17 +2648,12 @@ impl Conversation {
                         )
                     })
                     .when_some(save_path, |el, target| {
-                        let saved = self.saved == Some(id);
-                        el.child(
-                            bar_button(
-                                "lightbox-save",
-                                if saved { "Saved to Downloads".into() } else { "Save".into() },
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        el.child(bar_button("lightbox-save", saved_label.into()).on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.save_to_downloads(target.clone(), cx);
-                            })),
-                        )
+                            },
+                        )))
                     })
                     .child(
                         bar_button("lightbox-close", "Close".into()).on_click(cx.listener(|this, _, window, cx| {
@@ -2573,6 +2716,20 @@ impl Conversation {
                                 this.step_lightbox(1, window, cx);
                             },
                         )))
+                    })
+                    .when_some(saved, |el, saved| {
+                        el.child(
+                            div().absolute().top_0().left_0().right_0().px(px(16.)).flex().justify_center().child(
+                                div()
+                                    .max_w_full()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(rgba(0x000000cc))
+                                    .text_size(text_px(12.5))
+                                    .child(saved),
+                            ),
+                        )
                     }),
             )
             .when(!message.text.is_empty(), |el| {
@@ -2672,7 +2829,7 @@ impl Conversation {
             Transfer::Idle => SharedString::default(),
         };
         match &message.media {
-            Media::None => div().into_any_element(),
+            Media::None | Media::Unsupported | Media::Notice(_) => div().into_any_element(),
             Media::Photo | Media::Sticker | Media::Video { .. } => {
                 let sticker = matches!(message.media, Media::Sticker);
                 let video = match message.media {
@@ -2781,47 +2938,127 @@ impl Conversation {
                     .into_any_element()
             }
             Media::Location { lat, lng } => {
-                let url: SharedString =
-                    format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=16/{lat}/{lng}").into();
-                pressable(
-                    div().id(SharedString::from(format!("place-{id}"))),
-                    Role::Link,
-                    "Open location on the map",
-                )
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |store, cx| store.open_outside(url.clone(), cx));
-                    }))
-                    .child(media_card(
-                        "place",
-                        "Location".into(),
-                        format!("{lat:.5}, {lng:.5}").into(),
-                        nest,
-                    ))
-                    .into_any_element()
+                let meta = format!("{lat:.5}, {lng:.5}").into();
+                self.place_card(id, (*lat, *lng), "Location", meta, nest, cx)
+            }
+            Media::LiveLocation(live) => {
+                let meta = live.status(message.sent_at, crate::model::now()).into();
+                self.place_card(id, (live.lat, live.lng), "Live location", meta, nest, cx)
             }
             Media::Contact { name, number } => {
-                let copy = number.clone();
-                let meta: SharedString = if number.is_empty() {
-                    "Contact card".into()
-                } else {
-                    format!("{number} · click to copy").into()
+                let person = SharedContact {
+                    name: name.clone(),
+                    number: number.clone(),
                 };
-                div()
-                    .id(SharedString::from(format!("contact-{id}")))
-                    .when(!number.is_empty(), |el| {
-                        pressable(el, Role::Button, format!("Copy the number of {name}")).cursor_pointer().on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                        })
-                    })
-                    .child(media_card("dot", name.clone(), meta, nest))
-                    .into_any_element()
+                self.contact_card(id, 0, &person, nest, cx)
             }
+            Media::Contacts(people) => div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(people.iter().enumerate().map(|(ix, person)| self.contact_card(id, ix, person, nest, cx)))
+                .into_any_element(),
             Media::Poll(poll) => self.render_poll(id, poll, nest, cx).into_any_element(),
             Media::ViewOnce(label) => {
                 media_card("photo", label.clone(), "Open it on your phone to see it".into(), nest).into_any_element()
             }
         }
+    }
+
+    fn place_card(
+        &self,
+        id: MessageId,
+        (lat, lng): (f64, f64),
+        title: &'static str,
+        meta: SharedString,
+        nest: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let url: SharedString = format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=16/{lat}/{lng}").into();
+        pressable(
+            div().id(SharedString::from(format!("place-{id}"))),
+            Role::Link,
+            format!("Open {} on the map", title.to_lowercase()),
+        )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.store.update(cx, |store, cx| store.open_outside(url.clone(), cx));
+            }))
+            .child(media_card("place", title.into(), meta, nest))
+            .into_any_element()
+    }
+
+    fn contact_card(
+        &self,
+        id: MessageId,
+        ix: usize,
+        person: &SharedContact,
+        nest: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let SharedContact { name, number } = person.clone();
+        let meta: SharedString = if number.is_empty() {
+            "Contact card".into()
+        } else {
+            format!("{number} · click to copy").into()
+        };
+        let jid = contact_jid(&number);
+        let saved = jid.as_deref().is_some_and(|jid| self.store.read(cx).is_saved_contact(jid));
+        let copy = number.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .bg(themed_rgb(nest))
+            .child(
+                div()
+                    .id(SharedString::from(format!("contact-{id}-{ix}")))
+                    .flex_1()
+                    .when(!number.is_empty(), |el| {
+                        pressable(el, Role::Button, format!("Copy the number of {name}"))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                            })
+                    })
+                    .child(media_card("dot", name.clone(), meta, nest)),
+            )
+            .when_some(jid, |el, jid| {
+                let chat = jid.clone();
+                let shown = name.clone();
+                let action = if saved {
+                    div()
+                        .flex()
+                        .justify_center()
+                        .text_size(text_px(12.5))
+                        .text_color(themed_rgb(tertiary()))
+                        .child("Saved")
+                        .into_any_element()
+                } else {
+                    let shown = name.clone();
+                    text_button(SharedString::from(format!("contact-save-{id}-{ix}")), "Save", false)
+                        .aria_label(format!("Save {name} to your contacts"))
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |store, cx| store.save_contact(jid.clone(), shown.to_string(), cx));
+                        }))
+                        .into_any_element()
+                };
+                el.child(
+                    text_button(SharedString::from(format!("contact-message-{id}-{ix}")), "Message", false)
+                        .aria_label(format!("Message {name}"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(MessageContact {
+                                jid: chat.clone(),
+                                name: shown.to_string(),
+                            });
+                        })),
+                )
+                .child(div().min_w(px(60.)).mr(px(8.)).flex().justify_center().child(action))
+            })
+            .into_any_element()
     }
 
     fn render_poll(&self, id: MessageId, poll: &PollInfo, nest: u32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3090,9 +3327,17 @@ impl Conversation {
                     .gap(px(12.))
                     .when_some(header_avatar, |el, picture| el.child(picture))
                     .child(
-                        div()
+                        pressable(div().id("chat-info"), Role::Button, format!("Open info about {title}"))
+                            .aria_description(status.clone())
                             .flex_1()
                             .min_w(px(0.))
+                            .mx(px(-8.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(themed_rgb(HOVER)))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenInfo)))
                             .child(
                                 div()
                                     .truncate()
@@ -3160,6 +3405,7 @@ impl Conversation {
         let mute = self.mute_item(cx);
         let timer = self.timer_item(cx);
         let person = self.person_items(cx);
+        let removal = self.removal_items(cx);
         self.show_panel(
             self.chat_menu_panel(window, cx)
                 .child(
@@ -3185,7 +3431,8 @@ impl Conversation {
                         })),
                 )
                 .child(timer)
-                .children(person),
+                .children(person)
+                .children(removal),
         )
     }
 
@@ -3308,6 +3555,11 @@ impl Conversation {
                         .rounded(px(10.))
                         .bg(themed_rgb(BAND))
                         .children(self.picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(1)))
+                        .children(
+                            self.sticker_picker
+                                .as_ref()
+                                .map(|(picker, _)| deferred(picker.clone()).with_priority(1)),
+                        )
                         .children(self.completion.as_ref().map(|completion| name_list(completion, cx)))
                         .when(self.menu == Some(Menu::Attach), |el| {
                             el.child(deferred(self.attach_menu.clone()).with_priority(1))
@@ -3325,6 +3577,12 @@ impl Conversation {
                                     icon_button("emoji", "emoji", 19., self.menu == Some(Menu::Emoji) && self.reacting.is_none())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_emoji(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    icon_button("stickers", "sticker", 19., self.menu == Some(Menu::Stickers))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_stickers(window, cx)
                                         })),
                                 )
                                 .child(send_button),
@@ -3411,6 +3669,7 @@ impl Render for Conversation {
                             }))
                             .child(self.render_header(window, cx))
                             .when(self.find_open, |el| el.child(self.render_find(cx)))
+                            .children(self.render_save_contact(cx))
                             .children(self.render_pin(cx))
                             .child(if empty_thread {
                                 div().flex_1().min_h(px(0.)).child(self.render_empty_thread(cx)).into_any_element()
@@ -3443,6 +3702,22 @@ fn column() -> Div {
     div().w_full().max_w(px(COLUMN)).mx_auto().px(px(24.))
 }
 
+fn notice_line(message: &Message) -> Stateful<Div> {
+    let line = message.media.summary().unwrap_or_default();
+    div()
+        .id(SharedString::from(format!("message-{}", message.id)))
+        .role(Role::ListItem)
+        .aria_label(line.clone())
+        .max_w(px(BUBBLE_MAX))
+        .px(px(10.))
+        .py(px(3.))
+        .text_center()
+        .text_size(text_px(11.5))
+        .line_height(text_px(17.))
+        .text_color(themed_rgb(tertiary()))
+        .child(line)
+}
+
 fn day_separator(date: NaiveDate) -> impl IntoElement {
     let label = match (today() - date).num_days() {
         0 => "Today".to_string(),
@@ -3470,6 +3745,7 @@ struct ActionSet {
     copyable: bool,
     forwardable: bool,
     editable: bool,
+    sticker: bool,
 }
 
 impl ActionSet {
@@ -3481,6 +3757,7 @@ impl ActionSet {
             mine,
             copyable: !message.text.is_empty(),
             forwardable: message.can_forward(),
+            sticker: sent && !message.revoked && matches!(message.media, Media::Sticker),
             editable: mine
                 && message.media.icon().is_none()
                 && !message.text.is_empty()
@@ -3489,9 +3766,10 @@ impl ActionSet {
     }
 
     fn width(self) -> f32 {
-        let count = [self.sent, self.sent, self.copyable, self.forwardable, self.editable, self.mine]
+        let count = [self.sent, self.sent, self.copyable, self.forwardable, self.mine, self.editable, self.sent]
             .into_iter()
             .chain([self.sent; 2])
+            .chain([self.sticker; 2])
             .filter(|shown| *shown)
             .count() as f32;
         count * ACTION_SIZE + (count - 1.).max(0.) * ACTION_GAP
@@ -3585,23 +3863,17 @@ fn play(bytes: Arc<[u8]>, from: f32, speed: f32) -> Result<Child, String> {
     Ok(child)
 }
 
-fn copy_to_downloads(path: &str) -> std::io::Result<()> {
+fn copy_to_downloads(path: &str) -> std::io::Result<PathBuf> {
     let source = Path::new(path);
     let dir = crate::folders::downloads_folder();
     std::fs::create_dir_all(&dir)?;
-    let destination = dir.join(source.file_name().unwrap_or_default());
     let key = crate::security::data_key()?;
     let bytes = crate::security::read_media_file(source, &key)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(destination)?;
-    file.write_all(&bytes)?;
-    file.sync_all()
+    let (mut file, destination) = crate::files::create_unused(&dir, source.file_name().unwrap_or_default())?;
+    file.write_all(&bytes).and_then(|()| file.sync_all()).inspect_err(|_| {
+        std::fs::remove_file(&destination).ok();
+    })?;
+    Ok(destination)
 }
 
 fn save_recording(samples: &[i16]) -> Result<PathBuf, String> {
@@ -3611,6 +3883,20 @@ fn save_recording(samples: &[i16]) -> Result<PathBuf, String> {
     let path = crate::wa::media_dir().join(format!("voice-{}.ogg", chrono::Local::now().timestamp_millis()));
     crate::security::write_media_file(&path, &file, &key).map_err(problem)?;
     Ok(path)
+}
+
+fn confirm_button(id: String, label: &'static str) -> Stateful<Div> {
+    pressable(div().id(SharedString::from(id)), Role::Button, label)
+        .h(px(26.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .flex()
+        .items_center()
+        .bg(themed_rgb(FOCUS))
+        .text_size(text_px(12.))
+        .cursor_pointer()
+        .hover(|style| style.bg(themed_rgb(MENU_HOVER)))
+        .child(label)
 }
 
 fn menu_panel(cx: &mut Context<Conversation>) -> Stateful<Div> {

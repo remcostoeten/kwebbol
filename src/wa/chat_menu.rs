@@ -4,7 +4,7 @@ use async_channel::Sender as ChannelSender;
 use whatsapp_rust::prelude::{Client, Jid};
 use whatsapp_rust::{BlockingError, SpamFlow, SpamReportRequest};
 
-use super::{Inbound, Shared, normalize, report, store_locally};
+use super::{Inbound, Shared, normalize, report};
 use crate::db;
 
 pub enum MenuRequest {
@@ -33,8 +33,9 @@ pub(super) async fn run(
         MenuRequest::SetTimer { chat, seconds } => {
             match set_timer(client, &chat, seconds).await {
                 Ok(()) => {
-                    if let Err(error) =
-                        store_locally(state, |db| db::set_chat_timer(db, &chat, seconds))
+                    let at = chat.clone();
+                    if let Err(error) = state
+                        .with(|state| state.change(move |db| db::set_chat_timer(db, &at, seconds)))
                     {
                         report(
                             inbound,
@@ -53,10 +54,7 @@ pub(super) async fn run(
                     .await
                 }
             }
-            let seconds = state
-                .lock()
-                .map(|state| db::chat_timer(&state.db, &chat))
-                .unwrap_or(0);
+            let seconds = state.with(|state| db::chat_timer(&state.db, &chat));
             answer(inbound, MenuAnswer::Timer { chat, seconds }).await;
         }
         MenuRequest::CheckTimer { chat } => {
@@ -124,7 +122,7 @@ async fn answer(inbound: &ChannelSender<Inbound>, answer: MenuAnswer) {
     inbound.send(Inbound::ChatMenu(answer)).await.ok();
 }
 
-fn target(client: &Client, chat: &str) -> Result<Jid, String> {
+pub(super) fn target(client: &Client, chat: &str) -> Result<Jid, String> {
     if !client.is_logged_in() {
         return Err("Kwebbol is not connected to WhatsApp, try again in a moment".to_string());
     }
@@ -149,19 +147,19 @@ async fn timer_locked(client: &Arc<Client>, state: &Shared, chat: &str) -> Optio
         .await
         .map_err(|error| eprintln!("could not load the group settings: {error}"))
         .ok()?;
-    let state = state.lock().ok()?;
-    let admin = meta
-        .participants
-        .iter()
-        .filter(|person| person.is_admin())
-        .any(|person| {
-            let address = person
-                .phone_number
-                .as_ref()
-                .map(|phone| phone.to_non_ad().to_string())
-                .unwrap_or_else(|| normalize(&state.aliases, &person.jid));
-            address == state.me
-        });
+    let admin = state.with(|state| {
+        meta.participants
+            .iter()
+            .filter(|person| person.is_admin())
+            .any(|person| {
+                let address = person
+                    .phone_number
+                    .as_ref()
+                    .map(|phone| phone.to_non_ad().to_string())
+                    .unwrap_or_else(|| normalize(&state.aliases, &person.jid));
+                address == state.me
+            })
+    });
     Some(meta.is_locked && !admin)
 }
 
@@ -179,12 +177,13 @@ async fn blocked_people(client: &Arc<Client>, state: &Shared) -> Option<Vec<Stri
             people.push(Jid::lid(&*known.lid).to_string());
         }
     }
-    let state = state.lock().ok()?;
-    people.extend(
-        entries
-            .iter()
-            .map(|entry| normalize(&state.aliases, &entry.jid)),
-    );
+    state.with(|state| {
+        people.extend(
+            entries
+                .iter()
+                .map(|entry| normalize(&state.aliases, &entry.jid)),
+        );
+    });
     Some(people)
 }
 
@@ -208,9 +207,7 @@ async fn set_blocked(client: &Arc<Client>, chat: &str, blocked: bool) -> Result<
 async fn send_report(client: &Arc<Client>, state: &Shared, chat: &str) -> Result<(), String> {
     let from = target(client, chat)?;
     let (message_id, sent_at) = state
-        .lock()
-        .ok()
-        .and_then(|state| db::last_received(&state.db, chat))
+        .with(|state| db::last_received(&state.db, chat))
         .ok_or("there is no message from this person on this computer")?;
     let request = SpamReportRequest {
         message_id,
