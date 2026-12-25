@@ -93,7 +93,7 @@ A link you type gets a preview with the title, description and picture of its pa
 
 To add an emoji, type a smiley such as `:-)`, type `:` and part of its name, or press `Ctrl+E` to search all of them. `Tab` or `Enter` inserts the selected name. Smileys can be left as text under **Convert smileys** in Settings.
 
-Choose the name at the top of a group to see its picture, description, members and admins. There you can copy the invite link when you are allowed to, and leave the group.
+Choose the name at the top of a group to see its picture, description, members and admins. There you can copy the invite link when you are allowed to, and leave the group. Selecting a group invite link in a message shows the group name and how many members it has, with a button to join.
 
 The menu at the top right of a chat mutes it for 8 hours, a week or always, and changes the timer of disappearing messages. In some groups only admins can change that timer. In a private chat you can also block or report the person there. Kwebbol says what a report sends to WhatsApp before you confirm it. `Up` and `Down` move through the menu, and `Escape` goes back one step.
 

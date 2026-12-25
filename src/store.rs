@@ -14,6 +14,7 @@ pub use chat_menu::Report;
 use crate::db::{self, NameRank, StoredMessage, StoredSearch};
 use crate::call::CallUpdate;
 use crate::formatting::plain;
+use crate::links::invite_code;
 use crate::marked::Pin;
 use crate::mentions::wire_text;
 use crate::model::{
@@ -26,6 +27,7 @@ use crate::tray::{CallState, ConnectionState, MAX_UNREAD_ITEMS, NotificationSnoo
 use crate::wa::{self, Bridge, Command, Inbound, QuoteTarget};
 
 mod info;
+pub use info::InviteStep;
 mod marked;
 mod removal;
 
@@ -41,6 +43,7 @@ pub struct Notice {
 pub enum StoreEvent {
     Incoming(Vec<Notice>),
     Ringing(Notice),
+    Invite(String),
 }
 
 const RELOAD_AFTER: Duration = Duration::from_millis(400);
@@ -1509,12 +1512,16 @@ impl Store {
 
     /**
      * @name open_outside
-     * @description Opens a downloaded file or a URL in another app, without holding up the window.
+     * @description Opens a downloaded file or a URL in another app, without holding up the window. A link to join a group stays in Kwebbol.
      *
      * @example
      * store.open_outside("https://example.com".into(), cx);
      */
     pub fn open_outside(&self, target: SharedString, cx: &mut Context<Self>) {
+        if let Some(code) = invite_code(&target) {
+            cx.emit(StoreEvent::Invite(code.to_string()));
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let opened = cx.background_executor().spawn(async move { open_path(&target) }).await;
             if let Err(error) = opened {
@@ -1816,7 +1823,11 @@ impl Store {
                 tint: crate::model::tint_for(&jid),
                 name: label.into(),
                 group: jid.ends_with("@g.us"),
-                status: crate::model::phone_label(&jid).into(),
+                status: if jid.ends_with("@g.us") {
+                    "Group".into()
+                } else {
+                    crate::model::phone_label(&jid).into()
+                },
                 pinned: false,
                 muted: false,
                 unread: 0,

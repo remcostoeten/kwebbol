@@ -9,6 +9,7 @@ pub mod devices;
 pub mod emoji;
 pub mod forward;
 pub mod info;
+pub mod invite;
 pub mod location;
 pub mod message_search;
 pub mod page;

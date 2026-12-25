@@ -26,6 +26,7 @@ use crate::ui::contact::ContactSheet;
 use crate::ui::conversation::{Conversation, ForwardMessage, MessageContact, OpenCard, OpenInfo};
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
 use crate::ui::info::{InfoClosed, InfoPage};
+use crate::ui::invite::{GroupJoined, InviteSheet};
 use crate::ui::location::LocationSheet;
 use crate::ui::parts::{text_button, window_button};
 use crate::ui::phone_link::{PhoneLink, PhoneLinkClosed};
@@ -476,6 +477,10 @@ impl Messenger {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let StoreEvent::Invite(code) = event {
+            self.open_invite(code.clone(), window, cx);
+            return;
+        }
         let now = chrono::Local::now().timestamp();
         let settings = store.read(cx).settings().clone();
         if !settings.notifications_enabled(now) {
@@ -498,6 +503,7 @@ impl Messenger {
                 crate::tray::announce(announcement, self.actions.clone(), cx);
                 return;
             }
+            StoreEvent::Invite(_) => return,
         };
         let current = store.read(cx).current_id().cloned();
         for notice in notices {
@@ -764,6 +770,19 @@ impl Messenger {
                 Some((sheet.into(), closed))
             }
         };
+        cx.notify();
+    }
+
+    fn open_invite(&mut self, code: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        let store = self.store.clone();
+        let sheet = cx.new(|cx| InviteSheet::new(store, code, window, cx));
+        let closed = cx.subscribe_in(&sheet, window, Self::on_card_closed);
+        let joined = cx.subscribe_in(&sheet, window, |this, _, event: &GroupJoined, window, cx| {
+            this.close_card(window, cx);
+            this.start_chat(event.jid.clone(), event.name.clone(), window, cx);
+        });
+        self.card = Some((sheet.into(), Subscription::join(closed, joined)));
         cx.notify();
     }
 
