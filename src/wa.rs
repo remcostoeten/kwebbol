@@ -23,6 +23,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 mod marked;
 mod chat_menu;
+mod groups;
 mod removal;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
@@ -256,6 +257,7 @@ pub enum Inbound {
         chat: String,
         members: Vec<Member>,
     },
+    MembersChanged(String),
     Downloaded {
         chat: String,
         wire_id: String,
@@ -1917,6 +1919,7 @@ async fn handle(
             })
             .await;
         }
+        Event::GroupUpdate(update) => groups::changed(update, &client, &state, &inbound).await,
         Event::ArchiveUpdate(update) => {
             if let Ok(state) = state.lock() {
                 let chat = normalize(&state.aliases, &update.jid);

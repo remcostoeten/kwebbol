@@ -13,6 +13,7 @@ pub mod emoji;
 pub mod files;
 mod folders;
 pub mod formatting;
+pub mod group_events;
 pub mod images;
 pub mod links;
 pub mod marked;

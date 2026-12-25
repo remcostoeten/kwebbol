@@ -953,6 +953,8 @@ impl Conversation {
                 if next.sender != first.sender
                     || next.sent_at.date() != date
                     || (next.sent_at.hour(), next.sent_at.minute()) != minute
+                    || matches!(next.media, Media::Notice(_))
+                        != matches!(first.media, Media::Notice(_))
                 {
                     break;
                 }
@@ -1536,6 +1538,15 @@ impl Conversation {
         let Some(first) = messages.first() else {
             return div().into_any_element();
         };
+        if matches!(first.media, Media::Notice(_)) {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .children(messages.iter().map(notice_line))
+                .into_any_element();
+        }
         let out = first.sender.is_me();
         let with_avatar = group && !out;
         let label = first.sender.label();
@@ -2695,7 +2706,7 @@ impl Conversation {
             Transfer::Idle => SharedString::default(),
         };
         match &message.media {
-            Media::None | Media::Unsupported => div().into_any_element(),
+            Media::None | Media::Unsupported | Media::Notice(_) => div().into_any_element(),
             Media::Photo | Media::Sticker | Media::Video { .. } => {
                 let sticker = matches!(message.media, Media::Sticker);
                 let video = match message.media {
@@ -3535,6 +3546,22 @@ fn placeholder_for(store: &Entity<Store>, cx: &App) -> SharedString {
 
 fn column() -> Div {
     div().w_full().max_w(px(COLUMN)).mx_auto().px(px(24.))
+}
+
+fn notice_line(message: &Message) -> Stateful<Div> {
+    let line = message.media.summary().unwrap_or_default();
+    div()
+        .id(SharedString::from(format!("message-{}", message.id)))
+        .role(Role::ListItem)
+        .aria_label(line.clone())
+        .max_w(px(BUBBLE_MAX))
+        .px(px(10.))
+        .py(px(3.))
+        .text_center()
+        .text_size(text_px(11.5))
+        .line_height(text_px(17.))
+        .text_color(themed_rgb(tertiary()))
+        .child(line)
 }
 
 fn day_separator(date: NaiveDate) -> impl IntoElement {

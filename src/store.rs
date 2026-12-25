@@ -2053,7 +2053,7 @@ impl Store {
             .messages
             .iter()
             .rev()
-            .filter(|m| !m.sender.is_me())
+            .filter(|m| !m.sender.is_me() && !matches!(m.media, Media::Notice(_)))
             .take(count)
             .filter_map(|m| {
                 let wire = m.wire_id.as_ref()?.to_string();
@@ -2556,6 +2556,7 @@ impl Store {
             | Inbound::Trouble(_)
             | Inbound::Call(_)
             | Inbound::Members { .. }
+            | Inbound::MembersChanged(_)
             | Inbound::StatusPosted(_) => Touched::NEITHER,
             Inbound::Receipt { chat, .. }
             | Inbound::Typing { chat, .. }
@@ -2620,6 +2621,13 @@ impl Store {
             }
             Inbound::Members { chat, members } => {
                 self.members.insert(chat.into(), members);
+            }
+            Inbound::MembersChanged(chat) => {
+                if self.members.contains_key(chat.as_str())
+                    || self.current.as_deref() == Some(chat.as_str())
+                {
+                    self.bridge.send(Command::FetchMembers { chat });
+                }
             }
             Inbound::LoggedOut => {
                 self.members.clear();
@@ -2852,13 +2860,15 @@ impl Store {
             if duplicate {
                 continue;
             }
-            if !message.sender.is_me() {
+            let from_someone =
+                !message.sender.is_me() && !matches!(message.media, Media::Notice(_));
+            if from_someone {
                 if is_current {
                     read_now.push(stored.chat.clone());
                 }
                 chat.unread += 1;
             }
-            if !message.sender.is_me()
+            if from_someone
                 && !chat.muted
                 && crate::model::unix_seconds(message.sent_at) >= fresh_after
             {
