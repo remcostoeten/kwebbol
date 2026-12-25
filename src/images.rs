@@ -9,6 +9,7 @@ use gpui_kit::{App, EntityId, RenderImage, SharedString, Window};
 use image::{DynamicImage, Frame, ImageDecoder, ImageReader};
 
 const RETRY_AFTER: Duration = Duration::from_secs(15);
+const MAX_DECODED_BYTES: u64 = 160 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fit {
@@ -197,7 +198,7 @@ fn load(path: &Path, fit: Fit) -> Option<(Arc<RenderImage>, usize)> {
 
 /**
  * @name decode
- * @description Decodes a photo upright and scales it down until neither side is longer than the limit.
+ * @description Decodes a photo upright and scales it down until neither side is longer than the limit. A photo that would take more than 160 MiB to decode is refused.
  *
  * @example
  * let photo = decode(&std::fs::read("photo.jpg")?, 800);
@@ -208,6 +209,9 @@ pub fn decode(data: &[u8], longest_side: u32) -> Option<DynamicImage> {
         .ok()?
         .into_decoder()
         .ok()?;
+    if decoder.total_bytes() > MAX_DECODED_BYTES {
+        return None;
+    }
     let orientation = decoder.orientation().ok()?;
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
     if image.width().max(image.height()) > longest_side {

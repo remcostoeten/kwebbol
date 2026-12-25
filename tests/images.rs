@@ -27,3 +27,16 @@ fn small_photos_keep_their_size() {
 fn damaged_files_are_refused() {
     assert!(decode(b"not a photo", 800).is_none());
 }
+
+#[test]
+fn very_large_photos_are_refused_before_they_are_decoded() {
+    let mut data = photo(8, 8);
+    let frame = data
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xC0])
+        .expect("photo has a frame header");
+    let side = 12_000_u16.to_be_bytes();
+    data[frame + 5..frame + 7].copy_from_slice(&side);
+    data[frame + 7..frame + 9].copy_from_slice(&side);
+    assert!(decode(&data, 800).is_none());
+}
