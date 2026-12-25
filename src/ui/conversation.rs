@@ -85,6 +85,8 @@ type OpenRecorder = (Entity<Recorder>, Subscription);
 
 pub struct ForwardMessage(pub MessageId);
 
+pub struct OpenMessageInfo(pub MessageId);
+
 pub struct OpenCard(pub AttachChoice);
 
 pub struct OpenInfo;
@@ -256,6 +258,8 @@ impl EventEmitter<ForwardMessage> for Conversation {}
 impl EventEmitter<OpenCard> for Conversation {}
 
 impl EventEmitter<OpenInfo> for Conversation {}
+
+impl EventEmitter<OpenMessageInfo> for Conversation {}
 
 impl EventEmitter<MessageContact> for Conversation {}
 
@@ -2010,6 +2014,7 @@ impl Conversation {
                 "copy" if copied => "Copied",
                 "copy" => "Copy text",
                 "forward" => "Forward",
+                "info" => "Message info",
                 "edit" => "Edit message",
                 "star" if starred => "Remove star",
                 "star" => "Star message",
@@ -2053,6 +2058,11 @@ impl Conversation {
             .when(forwardable, |el| {
                 el.child(button("forward", "forward").on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(ForwardMessage(id));
+                })))
+            })
+            .when(mine, |el| {
+                el.child(button("info", "info").on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(OpenMessageInfo(id));
                 })))
             })
             .when(sent, |el| {
@@ -3629,7 +3639,7 @@ impl ActionSet {
     }
 
     fn width(self) -> f32 {
-        let count = [self.sent, self.sent, self.copyable, self.forwardable, self.editable, self.sent]
+        let count = [self.sent, self.sent, self.copyable, self.forwardable, self.mine, self.editable, self.sent]
             .into_iter()
             .chain([self.sent; 2])
             .filter(|shown| *shown)

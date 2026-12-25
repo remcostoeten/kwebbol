@@ -1,5 +1,22 @@
 use rusqlite::{Connection, params};
 
+use crate::model::{Delivery, phone_label};
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Recipient {
+    pub jid: String,
+    pub name: String,
+    pub delivered_at: i64,
+    pub read_at: i64,
+}
+
+#[derive(Default, PartialEq, Eq, Debug)]
+pub struct Sorted {
+    pub read: Vec<Recipient>,
+    pub delivered: Vec<Recipient>,
+    pub waiting: Vec<Recipient>,
+}
+
 /**
  * @name save_receipt
  * @description Stores when one person received and read one of your messages, in unix seconds where 0 is not yet. The first moment of each is kept.
@@ -98,4 +115,65 @@ pub fn follow_alias(db: &Connection, lid: &str, pn: &str) -> rusqlite::Result<()
     db.prepare_cached("DELETE FROM receipts WHERE person = ?1")?
         .execute([lid])?;
     Ok(())
+}
+
+/**
+ * @name recipients
+ * @description The people who should get one of your messages or sent a receipt for it, by name.
+ *
+ * @example
+ * let people = recipients(&db, "1203@g.us", "3EB0")?;
+ */
+pub fn recipients(db: &Connection, chat: &str, wire_id: &str) -> rusqlite::Result<Vec<Recipient>> {
+    let mut statement = db.prepare_cached(
+        "SELECT r.person, COALESCE(n.name, ''), r.delivered_at, r.read_at FROM receipts r
+         LEFT JOIN names n ON n.jid = r.person
+         WHERE r.chat = ?1 AND r.wire_id = ?2",
+    )?;
+    let rows = statement.query_map(params![chat, wire_id], |row| {
+        let jid: String = row.get(0)?;
+        let saved: String = row.get(1)?;
+        Ok(Recipient {
+            name: if saved.is_empty() {
+                phone_label(&jid)
+            } else {
+                saved
+            },
+            jid,
+            delivered_at: row.get(2)?,
+            read_at: row.get(3)?,
+        })
+    })?;
+    let mut people = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    people.sort_by_cached_key(|person| person.name.to_lowercase());
+    Ok(people)
+}
+
+/**
+ * @name sort_recipients
+ * @description Splits the people of a message into who read it, who received it and who has not, in step with its ticks. Gives nothing for a group message from before receipts were kept.
+ *
+ * @example
+ * let sorted = sort_recipients(people, Delivery::Delivered, true);
+ */
+pub fn sort_recipients(people: Vec<Recipient>, delivery: Delivery, group: bool) -> Option<Sorted> {
+    let timed = people
+        .iter()
+        .any(|person| person.delivered_at > 0 || person.read_at > 0);
+    if group && !timed && matches!(delivery, Delivery::Delivered | Delivery::Read) {
+        return None;
+    }
+    let mut sorted = Sorted::default();
+    for person in people {
+        if person.read_at > 0 || delivery == Delivery::Read {
+            sorted.read.push(person);
+        } else if person.delivered_at > 0 || (!group && delivery == Delivery::Delivered) {
+            sorted.delivered.push(person);
+        } else {
+            sorted.waiting.push(person);
+        }
+    }
+    sorted.read.sort_by_key(|person| person.read_at);
+    sorted.delivered.sort_by_key(|person| person.delivered_at);
+    Some(sorted)
 }

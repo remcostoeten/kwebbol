@@ -85,6 +85,8 @@ To call someone, open the chat and choose the phone button. Incoming calls appea
 
 To keep a message at hand, move to it with the mouse or `Tab` and choose the star. Stars are private and sync with your phone. Type `is:starred` after `Ctrl+K` to find them. The pin next to it pins the message for everyone in the chat, for 24 hours, 7 days or 30 days. The last pinned message stays above the chat. Choose it to jump there.
 
+Choose **Message info** on a message you sent to see who received and read it, and when. The times are kept for messages from this version on and for what your phone sends with its history.
+
 To send a voice note, choose the microphone next to the message field or press `Ctrl+Shift+R`. You can pause, listen back, continue, delete or send. `Escape` pauses the recording. A paused recording stays in its chat until you send it, delete it or quit Kwebbol.
 
 To send files, choose **File** under the plus next to the message field, press `Ctrl+O`, drop them on the chat or paste them. They wait above the message field until you send. Text you type goes along with the first file. H.264 MP4 videos and GIFs play in the chat of the other person, which needs `ffmpeg` and `ffprobe`. Other videos are sent as files.

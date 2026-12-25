@@ -52,7 +52,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "Delete and clear chats", "From the chat menu, or delete one message only for you. Changes on your phone show up here too."),
     feature(Coverage::Covered, "Files", "Choose, drop or paste them, and see them before you send. MP3, M4A and other audio is sent as audio."),
     feature(Coverage::Covered, "Photos", "Send and view them, with or without a caption."),
-    feature(Coverage::Covered, "Read receipts and typing", "Both ways, including online and last seen."),
+    feature(Coverage::Covered, "Read receipts and typing", "Both ways, including online and last seen. Message info shows who received and read your message."),
     feature(Coverage::Covered, "Pin, archive and mark as unread", "Synced with your phone."),
     feature(Coverage::Covered, "Chat with a new number", "You don't have to save the contact first, and you can save it from the chat."),
     feature(Coverage::Covered, "Contact info", "Choose the name of a chat for the number, about text, shared media and groups in common, and to mute, block or report."),

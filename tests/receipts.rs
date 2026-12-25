@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use kwebbol::model::Delivery;
+use kwebbol::receipts::Recipient;
 use kwebbol::{db, receipts};
 use rusqlite::{Connection, params};
 
@@ -112,4 +114,44 @@ fn receipts_leave_with_their_message_and_survive_an_upgrade() {
     receipts::save_receipt(db, GROUP, "sent", LOTTE, 10, 0).expect("receipt is stored");
     db::delete_message(db, GROUP, "sent").expect("message is deleted");
     assert_eq!(stored(db), 0);
+}
+
+#[test]
+fn the_people_of_a_message_are_named_and_split_by_how_far_it_got() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    db.execute(
+        "INSERT INTO names (jid, name, rank) VALUES (?1, 'Sam', 2)",
+        [SAM],
+    )
+    .expect("contact is stored");
+    receipts::save_audience(db, GROUP, "sent", &members()).expect("audience is stored");
+    receipts::save_receipt(db, GROUP, "sent", SAM, 10, 12).expect("receipt is stored");
+    let people = receipts::recipients(db, GROUP, "sent").expect("people load");
+    let names: Vec<&str> = people.iter().map(|person| person.name.as_str()).collect();
+    assert_eq!(names, ["+31612345678", "Sam"]);
+
+    let sorted =
+        receipts::sort_recipients(people, Delivery::Delivered, true).expect("receipts are known");
+    assert_eq!(sorted.read.len(), 1);
+    assert!(sorted.delivered.is_empty());
+    assert_eq!(sorted.waiting.len(), 1);
+}
+
+#[test]
+fn a_message_without_stored_receipts_follows_its_ticks() {
+    let person = Recipient {
+        jid: LOTTE.to_string(),
+        name: "Lotte".to_string(),
+        delivered_at: 0,
+        read_at: 0,
+    };
+    let group = receipts::sort_recipients(vec![person.clone()], Delivery::Read, true);
+    assert_eq!(group, None);
+    let read = receipts::sort_recipients(vec![person.clone()], Delivery::Read, false)
+        .expect("ticks say it");
+    assert_eq!(read.read, [person.clone()]);
+    let sent = receipts::sort_recipients(vec![person.clone()], Delivery::Sent, true)
+        .expect("nobody has it");
+    assert_eq!(sent.waiting, [person]);
 }
