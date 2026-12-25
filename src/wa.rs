@@ -26,7 +26,7 @@ mod chat_menu;
 pub use chat_menu::{MenuAnswer, MenuRequest};
 
 use crate::call::{CallUpdate, Calls};
-use crate::cards::{card_message, selectable};
+use crate::cards::{card_message, selectable, shared_contact};
 use crate::db::{self, ChatPatch, MediaKeys, NameRank, StoredMessage};
 use crate::marked::{PinChange, PinFor, note_pin, note_star, pins_in_history, read_pin, save_pin, set_star};
 use crate::mentions::{show_names, user_of, wire_text};
@@ -184,6 +184,10 @@ pub enum Command {
         pinned_for: Option<PinFor>,
     },
     ChatMenu(MenuRequest),
+    SaveContact {
+        jid: String,
+        name: String,
+    },
     SendCard {
         chat: String,
         media: Media,
@@ -781,6 +785,12 @@ async fn serve_commands(
                 inbound.send(Inbound::Thread(chat)).await.ok();
             }
             Command::ChatMenu(request) => chat_menu::run(request, &client, &state, &inbound).await,
+            Command::SaveContact { jid, name } => {
+                if let Err(error) = save_contact(&client, &state, &jid, &name).await {
+                    report(&inbound, format!("Could not save the contact: {error}")).await;
+                }
+                inbound.send(Inbound::Reload).await.ok();
+            }
             Command::SendCard { chat, media, local } => {
                 let sent_at = chrono::Local::now().timestamp();
                 let wire_id = send_card(&client, &state, &inbound, &chat, media, sent_at).await;
@@ -801,6 +811,17 @@ async fn report(inbound: &ChannelSender<Inbound>, message: String) {
 fn store_locally(state: &Shared, change: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> Result<(), String> {
     let state = state.lock().map_err(|_| "local storage is unavailable".to_string())?;
     change(&state.db).map_err(|error| error.to_string())
+}
+
+async fn save_contact(client: &Arc<Client>, state: &Shared, jid: &str, name: &str) -> Result<(), String> {
+    let id = jid.parse::<Jid>().map_err(|error| error.to_string())?;
+    let first = name.split_whitespace().next().map(str::to_string);
+    client
+        .chat_actions()
+        .save_contact(&id, Some(name.to_string()), first, true)
+        .await
+        .map_err(|error| error.to_string())?;
+    store_locally(state, |db| db::save_name(db, jid, name, NameRank::Contact))
 }
 
 async fn post_status(client: &Arc<Client>, text: &str, recipients: &[String]) -> Result<usize, String> {
@@ -2447,15 +2468,6 @@ enum Parsed {
     Pin { target: String, seconds: u32 },
 }
 
-fn vcard_number(vcard: &str) -> String {
-    vcard
-        .lines()
-        .find(|line| line.to_ascii_uppercase().starts_with("TEL"))
-        .and_then(|line| line.rsplit(':').next())
-        .map(|number| number.trim().to_string())
-        .unwrap_or_default()
-}
-
 pub(crate) fn size_label(bytes: Option<u64>) -> String {
     match bytes {
         Some(b) if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.),
@@ -2625,22 +2637,9 @@ fn parse(message: &wa::Message) -> Parsed {
         height = sticker.height.unwrap_or(0);
         Media::Sticker
     } else if let Some(contact) = base.contact_message.as_option() {
-        let name = contact.display_name.clone().unwrap_or_default();
-        Media::Contact {
-            number: vcard_number(contact.vcard.as_deref().unwrap_or_default()).into(),
-            name: name.into(),
-        }
-    } else if let Some(contacts) = base.contacts_array_message.as_option() {
-        let first = contacts.contacts.first();
-        let name = first.and_then(|c| c.display_name.clone()).unwrap_or_default();
-        let more = contacts.contacts.len().saturating_sub(1);
-        Media::Contact {
-            name: if more > 0 { format!("{name} and {more} more") } else { name }.into(),
-            number: first
-                .map(|c| vcard_number(c.vcard.as_deref().unwrap_or_default()))
-                .unwrap_or_default()
-                .into(),
-        }
+        Media::contacts(vec![shared_contact(contact)])
+    } else if let Some(list) = base.contacts_array_message.as_option().filter(|list| !list.contacts.is_empty()) {
+        Media::contacts(list.contacts.iter().map(shared_contact).collect())
     } else if let Some(created) = base
         .poll_creation_message
         .as_option()

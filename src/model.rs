@@ -142,6 +142,12 @@ pub struct VoiceNote {
     pub waveform: Arc<[u8]>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedContact {
+    pub name: SharedString,
+    pub number: SharedString,
+}
+
 #[derive(Clone, Debug)]
 pub enum Media {
     None,
@@ -161,6 +167,7 @@ pub enum Media {
         name: SharedString,
         number: SharedString,
     },
+    Contacts(Arc<[SharedContact]>),
     Poll(PollInfo),
     ViewOnce(SharedString),
     Unsupported,
@@ -370,6 +377,23 @@ impl Delivery {
 }
 
 impl Media {
+    /**
+     * @name contacts
+     * @description A contact card for one person, or a list for more.
+     *
+     * @example
+     * let media = Media::contacts(people);
+     */
+    pub fn contacts(mut people: Vec<SharedContact>) -> Media {
+        match people.pop() {
+            Some(SharedContact { name, number }) if people.is_empty() => Media::Contact { name, number },
+            last => {
+                people.extend(last);
+                Media::Contacts(people.into())
+            }
+        }
+    }
+
     pub fn summary(&self) -> Option<SharedString> {
         match self {
             Media::None => None,
@@ -380,6 +404,7 @@ impl Media {
             Media::File(file) => Some(file.name.clone()),
             Media::Location { .. } => Some("Location".into()),
             Media::Contact { name, .. } => Some(format!("Contact: {name}").into()),
+            Media::Contacts(people) => Some(format!("{} contacts", people.len()).into()),
             Media::Poll(poll) => Some(format!("Poll: {}", poll.question).into()),
             Media::ViewOnce(label) => Some(label.clone()),
             Media::Unsupported => Some("This message can be seen on your phone".into()),
@@ -391,7 +416,7 @@ impl Media {
             Media::None | Media::Unsupported => None,
             Media::Photo | Media::Video { .. } | Media::Sticker | Media::ViewOnce(_) => Some("photo"),
             Media::Voice(_) => Some("mic"),
-            Media::File(_) | Media::Contact { .. } | Media::Poll(_) => Some("doc"),
+            Media::File(_) | Media::Contact { .. } | Media::Contacts(_) | Media::Poll(_) => Some("doc"),
             Media::Location { .. } => Some("place"),
         }
     }

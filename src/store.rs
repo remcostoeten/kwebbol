@@ -11,7 +11,7 @@ mod chat_menu;
 
 pub use chat_menu::Report;
 
-use crate::db::{self, StoredMessage, StoredSearch};
+use crate::db::{self, NameRank, StoredMessage, StoredSearch};
 use crate::call::CallUpdate;
 use crate::formatting::plain;
 use crate::marked::Pin;
@@ -1625,6 +1625,32 @@ impl Store {
 
     pub fn logout(&mut self) {
         self.bridge.send(Command::Logout);
+    }
+
+    /**
+     * @name is_saved_contact
+     * @description Whether this person is in your contacts.
+     *
+     * @example
+     * let saved = store.is_saved_contact("31612345678@s.whatsapp.net");
+     */
+    pub fn is_saved_contact(&self, jid: &str) -> bool {
+        self.contacts.iter().any(|(known, _, rank)| known == jid && *rank == NameRank::Contact as i64)
+    }
+
+    /**
+     * @name save_contact
+     * @description Adds a person to your contacts, here and on your phone, and shows it at once.
+     *
+     * @example
+     * store.save_contact("31612345678@s.whatsapp.net".to_string(), "Lotte".to_string(), cx);
+     */
+    pub fn save_contact(&mut self, jid: String, name: String, cx: &mut Context<Self>) {
+        self.contacts.retain(|(known, _, _)| *known != jid);
+        self.contacts.push((jid.clone(), name.clone(), NameRank::Contact as i64));
+        self.contacts_revision = self.contacts_revision.wrapping_add(1);
+        self.bridge.send(Command::SaveContact { jid, name });
+        self.changed(cx);
     }
 
     pub fn start_chat(&mut self, jid: String, name: String, cx: &mut Context<Self>) -> ChatId {

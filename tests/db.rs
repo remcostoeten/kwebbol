@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveDate;
 use kwebbol::db;
-use kwebbol::model::{Delivery, Media, Message, Sender, VoiceNote, local_time, unix_seconds};
+use kwebbol::model::{Delivery, Media, Message, Sender, SharedContact, VoiceNote, local_time, unix_seconds};
 use kwebbol::search;
 use rusqlite::{Connection, params};
 
@@ -815,4 +815,45 @@ fn a_message_that_cannot_be_shown_is_stored_and_found_like_any_other() {
     let query = search::parse("from:lotte").expect("search parses");
     let today = NaiveDate::from_ymd_opt(2026, 3, 18).expect("valid date");
     assert_eq!(db::count_messages(connection, &query, today).expect("count succeeds"), 1);
+}
+
+#[test]
+fn a_shared_contact_list_keeps_every_contact_in_order() {
+    let mut database = TemporaryDatabase::new();
+    let people = [("Lotte", "+31612345678"), ("Sam", ""), ("Noor", "+31687654321")].map(|(name, number)| SharedContact {
+        name: name.into(),
+        number: number.into(),
+    });
+    let message = db::StoredMessage {
+        chat: "chat@s.whatsapp.net".to_string(),
+        sender_name: String::new(),
+        message: Message {
+            id: 0,
+            wire_id: Some("contacts".into()),
+            sender: Sender::Me,
+            sender_jid: None,
+            sent_at: local_time(100),
+            text: String::new().into(),
+            media: Media::contacts(people.to_vec()),
+            link: None,
+            quote: None,
+            delivery: Delivery::Sent,
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            starred: false,
+        },
+        keys: None,
+        thumb: None,
+        expires: 0,
+    };
+    let connection = database.connection.as_mut().expect("database is open");
+    db::save_messages(connection, &[message]).expect("the message is stored");
+    let loaded = db::load_thread(connection, "chat@s.whatsapp.net", db::THREAD_LIMIT).expect("thread loads");
+    let [loaded] = loaded.as_slice() else {
+        panic!("one message is loaded");
+    };
+    assert!(matches!(&loaded.media, Media::Contacts(list) if list[..] == people));
 }

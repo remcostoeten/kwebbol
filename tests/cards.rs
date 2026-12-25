@@ -1,5 +1,6 @@
-use kwebbol::cards::{PollProblem, card_message, new_poll, vcard};
-use kwebbol::model::Media;
+use kwebbol::cards::{PollProblem, card_message, contact_jid, new_poll, shared_contact, vcard, vcard_number};
+use kwebbol::model::{Media, SharedContact};
+use whatsapp_rust::prelude::*;
 
 const SECRET: [u8; 32] = [7; 32];
 
@@ -67,4 +68,37 @@ fn contacts_and_locations_become_messages_and_photos_do_not() {
     let location = message.location_message.as_option().expect("a location");
     assert_eq!((location.degrees_latitude, location.degrees_longitude), (Some(52.37), Some(4.89)));
     assert!(card_message(&Media::Photo, &SECRET).is_none());
+}
+
+#[test]
+fn the_number_whatsapp_knows_wins() {
+    let card = "BEGIN:VCARD\nTEL;type=HOME:020 123 45 67\nitem1.TEL;waid=31612345678:+31 6 1234 5678\nEND:VCARD";
+    assert_eq!(vcard_number(card), "+31612345678");
+    assert_eq!(vcard_number("TEL;type=CELL:020 123 45 67"), "020 123 45 67");
+    assert_eq!(vcard_number("BEGIN:VCARD\nFN:Lotte\nEND:VCARD"), "");
+}
+
+#[test]
+fn only_a_number_with_a_country_code_can_be_messaged() {
+    assert_eq!(contact_jid("+31 (0)6 1234-5678").as_deref(), Some("31612345678@s.whatsapp.net"));
+    assert_eq!(contact_jid("0031612345678").as_deref(), Some("31612345678@s.whatsapp.net"));
+    assert_eq!(contact_jid("06 12345678"), None);
+    assert_eq!(contact_jid(""), None);
+}
+
+#[test]
+fn every_contact_in_a_list_keeps_a_name_and_number() {
+    let mut named = wa::message::ContactMessage::default();
+    named.display_name = Some("Lotte".to_string());
+    named.vcard = Some(vcard("Lotte", "+31612345678"));
+    let mut unnamed = wa::message::ContactMessage::default();
+    unnamed.vcard = Some("TEL:+31687654321".to_string());
+    let people = [shared_contact(&named), shared_contact(&unnamed)];
+    let expected = [("Lotte", "+31612345678"), ("+31687654321", "+31687654321")].map(|(name, number)| SharedContact {
+        name: name.into(),
+        number: number.into(),
+    });
+    assert_eq!(people, expected);
+    assert!(matches!(Media::contacts(people.to_vec()), Media::Contacts(list) if list.len() == 2));
+    assert!(matches!(Media::contacts(vec![people[0].clone()]), Media::Contact { .. }));
 }

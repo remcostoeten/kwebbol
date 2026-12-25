@@ -25,10 +25,11 @@ use crate::emoji::{self, Emoji};
 use crate::files::{PendingFile, can_paste};
 use crate::formatting::{self, Formatted, Mark};
 use crate::images::{Fit, picture};
+use crate::cards::contact_jid;
 use crate::links::find_links;
 use crate::model::{
-    Attachment, Chat, ChatId, Delivery, Media, Member, Message, MessageId, PollInfo, Sender, Transfer, VoiceNote, WireId,
-    duration, today,
+    Attachment, Chat, ChatId, Delivery, Media, Member, Message, MessageId, PollInfo, Sender, SharedContact, Transfer,
+    VoiceNote, WireId, duration, today,
 };
 use crate::palette::px;
 use crate::palette::*;
@@ -84,6 +85,11 @@ type OpenRecorder = (Entity<Recorder>, Subscription);
 pub struct ForwardMessage(pub MessageId);
 
 pub struct OpenCard(pub AttachChoice);
+
+pub struct MessageContact {
+    pub jid: String,
+    pub name: String,
+}
 
 struct Completion {
     range: Range<usize>,
@@ -242,6 +248,8 @@ enum Compose {
 impl EventEmitter<ForwardMessage> for Conversation {}
 
 impl EventEmitter<OpenCard> for Conversation {}
+
+impl EventEmitter<MessageContact> for Conversation {}
 
 impl Conversation {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -2815,27 +2823,96 @@ impl Conversation {
                     .into_any_element()
             }
             Media::Contact { name, number } => {
-                let copy = number.clone();
-                let meta: SharedString = if number.is_empty() {
-                    "Contact card".into()
-                } else {
-                    format!("{number} · click to copy").into()
+                let person = SharedContact {
+                    name: name.clone(),
+                    number: number.clone(),
                 };
-                div()
-                    .id(SharedString::from(format!("contact-{id}")))
-                    .when(!number.is_empty(), |el| {
-                        pressable(el, Role::Button, format!("Copy the number of {name}")).cursor_pointer().on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                        })
-                    })
-                    .child(media_card("dot", name.clone(), meta, nest))
-                    .into_any_element()
+                self.contact_card(id, 0, &person, nest, cx)
             }
+            Media::Contacts(people) => div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(people.iter().enumerate().map(|(ix, person)| self.contact_card(id, ix, person, nest, cx)))
+                .into_any_element(),
             Media::Poll(poll) => self.render_poll(id, poll, nest, cx).into_any_element(),
             Media::ViewOnce(label) => {
                 media_card("photo", label.clone(), "Open it on your phone to see it".into(), nest).into_any_element()
             }
         }
+    }
+
+    fn contact_card(
+        &self,
+        id: MessageId,
+        ix: usize,
+        person: &SharedContact,
+        nest: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let SharedContact { name, number } = person.clone();
+        let meta: SharedString = if number.is_empty() {
+            "Contact card".into()
+        } else {
+            format!("{number} · click to copy").into()
+        };
+        let jid = contact_jid(&number);
+        let saved = jid.as_deref().is_some_and(|jid| self.store.read(cx).is_saved_contact(jid));
+        let copy = number.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .bg(themed_rgb(nest))
+            .child(
+                div()
+                    .id(SharedString::from(format!("contact-{id}-{ix}")))
+                    .flex_1()
+                    .when(!number.is_empty(), |el| {
+                        pressable(el, Role::Button, format!("Copy the number of {name}"))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                            })
+                    })
+                    .child(media_card("dot", name.clone(), meta, nest)),
+            )
+            .when_some(jid, |el, jid| {
+                let chat = jid.clone();
+                let shown = name.clone();
+                let action = if saved {
+                    div()
+                        .flex()
+                        .justify_center()
+                        .text_size(text_px(12.5))
+                        .text_color(themed_rgb(tertiary()))
+                        .child("Saved")
+                        .into_any_element()
+                } else {
+                    let shown = name.clone();
+                    text_button(SharedString::from(format!("contact-save-{id}-{ix}")), "Save", false)
+                        .aria_label(format!("Save {name} to your contacts"))
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |store, cx| store.save_contact(jid.clone(), shown.to_string(), cx));
+                        }))
+                        .into_any_element()
+                };
+                el.child(
+                    text_button(SharedString::from(format!("contact-message-{id}-{ix}")), "Message", false)
+                        .aria_label(format!("Message {name}"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(MessageContact {
+                                jid: chat.clone(),
+                                name: shown.to_string(),
+                            });
+                        })),
+                )
+                .child(div().min_w(px(60.)).mr(px(8.)).flex().justify_center().child(action))
+            })
+            .into_any_element()
     }
 
     fn render_poll(&self, id: MessageId, poll: &PollInfo, nest: u32, cx: &mut Context<Self>) -> impl IntoElement {
