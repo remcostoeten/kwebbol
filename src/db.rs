@@ -16,7 +16,7 @@ use whatsapp_rust::wacore::poll::compute_option_hash;
 use crate::mentions::{decode_mentions, encode_mentions};
 use crate::model::{
     Attachment, Chat, Delivery, FileInfo, LinkPreview, Media, Message, PollInfo, PollOption, Quote,
-    Reaction, Sender, Transfer, VoiceNote, initials, local_time, phone_label, thumbnail, tint_for,
+    Reaction, Sender, SharedContact, Transfer, VoiceNote, initials, local_time, phone_label, thumbnail, tint_for,
     unix_seconds,
 };
 use crate::mute::is_muted;
@@ -806,6 +806,11 @@ fn media_columns(media: &Media) -> (&'static str, String) {
         Media::File(file) => ("file", format!("{}\u{1f}{}", file.name, file.meta)),
         Media::Location { lat, lng } => ("location", format!("{lat},{lng}")),
         Media::Contact { name, number } => ("contact", format!("{name}\u{1f}{number}")),
+        Media::Contacts(people) => {
+            let entries: Vec<String> =
+                people.iter().map(|person| format!("{}\u{1f}{}", person.name, person.number)).collect();
+            ("contact", entries.join("\u{1e}"))
+        }
         Media::Poll(poll) => ("poll", poll.question.to_string()),
         Media::ViewOnce(label) => ("view_once", label.to_string()),
         Media::Unsupported => ("unsupported", String::new()),
@@ -854,13 +859,17 @@ fn media_from(kind: &str, meta: &str) -> Media {
                 lng: lng.parse().unwrap_or(0.),
             }
         }
-        "contact" => {
-            let (name, number) = meta.split_once('\u{1f}').unwrap_or((meta, ""));
-            Media::Contact {
-                name: name.to_string().into(),
-                number: number.to_string().into(),
-            }
-        }
+        "contact" => Media::contacts(
+            meta.split('\u{1e}')
+                .map(|entry| {
+                    let (name, number) = entry.split_once('\u{1f}').unwrap_or((entry, ""));
+                    SharedContact {
+                        name: name.to_string().into(),
+                        number: number.to_string().into(),
+                    }
+                })
+                .collect(),
+        ),
         "poll" => Media::Poll(PollInfo {
             question: meta.to_string().into(),
             options: Vec::new(),

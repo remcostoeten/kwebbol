@@ -23,7 +23,7 @@ use crate::ui::attach::{AttachChoice, CardClosed};
 use crate::ui::call::CallBar;
 use crate::ui::command_palette::{CommandPalette, PaletteEvent};
 use crate::ui::contact::ContactSheet;
-use crate::ui::conversation::{Conversation, ForwardMessage, OpenCard};
+use crate::ui::conversation::{Conversation, ForwardMessage, MessageContact, OpenCard};
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
 use crate::ui::location::LocationSheet;
 use crate::ui::parts::{text_button, window_button};
@@ -251,6 +251,9 @@ impl Messenger {
             }),
             cx.subscribe_in(&conversation, window, |this, _, event: &OpenCard, window, cx| {
                 this.open_card(event.0, window, cx);
+            }),
+            cx.subscribe_in(&conversation, window, |this, _, event: &MessageContact, window, cx| {
+                this.start_chat(event.jid.clone(), event.name.clone(), window, cx);
             }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {
