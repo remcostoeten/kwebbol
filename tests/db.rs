@@ -804,6 +804,7 @@ fn a_message_that_cannot_be_shown_is_stored_and_found_like_any_other() {
         expires: 0,
     };
     let connection = database.connection.as_mut().expect("database is open");
+    add_chat(connection);
     db::save_messages(connection, &[message]).expect("the message is stored");
     let loaded = db::load_thread(connection, "chat@s.whatsapp.net", db::THREAD_LIMIT).expect("thread loads");
     let [loaded] = loaded.as_slice() else {
