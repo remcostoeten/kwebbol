@@ -17,6 +17,7 @@ pub mod parts;
 pub mod phone_link;
 pub mod player;
 pub mod poll;
+pub mod profile;
 pub mod recorder;
 pub mod search_field;
 pub mod settings;

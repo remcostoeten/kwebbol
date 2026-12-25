@@ -25,10 +25,12 @@ mod marked;
 mod chat_menu;
 mod groups;
 mod info;
+mod profile;
 mod removal;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
 pub use info::{InfoAnswer, InfoRequest, Membership};
+pub use profile::{ProfileAnswer, ProfileRequest};
 pub use removal::Removal;
 
 use crate::call::{CallUpdate, Calls};
@@ -50,6 +52,7 @@ const AVATAR_TIMEOUT: Duration = Duration::from_secs(30);
 const AVATAR_RETRY: Duration = Duration::from_secs(600);
 const HISTORY_BATCH: usize = 2000;
 const STATUS_BACKGROUND: u32 = 0xFFB8693A;
+const UNNAMED: &str = "Kwebbol";
 
 pub struct QuoteTarget {
     pub wire_id: String,
@@ -198,6 +201,7 @@ pub enum Command {
     },
     ChatMenu(MenuRequest),
     Info(InfoRequest),
+    Profile(ProfileRequest),
     Remove(Removal),
     SaveContact {
         jid: String,
@@ -281,6 +285,7 @@ pub enum Inbound {
     StatusPosted(Result<usize, String>),
     ChatMenu(MenuAnswer),
     Info(InfoAnswer),
+    Profile(ProfileAnswer),
 }
 
 #[derive(Clone)]
@@ -448,9 +453,11 @@ async fn session(
     let handler_logged_out = logged_out.clone();
     let calls: Arc<std::sync::OnceLock<Calls>> = Arc::default();
     let handler_calls = calls.clone();
+    // The builder replaces the stored name on every start, so it gets your own name back.
+    let my_name = state.lock().ok().and_then(|state| db::meta(&state.db, "my_name"));
     let bot = Bot::builder()
         .with_backend(store)
-        .with_push_name("Kwebbol")
+        .with_push_name(my_name.unwrap_or_else(|| UNNAMED.to_string()))
         .on_event(move |event, client| {
             let state = handler_state.clone();
             let inbound = handler_inbound.clone();
@@ -851,6 +858,7 @@ async fn serve_commands(
             }
             Command::ChatMenu(request) => chat_menu::run(request, &client, &state, &inbound).await,
             Command::Info(request) => info::run(request, &client, &state, &inbound).await,
+            Command::Profile(request) => profile::run(request, &client, &state, &inbound),
             Command::Remove(removal) => removal::run(removal, &client, &state, &inbound).await,
             Command::SaveContact { jid, name } => {
                 if let Err(error) = save_contact(&client, &state, &jid, &name).await {
@@ -1805,6 +1813,8 @@ async fn handle(
         Event::PairSuccess(_) => {
             if let Ok(state) = state.lock() {
                 db::set_meta(&state.db, "linked", "1").ok();
+                // A new link gets your name with its first sync.
+                db::set_meta(&state.db, "name_asked", "1").ok();
             }
             inbound.send(Inbound::Linked).await.ok();
         }
@@ -1824,7 +1834,17 @@ async fn handle(
             inbound.send(Inbound::Online).await.ok();
             announce_presence(&client, crate::plus::current().hide_online).await;
             let name = client.push_name();
-            if !name.is_empty() {
+            if !name.is_empty() && name != UNNAMED {
+                inbound.send(Inbound::Me(name)).await.ok();
+            }
+            if profile::name_missing(&state) {
+                tokio::spawn(profile::recover_name(client.clone(), state.clone()));
+            }
+        }
+        Event::SelfPushNameUpdated(update) => {
+            if !update.new_name.is_empty() && update.new_name != UNNAMED {
+                profile::remember_name(&state, &update.new_name);
+                let name = update.new_name.clone();
                 inbound.send(Inbound::Me(name)).await.ok();
             }
         }

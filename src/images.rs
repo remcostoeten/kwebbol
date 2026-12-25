@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{App, EntityId, RenderImage, SharedString, Window};
+use image::imageops::FilterType;
 use image::{DynamicImage, Frame, ImageDecoder, ImageReader};
 
 const RETRY_AFTER: Duration = Duration::from_secs(15);
 const MAX_DECODED_BYTES: u64 = 160 << 20;
+const PROFILE_SIDE: u32 = 640;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fit {
@@ -219,4 +221,22 @@ pub fn decode(data: &[u8], longest_side: u32) -> Option<DynamicImage> {
     }
     image.apply_orientation(orientation);
     Some(image)
+}
+
+/**
+ * @name profile_picture
+ * @description Cuts a photo to a square around its middle, at most 640 pixels wide, as the JPEG WhatsApp takes for a profile picture. Gives nothing for what is not a photo.
+ *
+ * @example
+ * let jpeg = profile_picture(&std::fs::read("photo.png")?);
+ */
+pub fn profile_picture(data: &[u8]) -> Option<Vec<u8>> {
+    let image = decode(data, 2560)?;
+    let side = image.width().min(image.height()).min(PROFILE_SIDE);
+    let square = image
+        .resize_to_fill(side, side, FilterType::Lanczos3)
+        .to_rgb8();
+    let mut jpeg = Cursor::new(Vec::new());
+    square.write_to(&mut jpeg, image::ImageFormat::Jpeg).ok()?;
+    Some(jpeg.into_inner())
 }

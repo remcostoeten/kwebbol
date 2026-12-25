@@ -67,6 +67,8 @@ You do not have to type filters in full. Press `Ctrl+K` again, or the button at 
 
 Press `Ctrl+S` to save a search under a name, and type that name to find it again. The empty palette shows your last searches. `Delete` or the cross removes one. Recent searches can be cleared and turned off in **Settings**.
 
+Settings also shows your picture, name and about text, and changes them there and on your phone.
+
 Open **Settings** with the gear at the top of the chat list, or with `Ctrl+,`, to enable 20% larger text or brighter secondary text. Accessibility switches can be reached with `Tab` and toggled with `Enter` or `Space`.
 
 Press `Ctrl` and `+` or `-` to zoom the whole window, and `Ctrl+0` for the normal size. Drag the edge of the chat list to change its width. Below a certain width it shows only pictures. `Ctrl+Shift+B` does the same from the keyboard, and double-clicking the edge restores the normal width.

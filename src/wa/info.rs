@@ -224,7 +224,7 @@ async fn own_group(client: &Arc<Client>, state: &Shared, code: &str) -> Option<S
         .then(|| meta.id.to_non_ad().to_string())
 }
 
-async fn about(client: &Arc<Client>, chat: &str) -> Result<String, String> {
+pub(super) async fn about(client: &Arc<Client>, chat: &str) -> Result<String, String> {
     let jid = target(client, chat)?;
     let found = client
         .contacts()
