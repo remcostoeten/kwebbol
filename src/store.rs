@@ -2083,6 +2083,13 @@ impl Store {
             self.read_held = true;
             return false;
         }
+        self.clear_unread(id)
+    }
+
+    fn clear_unread(&mut self, id: &str) -> bool {
+        let Some(chat) = self.chat_mut(id).filter(|chat| chat.unread > 0) else {
+            return false;
+        };
         let unread = chat.unread as usize;
         let loaded = chat.loaded;
         chat.unread = 0;
@@ -2100,6 +2107,39 @@ impl Store {
             });
         }
         true
+    }
+
+    /**
+     * @name read_chat
+     * @description Marks a chat as read because you asked for it, also while the window is in the background.
+     *
+     * @example
+     * store.read_chat(&chat, cx);
+     */
+    pub fn read_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.clear_unread(id) {
+            self.prefetch(id, cx);
+            self.changed(cx);
+        }
+    }
+
+    /**
+     * @name reply_to_chat
+     * @description Sends a text to a chat that does not have to be open, and marks it as read. A draft in that chat stays.
+     *
+     * @example
+     * store.reply_to_chat(&chat, "On my way".into(), cx);
+     */
+    pub fn reply_to_chat(&mut self, id: &str, text: SharedString, cx: &mut Context<Self>) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.prefetch(id, cx);
+        if self.send_text(id.to_string().into(), text, None, Vec::new(), None, cx) {
+            self.read_chat(id, cx);
+        } else {
+            self.report_error("Could not send your reply. The chat is not there anymore.".to_string(), cx);
+        }
     }
 
     fn send_receipts(&self, id: &str, count: usize) {
@@ -2235,7 +2275,6 @@ impl Store {
             starred: false,
         });
         self.thread_revision = self.thread_revision.wrapping_add(1);
-        self.keep_draft(&chat_id, SharedString::default());
         self.bridge.send(Command::Send {
             chat: chat_id.to_string(),
             text: text.to_string(),

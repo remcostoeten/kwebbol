@@ -427,6 +427,13 @@ impl Messenger {
                 window.activate_window();
                 self.open_chat(chat.into(), window, cx);
             }
+            Action::MarkRead(chat) => {
+                self.store.update(cx, |store, cx| store.read_chat(&chat, cx));
+            }
+            Action::Reply { chat, text } => {
+                self.store
+                    .update(cx, |store, cx| store.reply_to_chat(&chat, text.into(), cx));
+            }
             Action::NewChat => {
                 window.activate_window();
                 self.page = None;

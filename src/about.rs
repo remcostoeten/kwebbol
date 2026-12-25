@@ -57,7 +57,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "Chat with a new number", "You don't have to save the contact first, and you can save it from the chat."),
     feature(Coverage::Covered, "Contact info", "Choose the name of a chat for the number, about text, shared media and groups in common, and to mute, block or report."),
     feature(Coverage::Covered, "Older messages", "Kwebbol asks your phone for them while you scroll up."),
-    feature(Coverage::Covered, "Notifications", "With or without the message text."),
+    feature(Coverage::Covered, "Notifications", "With or without the message text. On Linux you can mark as read from them, and reply where your desktop supports it."),
     feature(Coverage::Covered, "Microphone choice", "Choose and test it in Settings, next to a camera test."),
     feature(Coverage::Covered, "Search", "Press / to search the chat list, or Ctrl+K for filters such as from:, in: and has:. Ctrl+F searches the open chat."),
     feature(Coverage::Covered, "Star and pin messages", "Find stars with is:starred in Ctrl+K. A pin lasts 24 hours, 7 days or 30 days."),
