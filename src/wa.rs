@@ -26,6 +26,7 @@ mod chat_menu;
 mod groups;
 mod info;
 mod profile;
+mod receipts;
 mod removal;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
@@ -1914,23 +1915,7 @@ async fn handle(
                 ReceiptType::Read | ReceiptType::Played => Delivery::Read,
                 _ => return,
             };
-            let ids: Vec<String> = receipt.message_ids.iter().map(|id| id.to_string()).collect();
-            let chat = {
-                let Ok(state) = state.lock() else {
-                    return;
-                };
-                let chat = normalize(&state.aliases, &receipt.source.chat);
-                db::set_delivery(&state.db, &chat, &ids, delivery).ok();
-                chat
-            };
-            inbound
-                .send(Inbound::Receipt {
-                    chat,
-                    ids,
-                    delivery,
-                })
-                .await
-                .ok();
+            receipts::received(receipt, delivery, &client, &state, &inbound).await;
         }
         Event::ChatPresence(update) => {
             let chat = {
@@ -2284,6 +2269,7 @@ fn remember_alias(state: &mut State, a: &Jid, b: &Jid) -> rusqlite::Result<()> {
     if state.aliases.get(&lid) != Some(&pn) {
         db::save_alias(&state.db, &lid, &pn)?;
         crate::marked::follow_alias(&state.db, &lid, &pn)?;
+        crate::receipts::follow_alias(&state.db, &lid, &pn)?;
         state.aliases.insert(lid, pn);
     }
     Ok(())
@@ -2679,6 +2665,20 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
                 let voter = history_actor(state, &chat, group, reaction.key.as_option());
                 let emoji = reaction.text.clone().unwrap_or_default();
                 keep(db::save_reaction(&state.db, &chat, &id, &voter, &emoji));
+            }
+            if from_me {
+                for receipt in &info.user_receipt {
+                    let Ok(jid) = receipt.user_jid.parse::<Jid>() else {
+                        continue;
+                    };
+                    let person = if group { normalize(&state.aliases, &jid) } else { chat.clone() };
+                    if group && person == state.me {
+                        continue;
+                    }
+                    let read_at = receipt.read_timestamp.or(receipt.played_timestamp).unwrap_or(0);
+                    let delivered_at = receipt.receipt_timestamp.unwrap_or(read_at);
+                    keep(crate::receipts::save_receipt(&state.db, &chat, &id, &person, delivered_at, read_at));
+                }
             }
             let attachment = attachment_of(&content);
             let quote = content.quote.map(|(target, participant, text)| Quote {
