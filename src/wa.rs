@@ -254,7 +254,7 @@ pub enum Inbound {
     },
     Avatar {
         chat: String,
-        path: String,
+        path: Option<String>,
     },
     Members {
         chat: String,
@@ -1176,14 +1176,21 @@ async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSe
             let Ok(jid) = chat.parse::<Jid>() else {
                 continue;
             };
-            let stem: String = chat.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-            match fetch_avatar(client, &jid, dir.join(format!("{stem}.jpg"))).await {
-                Ok(saved) => {
+            match fetch_avatar(client, &jid, dir.clone(), &chat).await {
+                Ok(Some(path)) => {
+                    store_avatar(state, &chat, Some(&path));
+                    inbound
+                        .send(Inbound::Avatar {
+                            chat,
+                            path: Some(path),
+                        })
+                        .await
+                        .ok();
+                }
+                Ok(None) => {
                     if let Ok(state) = state.lock() {
-                        db::set_avatar(&state.db, &chat, saved.as_deref(), chrono::Local::now().timestamp()).ok();
-                    }
-                    if let Some(path) = saved {
-                        inbound.send(Inbound::Avatar { chat, path }).await.ok();
+                        db::set_avatar(&state.db, &chat, None, chrono::Local::now().timestamp())
+                            .ok();
                     }
                 }
                 Err(()) => failed.push(chat),
@@ -1197,7 +1204,69 @@ async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSe
     }
 }
 
-async fn fetch_avatar(client: &Client, jid: &Jid, file: PathBuf) -> Result<Option<String>, ()> {
+async fn picture_changed(
+    client: Arc<Client>,
+    state: Shared,
+    inbound: ChannelSender<Inbound>,
+    chat: String,
+    removed: bool,
+) {
+    let known = state.lock().ok().and_then(|state| {
+        state
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chats WHERE jid = ?1)",
+                [&chat],
+                |row| row.get::<_, bool>(0),
+            )
+            .ok()
+    });
+    if known != Some(true) {
+        return;
+    }
+    let path = if removed {
+        None
+    } else {
+        let Ok(jid) = chat.parse::<Jid>() else {
+            return;
+        };
+        let dir = media_dir().with_file_name("avatars");
+        if let Err(error) = ensure_private_cache_dir(&dir) {
+            eprintln!("could not secure the avatar cache: {error}");
+            return;
+        }
+        match fetch_avatar(&client, &jid, dir, &chat).await {
+            Ok(path) => path,
+            Err(()) => {
+                // Marked as never checked, so the next connection fetches it again.
+                if let Ok(state) = state.lock() {
+                    db::set_avatar(&state.db, &chat, None, 0).ok();
+                }
+                return;
+            }
+        }
+    };
+    store_avatar(&state, &chat, path.as_deref());
+    inbound.send(Inbound::Avatar { chat, path }).await.ok();
+}
+
+fn store_avatar(state: &Shared, chat: &str, path: Option<&str>) {
+    let unused = state.lock().ok().and_then(|state| {
+        db::replace_avatar(&state.db, chat, path, chrono::Local::now().timestamp())
+            .ok()
+            .flatten()
+    });
+    if let Some(file) = unused {
+        std::fs::remove_file(file).ok();
+    }
+}
+
+async fn fetch_avatar(
+    client: &Client,
+    jid: &Jid,
+    dir: PathBuf,
+    chat: &str,
+) -> Result<Option<String>, ()> {
     let target = if jid.is_group() {
         ProfilePictureTarget::Group(jid)
     } else {
@@ -1212,6 +1281,12 @@ async fn fetch_avatar(client: &Client, jid: &Jid, file: PathBuf) -> Result<Optio
         return Ok(None);
     };
     let url = picture.url.clone();
+    // A new name for every picture, so that the window does not keep showing the one it has loaded.
+    let name: String = format!("{chat}{}", picture.id)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let file = dir.join(format!("{name}.jpg"));
     tokio::task::spawn_blocking(move || {
         let request = ureq::get(&url).config().timeout_global(Some(AVATAR_TIMEOUT)).build();
         let bytes = request.call().ok()?.body_mut().read_to_vec().ok()?;
@@ -1930,6 +2005,34 @@ async fn handle(
             .await;
         }
         Event::GroupUpdate(update) => groups::changed(update, &client, &state, &inbound).await,
+        Event::PictureUpdate(update) => {
+            let chat = {
+                let Ok(state) = state.lock() else {
+                    return;
+                };
+                normalize(&state.aliases, &update.jid)
+            };
+            tokio::spawn(picture_changed(
+                client.clone(),
+                state.clone(),
+                inbound.clone(),
+                chat,
+                update.removed,
+            ));
+        }
+        Event::UserAboutUpdate(update) => {
+            let chat = {
+                let Ok(state) = state.lock() else {
+                    return;
+                };
+                normalize(&state.aliases, &update.jid)
+            };
+            let about = Some(update.status.clone());
+            inbound
+                .send(Inbound::Info(InfoAnswer::About { chat, about }))
+                .await
+                .ok();
+        }
         Event::ArchiveUpdate(update) => {
             if let Ok(state) = state.lock() {
                 let chat = normalize(&state.aliases, &update.jid);

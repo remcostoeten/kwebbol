@@ -2556,7 +2556,6 @@ impl Store {
         match event {
             Inbound::Connecting
             | Inbound::Online
-            | Inbound::Avatar { .. }
             | Inbound::Syncing(_)
             | Inbound::Synced
             | Inbound::Stopped(_)
@@ -2574,7 +2573,8 @@ impl Store {
             | Inbound::MembersChanged(_)
             | Inbound::Info(_)
             | Inbound::StatusPosted(_) => Touched::NEITHER,
-            Inbound::Receipt { chat, .. }
+            Inbound::Avatar { chat, .. }
+            | Inbound::Receipt { chat, .. }
             | Inbound::Typing { chat, .. }
             | Inbound::SendResult { chat, .. } => in_chat(chat),
             Inbound::FileSent { chat, .. } | Inbound::Downloaded { chat, .. } => Touched {
@@ -2632,7 +2632,7 @@ impl Store {
             }
             Inbound::Avatar { chat, path } => {
                 if let Some(chat) = self.chat_mut(&chat) {
-                    chat.avatar = Some(path.into());
+                    chat.avatar = path.map(Into::into);
                 }
             }
             Inbound::Members { chat, members } => {

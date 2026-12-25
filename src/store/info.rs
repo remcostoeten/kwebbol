@@ -196,7 +196,10 @@ impl Store {
             InfoAnswer::About { chat, about } => {
                 let info = self.info.contacts.entry(chat.into()).or_default();
                 match about {
-                    Some(about) => info.about = Some(about.into()),
+                    Some(about) => {
+                        info.about = Some(about.into());
+                        info.about_failed = false;
+                    }
                     None => info.about_failed = true,
                 }
             }

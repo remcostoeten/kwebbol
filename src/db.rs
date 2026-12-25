@@ -2297,6 +2297,32 @@ pub fn set_avatar(
     Ok(())
 }
 
+/**
+ * @name replace_avatar
+ * @description Saves the new profile picture of a chat, or that it has none, and returns the file it no longer uses.
+ *
+ * @example
+ * let unused = replace_avatar(&db, "31612345678@s.whatsapp.net", None, now)?;
+ */
+pub fn replace_avatar(
+    db: &Connection,
+    jid: &str,
+    path: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
+    let old: Option<String> = db
+        .query_row("SELECT avatar FROM chats WHERE jid = ?1", [jid], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .optional()?
+        .flatten();
+    db.execute(
+        "UPDATE chats SET avatar = ?2, avatar_checked = ?3 WHERE jid = ?1",
+        params![jid, path, now],
+    )?;
+    Ok(old.filter(|old| Some(old.as_str()) != path))
+}
+
 pub fn oldest_message(db: &Connection, chat: &str) -> Option<(String, bool, i64)> {
     db.query_row(
         "SELECT wire_id, from_me, ts FROM messages WHERE chat = ?1 AND media <> 'notice'

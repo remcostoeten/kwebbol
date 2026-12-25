@@ -1090,3 +1090,21 @@ fn what_was_shared_in_a_chat_is_listed_newest_first_without_deleted_messages() {
     assert_eq!(shared(db::SharedKind::Files, 10), ["file"]);
     assert_eq!(shared(db::SharedKind::Links, 10), ["link"]);
 }
+
+#[test]
+fn a_new_profile_picture_gives_back_the_file_it_replaces() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_messages_to_remove(db);
+    let chat = "chat@s.whatsapp.net";
+
+    let replace = |path| db::replace_avatar(db, chat, path, 500).expect("picture is saved");
+    assert_eq!(replace(Some("/cache/one.jpg")), None);
+    assert_eq!(replace(Some("/cache/one.jpg")), None);
+    assert_eq!(
+        replace(Some("/cache/two.jpg")).as_deref(),
+        Some("/cache/one.jpg")
+    );
+    assert_eq!(replace(None).as_deref(), Some("/cache/two.jpg"));
+    assert_eq!(replace(None), None);
+}
