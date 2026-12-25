@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -134,6 +136,40 @@ pub fn safe_name(name: &str) -> String {
         .map(|letter| if letter.is_control() || r#"/\:*?"<>|"#.contains(letter) { '_' } else { letter })
         .collect();
     safe.trim_end_matches(['.', ' ']).to_string()
+}
+
+/**
+ * @name create_unused
+ * @description Creates a private file in a folder without replacing one. A taken name gets a number, such as scan (1).pdf.
+ *
+ * @example
+ * let (file, path) = create_unused(&downloads_folder(), OsStr::new("scan.pdf"))?;
+ */
+pub fn create_unused(folder: &Path, name: &OsStr) -> std::io::Result<(File, PathBuf)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let name = Path::new(name);
+    let mut number = 0_u32;
+    loop {
+        let mut candidate = name.file_stem().unwrap_or_default().to_os_string();
+        if number > 0 {
+            candidate.push(format!(" ({number})"));
+        }
+        if let Some(extension) = name.extension() {
+            candidate.push(".");
+            candidate.push(extension);
+        }
+        let path = folder.join(candidate);
+        match options.open(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+            opened => return opened.map(|file| (file, path)),
+        }
+    }
 }
 
 /**

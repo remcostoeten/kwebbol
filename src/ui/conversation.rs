@@ -213,7 +213,7 @@ pub struct Conversation {
     react_menu: Option<MessageId>,
     lightbox: Option<MessageId>,
     video: Option<(MessageId, Entity<VideoPlayer>)>,
-    saved: Option<MessageId>,
+    saved: Option<(MessageId, SharedString)>,
     compose: Option<Compose>,
     confirm_delete: Option<MessageId>,
     copied: Option<MessageId>,
@@ -2341,8 +2341,8 @@ impl Conversation {
         cx.spawn(async move |this, cx| {
             let saved = cx.background_executor().spawn(async move { copy_to_downloads(&path) }).await;
             this.update(cx, |this, cx| {
-                if saved.is_ok() {
-                    this.saved = shown;
+                if let Ok(destination) = saved {
+                    this.saved = shown.map(|id| (id, format!("Saved to {}", destination.display()).into()));
                     cx.notify();
                 } else {
                     this.store.update(cx, |store, cx| {
@@ -2447,6 +2447,8 @@ impl Conversation {
         };
         let open_path_target = path.clone();
         let save_path = path.clone();
+        let saved = self.saved.as_ref().filter(|(owner, _)| *owner == id).map(|(_, text)| text.clone());
+        let saved_label = if saved.is_some() { "Saved to Downloads" } else { "Save" };
         let element = div()
             .id("lightbox")
             .occlude()
@@ -2500,17 +2502,12 @@ impl Conversation {
                         )
                     })
                     .when_some(save_path, |el, target| {
-                        let saved = self.saved == Some(id);
-                        el.child(
-                            bar_button(
-                                "lightbox-save",
-                                if saved { "Saved to Downloads".into() } else { "Save".into() },
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        el.child(bar_button("lightbox-save", saved_label.into()).on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.save_to_downloads(target.clone(), cx);
-                            })),
-                        )
+                            },
+                        )))
                     })
                     .child(
                         bar_button("lightbox-close", "Close".into()).on_click(cx.listener(|this, _, window, cx| {
@@ -2573,6 +2570,20 @@ impl Conversation {
                                 this.step_lightbox(1, window, cx);
                             },
                         )))
+                    })
+                    .when_some(saved, |el, saved| {
+                        el.child(
+                            div().absolute().top_0().left_0().right_0().px(px(16.)).flex().justify_center().child(
+                                div()
+                                    .max_w_full()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(rgba(0x000000cc))
+                                    .text_size(text_px(12.5))
+                                    .child(saved),
+                            ),
+                        )
                     }),
             )
             .when(!message.text.is_empty(), |el| {
@@ -3585,23 +3596,17 @@ fn play(bytes: Arc<[u8]>, from: f32, speed: f32) -> Result<Child, String> {
     Ok(child)
 }
 
-fn copy_to_downloads(path: &str) -> std::io::Result<()> {
+fn copy_to_downloads(path: &str) -> std::io::Result<PathBuf> {
     let source = Path::new(path);
     let dir = crate::folders::downloads_folder();
     std::fs::create_dir_all(&dir)?;
-    let destination = dir.join(source.file_name().unwrap_or_default());
     let key = crate::security::data_key()?;
     let bytes = crate::security::read_media_file(source, &key)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(destination)?;
-    file.write_all(&bytes)?;
-    file.sync_all()
+    let (mut file, destination) = crate::files::create_unused(&dir, source.file_name().unwrap_or_default())?;
+    file.write_all(&bytes).and_then(|()| file.sync_all()).inspect_err(|_| {
+        std::fs::remove_file(&destination).ok();
+    })?;
+    Ok(destination)
 }
 
 fn save_recording(samples: &[i16]) -> Result<PathBuf, String> {
