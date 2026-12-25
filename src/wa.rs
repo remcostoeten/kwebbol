@@ -33,8 +33,8 @@ use crate::mentions::{show_names, user_of, wire_text};
 use crate::mute::{is_muted, mute_end};
 use crate::placeholder::needs_placeholder;
 use crate::model::{
-    Attachment, Delivery, FileInfo, LinkPreview, Media, Member, Mention, Message, MessageId, PollInfo, PollOption,
-    Quote, Sender, Transfer, VoiceNote, local_time, phone_label, thumbnail,
+    Attachment, Delivery, FileInfo, LinkPreview, LiveLocation, Media, Member, Mention, Message, MessageId, PollInfo,
+    PollOption, Quote, Sender, Transfer, VoiceNote, local_time, phone_label, thumbnail,
 };
 
 const RECONNECT_AFTER: Duration = Duration::from_secs(5);
@@ -2267,7 +2267,7 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
             let Some(message) = info.message.as_option() else {
                 continue;
             };
-            let content = match parse(message) {
+            let mut content = match parse(message) {
                 Parsed::Content(content)
                     if matches!(content.media, Media::Unsupported) && info.message_stub_type.is_some() =>
                 {
@@ -2287,6 +2287,15 @@ fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqli
             let from_me = key.from_me.unwrap_or(false);
             let ts = info.message_timestamp.map(|t| t as i64).unwrap_or(0);
             last_ts = Some(last_ts.unwrap_or(0).max(ts));
+            if let Media::LiveLocation(live) = &mut content.media {
+                let shared = info.duration.filter(|seconds| *seconds > 0);
+                live.until = shared.map(|seconds| local_time(ts + i64::from(seconds)));
+                if let Some(last) = info.final_live_location.as_option() {
+                    live.stopped = true;
+                    live.lat = last.degrees_latitude.unwrap_or(live.lat);
+                    live.lng = last.degrees_longitude.unwrap_or(live.lng);
+                }
+            }
             let timer = if content.timer > 0 { content.timer } else { info.ephemeral_duration.unwrap_or(0) };
             let expires = db::expires_at(ts, timer);
             if expires > 0 && expires <= now {
@@ -2622,15 +2631,20 @@ fn parse(message: &wa::Message) -> Parsed {
             meta: size_label(document.file_length).into(),
         })
     } else if let Some(location) = base.location_message.as_option() {
-        Media::Location {
-            lat: location.degrees_latitude.unwrap_or(0.),
-            lng: location.degrees_longitude.unwrap_or(0.),
+        let lat = location.degrees_latitude.unwrap_or(0.);
+        let lng = location.degrees_longitude.unwrap_or(0.);
+        if location.is_live == Some(true) {
+            Media::LiveLocation(LiveLocation { lat, lng, until: None, stopped: false })
+        } else {
+            Media::Location { lat, lng }
         }
     } else if let Some(location) = base.live_location_message.as_option() {
-        Media::Location {
+        Media::LiveLocation(LiveLocation {
             lat: location.degrees_latitude.unwrap_or(0.),
             lng: location.degrees_longitude.unwrap_or(0.),
-        }
+            until: None,
+            stopped: false,
+        })
     } else if let Some(sticker) = base.sticker_message.as_option() {
         content_keys = keys("sticker", &sticker.direct_path, &sticker.media_key, &sticker.file_sha256, &sticker.file_enc_sha256, sticker.file_length, &sticker.mimetype);
         width = sticker.width.unwrap_or(0);

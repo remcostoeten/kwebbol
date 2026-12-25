@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveDate;
 use kwebbol::db;
-use kwebbol::model::{Delivery, Media, Message, Sender, SharedContact, VoiceNote, local_time, unix_seconds};
+use kwebbol::model::{Delivery, LiveLocation, Media, Message, Sender, SharedContact, VoiceNote, local_time, unix_seconds};
 use kwebbol::search;
 use rusqlite::{Connection, params};
 
@@ -856,4 +856,54 @@ fn a_shared_contact_list_keeps_every_contact_in_order() {
         panic!("one message is loaded");
     };
     assert!(matches!(&loaded.media, Media::Contacts(list) if list[..] == people));
+}
+
+#[test]
+fn a_live_location_keeps_where_and_when_sharing_ended() {
+    let mut database = TemporaryDatabase::new();
+    let shared = |lat: f64, stopped: bool| db::StoredMessage {
+        chat: "chat@s.whatsapp.net".to_string(),
+        sender_name: String::new(),
+        message: Message {
+            id: 0,
+            wire_id: Some("live".into()),
+            sender: Sender::Me,
+            sender_jid: None,
+            sent_at: local_time(100),
+            text: String::new().into(),
+            media: Media::LiveLocation(LiveLocation {
+                lat,
+                lng: 4.89,
+                until: stopped.then(|| local_time(1_000)),
+                stopped,
+            }),
+            link: None,
+            quote: None,
+            delivery: Delivery::Sent,
+            attachment: None,
+            edited: false,
+            revoked: false,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            starred: false,
+        },
+        keys: None,
+        thumb: None,
+        expires: 0,
+    };
+    let connection = database.connection.as_mut().expect("database is open");
+    for message in [shared(52.37, false), shared(52.40, true), shared(52.37, false)] {
+        db::save_messages(connection, &[message]).expect("the message is stored");
+    }
+    let loaded = db::load_thread(connection, "chat@s.whatsapp.net", db::THREAD_LIMIT).expect("thread loads");
+    let [loaded] = loaded.as_slice() else {
+        panic!("one message is loaded");
+    };
+    let expected = LiveLocation {
+        lat: 52.40,
+        lng: 4.89,
+        until: Some(local_time(1_000)),
+        stopped: true,
+    };
+    assert!(matches!(loaded.media, Media::LiveLocation(live) if live == expected));
 }
