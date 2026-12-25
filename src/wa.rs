@@ -28,7 +28,7 @@ mod info;
 mod removal;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
-pub use info::{InfoAnswer, InfoRequest};
+pub use info::{InfoAnswer, InfoRequest, Membership};
 pub use removal::Removal;
 
 use crate::call::{CallUpdate, Calls};

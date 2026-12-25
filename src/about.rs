@@ -63,7 +63,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "Zoom", "Ctrl and +, - or 0. Your choice is kept."),
     feature(Coverage::Partly, "Calls", "One person at a time with audio. No video or group calls."),
     feature(Coverage::Partly, "Status", "Post text to contacts you pick. You can't see other people's statuses."),
-    feature(Coverage::Partly, "Groups", "Read and send messages, see the description, members and admins, copy the invite link and leave. Renames, joins, leaves and admin changes show in the chat. You can't create or manage groups."),
+    feature(Coverage::Partly, "Groups", "Read and send messages, see the description, members and admins, copy the invite link and leave, and join one from an invite link. Renames, joins, leaves and admin changes show in the chat. You can't create or manage groups."),
     feature(Coverage::Covered, "Videos", "They play in the photo viewer with sound, and GIFs repeat without sound. You can still open them in your video player."),
     feature(Coverage::Covered, "Voice notes", "Pause, jump to any point and play at 1.5x or 2x. Pause and listen back before you send."),
     feature(Coverage::Partly, "Stickers", "View the ones you receive. You can't send them."),
