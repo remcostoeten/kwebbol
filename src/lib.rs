@@ -1,5 +1,6 @@
 pub mod about;
 mod assets;
+pub mod audio;
 pub mod autostart;
 mod call;
 pub mod call_audio;

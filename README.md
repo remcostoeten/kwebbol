@@ -23,7 +23,7 @@ Kwebbol connects to WhatsApp, keeps a local message database, and displays chats
 
 ## Install
 
-Each [release](https://github.com/remcostoeten/kwebbol/releases) has a download for Linux, Windows and macOS. Sending voice notes, videos and GIFs, playing voice notes and testing the camera need [FFmpeg](https://ffmpeg.org) on your computer.
+Each [release](https://github.com/remcostoeten/kwebbol/releases) has a download for Linux, Windows and macOS. Sending voice notes, audio files, videos and GIFs, playing voice notes and testing the camera need [FFmpeg](https://ffmpeg.org) on your computer.
 
 - **Arch Linux**: install `kwebbol-bin` from the AUR, for example with `yay -S kwebbol-bin`.
 - **Other Linux** (64-bit Intel or AMD): unpack the `.tar.gz` into `~/.local`.

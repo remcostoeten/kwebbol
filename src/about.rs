@@ -48,7 +48,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "Reactions", "Pick one of six or any emoji from the picker. Choose it again to remove it."),
     feature(Coverage::Covered, "Forward a message", "Text, photos, videos, files and voice notes, to one or more chats at once."),
     feature(Coverage::Covered, "Edit and delete for everyone", "You can edit for 15 minutes after sending."),
-    feature(Coverage::Covered, "Files", "Choose, drop or paste them, and see them before you send."),
+    feature(Coverage::Covered, "Files", "Choose, drop or paste them, and see them before you send. MP3, M4A and other audio is sent as audio."),
     feature(Coverage::Covered, "Photos", "Send and view them, with or without a caption."),
     feature(Coverage::Covered, "Read receipts and typing", "Both ways, including online and last seen."),
     feature(Coverage::Covered, "Pin, archive and mark as unread", "Synced with your phone."),

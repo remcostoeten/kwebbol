@@ -1948,10 +1948,22 @@ impl Store {
         link: Option<LinkPreview>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let text: SharedString = text.trim().to_string().into();
         let Some(chat_id) = self.current.clone() else {
             return false;
         };
+        self.send_text(chat_id, text, reply, mentions, link, cx)
+    }
+
+    fn send_text(
+        &mut self,
+        chat_id: ChatId,
+        text: SharedString,
+        reply: Option<MessageId>,
+        mentions: Vec<Member>,
+        link: Option<LinkPreview>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text: SharedString = text.trim().to_string().into();
         if text.is_empty() {
             return false;
         }
@@ -2007,6 +2019,12 @@ impl Store {
     pub fn send_file(&mut self, chat_id: &ChatId, path: &Path, details: FileDetails, cx: &mut Context<Self>) -> bool {
         let FileDetails { voice, caption, reply } = details;
         let caption: SharedString = caption.trim().to_string().into();
+        // WhatsApp audio has no caption, so the text follows as its own message.
+        let (caption, follow_up) = if voice.is_none() && crate::audio::is_audio(path) {
+            (SharedString::default(), caption)
+        } else {
+            (caption, SharedString::default())
+        };
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -2063,6 +2081,7 @@ impl Store {
             quote: quote_target,
             local,
         });
+        self.send_text(chat_id.clone(), follow_up, None, Vec::new(), None, cx);
         self.changed(cx);
         true
     }
