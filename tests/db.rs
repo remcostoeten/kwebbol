@@ -96,6 +96,7 @@ fn account_cleanup_removes_all_account_rows() {
         .expect("receipt is kept");
     kwebbol::receipts::save_receipt(connection, "chat@s.whatsapp.net", "message", "contact", 1, 0)
         .expect("receipt is stored");
+    db::save_draft(connection, "chat@s.whatsapp.net", "half a sentence").expect("draft is kept");
 
     db::clear_account(connection).expect("account cleanup succeeds");
 
@@ -114,6 +115,7 @@ fn account_cleanup_removes_all_account_rows() {
         "unsent_marks",
         "unsent_receipts",
         "receipts",
+        "drafts",
     ] {
         let count = connection
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -1131,4 +1133,36 @@ fn a_saved_contact_names_the_chat_that_had_another_name() {
             .iter()
             .any(|(jid, name, _)| jid == chat && name == "Lotte")
     );
+}
+
+#[test]
+fn drafts_survive_a_restart_until_they_are_blanked_or_their_chat_is_deleted() {
+    let mut database = TemporaryDatabase::new();
+    let path = database.root.join("kwebbol/messages.db");
+    database
+        .connection()
+        .execute_batch("DROP TABLE drafts; PRAGMA user_version = 0;")
+        .expect("database looks like an older version");
+    drop(database.connection.take());
+    let chat = "chat@s.whatsapp.net";
+    let other = "other@s.whatsapp.net";
+    let older = db::open(&path).expect("database reopens");
+    db::save_draft(&older, chat, "See").expect("draft is kept");
+    db::save_draft(&older, chat, "See you\nat noon").expect("draft is replaced");
+    db::save_draft(&older, other, "Hi").expect("draft is kept");
+    drop(older);
+
+    let db = db::open(&path).expect("database reopens");
+    let mut drafts = db::load_drafts(&db).expect("drafts load");
+    drafts.sort();
+    assert_eq!(
+        drafts,
+        [
+            (chat.to_string(), "See you\nat noon".to_string()),
+            (other.to_string(), "Hi".to_string())
+        ]
+    );
+    db::save_draft(&db, chat, "  \n").expect("blank text removes the draft");
+    db::delete_chat(&db, other, i64::MAX).expect("chat is deleted");
+    assert!(db::load_drafts(&db).expect("drafts load").is_empty());
 }

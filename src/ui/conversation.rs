@@ -302,6 +302,7 @@ impl Conversation {
                 match event {
                     InputEvent::Change => {
                         this.on_edit(window, cx);
+                        this.keep_draft(cx);
                         this.on_typing(cx);
                         this.follow_link(cx);
                         this.redraw_composer(cx);
@@ -419,7 +420,23 @@ impl Conversation {
             }
         });
         conversation.rebuild(cx);
+        let draft = conversation
+            .chat_id
+            .as_ref()
+            .and_then(|id| conversation.store.read(cx).draft(id).cloned());
+        if let Some(draft) = draft {
+            conversation.set_draft(Draft::typed(&draft), window, cx);
+        }
         conversation
+    }
+
+    fn keep_draft(&self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat_id.clone().filter(|_| !self.is_editing()) else {
+            return;
+        };
+        let text = self.composer.read(cx).value();
+        self.store
+            .update(cx, |store, _| store.keep_draft(&chat, text));
     }
 
     fn redraw_composer(&self, cx: &mut Context<Self>) {
@@ -450,10 +467,10 @@ impl Conversation {
 
     fn switch_to(&mut self, id: Option<ChatId>, window: &mut Window, cx: &mut Context<Self>) {
         let previous = std::mem::replace(&mut self.chat_id, id.clone());
-        let next = match &id {
-            Some(id) => self.store.update(cx, |store, _| store.take_draft(id)),
-            None => SharedString::default(),
-        };
+        let next = id
+            .as_ref()
+            .and_then(|id| self.store.read(cx).draft(id).cloned())
+            .unwrap_or_default();
         let placeholder = placeholder_for(&self.store, cx);
         if let Some(previous) = &previous {
             self.kept_drafts.insert(previous.clone(), std::mem::take(&mut self.draft));
@@ -1332,6 +1349,7 @@ impl Conversation {
 
     fn finish_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_draft(Draft::default(), window, cx);
+        self.keep_draft(cx);
         self.list.scroll_to_end();
         self.focus_composer(window, cx);
         cx.notify();
@@ -2189,6 +2207,7 @@ impl Conversation {
         };
         if matches!(mode, Compose::Edit { .. }) {
             self.set_draft(Draft::default(), window, cx);
+            self.keep_draft(cx);
         }
         cx.notify();
         true

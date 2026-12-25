@@ -88,6 +88,7 @@ struct Opened {
     me: String,
     thread: Option<(ChatId, Vec<Message>)>,
     pins: Vec<Pin>,
+    drafts: Vec<(String, String)>,
 }
 
 type Opening = async_channel::Receiver<Result<Opened, String>>;
@@ -144,6 +145,7 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
         thread,
         pins,
         searches: db::load_searches(&db).map_err(|error| error.to_string())?,
+        drafts: db::load_drafts(&db).map_err(|error| error.to_string())?,
         db,
         chats,
         contacts,
@@ -360,6 +362,11 @@ impl Store {
                 self.index_chats();
                 self.contacts = opened.contacts;
                 self.searches = opened.searches;
+                self.drafts = opened
+                    .drafts
+                    .into_iter()
+                    .map(|(chat, text)| (chat.into(), text.into()))
+                    .collect();
                 self.contacts_revision = self.contacts_revision.wrapping_add(1);
                 self.linked = opened.linked;
                 self.me = opened.me.into();
@@ -1548,11 +1555,7 @@ impl Store {
     pub fn open(&mut self, id: ChatId, draft: SharedString, cx: &mut Context<Self>) {
         if self.current.as_ref() != Some(&id) {
             if let Some(previous) = self.current.clone() {
-                if draft.trim().is_empty() {
-                    self.drafts.remove(&previous);
-                } else {
-                    self.drafts.insert(previous, draft);
-                }
+                self.keep_draft(&previous, draft);
             }
             self.current = Some(id.clone());
             self.thread_revision = self.thread_revision.wrapping_add(1);
@@ -2014,8 +2017,37 @@ impl Store {
         self.changed(cx);
     }
 
-    pub fn take_draft(&mut self, id: &str) -> SharedString {
-        self.drafts.remove(id).unwrap_or_default()
+    /**
+     * @name keep_draft
+     * @description Remembers the unsent text of a chat, also after quitting. Blank text forgets it. It stays on this computer.
+     *
+     * @example
+     * store.keep_draft(&chat, "See you at".into());
+     */
+    pub fn keep_draft(&mut self, id: &str, text: SharedString) {
+        let text = if text.trim().is_empty() {
+            SharedString::default()
+        } else {
+            text
+        };
+        if self.drafts.get(id).cloned().unwrap_or_default() == text {
+            return;
+        }
+        if text.is_empty() {
+            self.drafts.remove(id);
+        } else {
+            self.drafts.insert(id.to_string().into(), text.clone());
+        }
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        let id = id.to_string();
+        crate::worker::run_later(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(error) = db::save_draft(&db, &id, &text) {
+                eprintln!("could not keep a draft: {error}");
+            }
+        });
     }
 
     /**
@@ -2203,7 +2235,7 @@ impl Store {
             starred: false,
         });
         self.thread_revision = self.thread_revision.wrapping_add(1);
-        self.drafts.remove(&chat_id);
+        self.keep_draft(&chat_id, SharedString::default());
         self.bridge.send(Command::Send {
             chat: chat_id.to_string(),
             text: text.to_string(),

@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS receipts (
     PRIMARY KEY (chat, wire_id, person)
 );
 CREATE INDEX IF NOT EXISTS receipts_by_person ON receipts (person);
+CREATE TABLE IF NOT EXISTS drafts (chat TEXT PRIMARY KEY, text TEXT NOT NULL);
 ";
 
 const NEARBY: usize = 3000;
@@ -519,7 +520,7 @@ pub fn clear_account(db: &Connection) -> rusqlite::Result<()> {
          DELETE FROM messages; DELETE FROM chats; DELETE FROM names; DELETE FROM aliases;
          DELETE FROM reactions; DELETE FROM polls; DELETE FROM poll_votes; DELETE FROM meta;
          DELETE FROM stars; DELETE FROM pins; DELETE FROM unsent_marks; DELETE FROM unsent_receipts;
-         DELETE FROM receipts;",
+         DELETE FROM receipts; DELETE FROM drafts;",
     )?;
     tx.execute_batch(SCHEMA)?;
     tx.commit()
@@ -782,6 +783,7 @@ pub fn delete_chat(db: &Connection, chat: &str, until: i64) -> rusqlite::Result<
             "DELETE FROM pins WHERE chat = ?1",
             "DELETE FROM unsent_marks WHERE chat = ?1",
             "DELETE FROM receipts WHERE chat = ?1",
+            "DELETE FROM drafts WHERE chat = ?1",
             "UPDATE chats SET last_ts = 0, unread = 0, pinned = 0, archived = 0, emptied = 0 WHERE jid = ?1",
         ] {
             tx.execute(statement, [chat])?;
@@ -1094,6 +1096,40 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
     tx.commit()?;
     search_index::wake();
     Ok(())
+}
+
+/**
+ * @name save_draft
+ * @description Keeps the unsent text of a chat on this computer. Blank text removes it.
+ *
+ * @example
+ * save_draft(&db, "31612345678@s.whatsapp.net", "See you at")?;
+ */
+pub fn save_draft(db: &Connection, chat: &str, text: &str) -> rusqlite::Result<()> {
+    if text.trim().is_empty() {
+        db.prepare_cached("DELETE FROM drafts WHERE chat = ?1")?
+            .execute([chat])?;
+    } else {
+        db.prepare_cached(
+            "INSERT INTO drafts (chat, text) VALUES (?1, ?2)
+             ON CONFLICT(chat) DO UPDATE SET text = excluded.text",
+        )?
+        .execute(params![chat, text])?;
+    }
+    Ok(())
+}
+
+/**
+ * @name load_drafts
+ * @description The unsent text of every chat that has some, as pairs of chat and text.
+ *
+ * @example
+ * let drafts = load_drafts(&db)?;
+ */
+pub fn load_drafts(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut statement = db.prepare("SELECT chat, text FROM drafts")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
 }
 
 pub fn set_delivery(
