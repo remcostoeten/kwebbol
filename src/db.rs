@@ -656,7 +656,7 @@ pub fn expires_at(sent: i64, timer: u32) -> i64 {
  */
 pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired>> {
     let tx = db.unchecked_transaction()?;
-    let expired = {
+    let mut expired = {
         let mut query = tx.prepare(
             "SELECT chat, wire_id, local_path FROM messages WHERE expires > 0 AND expires <= ?1",
         )?;
@@ -676,6 +676,13 @@ pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired
             .map(|gone| (gone.chat.as_str(), gone.wire_id.as_str()))
             .collect::<Vec<_>>(),
     )?;
+    let unused = unused_files(
+        &tx,
+        expired.iter().filter_map(|gone| gone.file.clone()).collect(),
+    )?;
+    for gone in &mut expired {
+        gone.file = gone.file.take().filter(|file| unused.contains(file));
+    }
     tx.commit()?;
     Ok(expired)
 }
@@ -763,19 +770,30 @@ pub fn removal_cutoff(
 }
 
 /**
- * @name delete_chat
- * @description Removes the messages of a deleted chat up to a moment in unix seconds. The chat leaves the list, unless a newer message is left.
+ * @name newest_row
+ * @description The row of the message stored last. A removal asked for now leaves what is stored after it.
  *
  * @example
- * let removed = delete_chat(&db, "31612345678@s.whatsapp.net", now)?;
+ * let seen = newest_row(&db)?;
  */
-pub fn delete_chat(db: &Connection, chat: &str, until: i64) -> rusqlite::Result<Removed> {
+pub fn newest_row(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("SELECT IFNULL(MAX(rowid), 0) FROM messages", [], |row| row.get(0))
+}
+
+/**
+ * @name delete_chat
+ * @description Removes the messages of a deleted chat: those up to a moment in unix seconds, and those stored up to the row `seen`. The chat leaves the list, unless another message is left.
+ *
+ * @example
+ * let removed = delete_chat(&db, "31612345678@s.whatsapp.net", now, 0)?;
+ */
+pub fn delete_chat(db: &Connection, chat: &str, until: i64, seen: i64) -> rusqlite::Result<Removed> {
     let tx = db.unchecked_transaction()?;
     let mut removed = remove_messages(
         &tx,
         chat,
-        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND ts <= ?2",
-        params![chat, until],
+        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND (ts <= ?2 OR rowid <= ?3)",
+        params![chat, until, seen],
     )?;
     let kept: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1)",
@@ -804,30 +822,31 @@ pub fn delete_chat(db: &Connection, chat: &str, until: i64) -> rusqlite::Result<
 
 /**
  * @name clear_chat
- * @description Removes the messages of a chat up to a moment in unix seconds and keeps the chat in the list. Starred messages stay, unless they are to be removed too.
+ * @description Removes the messages of a chat up to a moment in unix seconds or a stored row and keeps the chat in the list. Starred messages stay, unless they are to be removed too.
  *
  * @example
- * let removed = clear_chat(&db, "31612345678@s.whatsapp.net", now, false)?;
+ * let removed = clear_chat(&db, "31612345678@s.whatsapp.net", now, 0, false)?;
  */
 pub fn clear_chat(
     db: &Connection,
     chat: &str,
     until: i64,
+    seen: i64,
     delete_starred: bool,
 ) -> rusqlite::Result<Removed> {
     let tx = db.unchecked_transaction()?;
     let removed = remove_messages(
         &tx,
         chat,
-        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND ts <= ?2
-         AND (?3 OR wire_id NOT IN (SELECT wire_id FROM stars WHERE chat = ?1 AND starred = 1))",
-        params![chat, until, delete_starred],
+        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND (ts <= ?2 OR rowid <= ?3)
+         AND (?4 OR wire_id NOT IN (SELECT wire_id FROM stars WHERE starred = 1))",
+        params![chat, until, seen, delete_starred],
     )?;
     tx.execute(
         "UPDATE chats SET emptied = 1, unread = CASE WHEN EXISTS
-             (SELECT 1 FROM messages WHERE chat = ?1 AND ts > ?2 AND from_me = 0) THEN unread ELSE 0 END
+             (SELECT 1 FROM messages WHERE chat = ?1 AND ts > ?2 AND rowid > ?3 AND from_me = 0) THEN unread ELSE 0 END
          WHERE jid = ?1",
-        params![chat, until],
+        params![chat, until, seen],
     )?;
     tx.commit()?;
     Ok(removed)

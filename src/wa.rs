@@ -2082,7 +2082,7 @@ async fn handle(
                 update.action_timestamp,
             );
             removal::from_phone(&state, &inbound, &update.jid, move |db, chat| {
-                db::delete_chat(db, chat, until)
+                db::delete_chat(db, chat, until, 0)
             })
             .await;
         }
@@ -2093,7 +2093,7 @@ async fn handle(
             );
             let delete_starred = update.delete_starred;
             removal::from_phone(&state, &inbound, &update.jid, move |db, chat| {
-                db::clear_chat(db, chat, until, delete_starred)
+                db::clear_chat(db, chat, until, 0, delete_starred)
             })
             .await;
         }

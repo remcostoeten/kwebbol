@@ -27,10 +27,10 @@ impl Removal {
         }
     }
 
-    fn apply(&self, db: &Connection, until: i64) -> rusqlite::Result<Removed> {
+    fn apply(&self, db: &Connection, until: i64, seen: i64) -> rusqlite::Result<Removed> {
         match self {
-            Self::DeleteChat { chat } => db::delete_chat(db, chat, until),
-            Self::ClearChat { chat } => db::clear_chat(db, chat, until, false),
+            Self::DeleteChat { chat } => db::delete_chat(db, chat, until, seen),
+            Self::ClearChat { chat } => db::clear_chat(db, chat, until, seen, false),
             Self::DeleteMessage { chat, wire_id } => db::delete_message(db, chat, wire_id),
         }
     }
@@ -43,7 +43,10 @@ pub(super) async fn run(
     inbound: &ChannelSender<Inbound>,
 ) {
     let chat = removal.chat().to_string();
-    let newest = state.with(|state| db::message_key(&state.db, &chat, None));
+    let (newest, seen) = state.with(|state| {
+        let seen = db::newest_row(&state.db).unwrap_or(0);
+        (db::message_key(&state.db, &chat, None), seen)
+    });
     if let Err(error) = tell_phone(&removal, newest.as_ref(), client, state).await {
         let problem =
             format!("Could not delete on your phone, so nothing was removed here: {error}");
@@ -51,12 +54,10 @@ pub(super) async fn run(
         inbound.send(Inbound::Restore(chat)).await.ok();
         return;
     }
-    let until = chrono::Local::now()
-        .timestamp()
-        .max(newest.map_or(0, |newest| newest.ts));
+    let until = newest.map_or(0, |newest| newest.ts);
     let removed = state.with(|state| {
         state
-            .change(move |db| removal.apply(db, until))
+            .change(move |db| removal.apply(db, until, seen))
             .map_err(|error| error.to_string())
     });
     match removed {
