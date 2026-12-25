@@ -27,6 +27,7 @@ use crate::ui::conversation::{Conversation, ForwardMessage, MessageContact, Open
 use crate::ui::forward::{ForwardClosed, ForwardSheet};
 use crate::ui::location::LocationSheet;
 use crate::ui::parts::{text_button, window_button};
+use crate::ui::phone_link::{PhoneLink, PhoneLinkClosed};
 use crate::ui::poll::PollSheet;
 use crate::ui::settings::{SettingsEvent, SettingsPage};
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
@@ -81,6 +82,7 @@ pub struct Messenger {
     page: Option<(Page, Subscription)>,
     saving: Option<Task<()>>,
     qr: Option<(SharedString, Arc<Image>)>,
+    phone_link: Option<(Entity<PhoneLink>, Subscription)>,
     focus: FocusHandle,
     dialog_focus: FocusHandle,
     tray: Option<Tray>,
@@ -266,6 +268,9 @@ impl Messenger {
                 if this.qr.as_ref().map(|(c, _)| c) != code.as_ref() {
                     this.qr = code.and_then(|code| qr_image(&code).map(|image| (code, image)));
                 }
+                if store.read(cx).linked() {
+                    this.phone_link = None;
+                }
                 let revision = store.read(cx).contacts_revision();
                 if this.new_chat_contacts_revision != revision {
                     this.new_chat_contacts_revision = revision;
@@ -310,6 +315,7 @@ impl Messenger {
             page: None,
             saving: None,
             qr: None,
+            phone_link: None,
             focus: cx.focus_handle(),
             dialog_focus: cx.focus_handle(),
             tray,
@@ -662,6 +668,23 @@ impl Messenger {
         cx.notify();
     }
 
+    fn open_phone_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| PhoneLink::new(self.store.clone(), window, cx));
+        let closed = cx.subscribe_in(&view, window, |this, _, _: &PhoneLinkClosed, window, cx| {
+            this.close_phone_link(window, cx);
+        });
+        self.phone_link = Some((view, closed));
+        cx.notify();
+    }
+
+    fn close_phone_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phone_link.take().is_some() {
+            self.store.update(cx, |store, cx| store.cancel_link_code(cx));
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn open_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let composer = cx.new(|cx| StatusComposer::new(self.store.clone(), window, cx));
         let closed = cx.subscribe_in(&composer, window, |this, _, _: &StatusClosed, window, cx| {
@@ -905,8 +928,12 @@ impl Messenger {
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.store.read(cx).linked() {
-            if event.keystroke.key == "escape" && self.page.is_some() {
-                self.close_page(window, cx);
+            if event.keystroke.key == "escape" {
+                if self.page.is_some() {
+                    self.close_page(window, cx);
+                } else {
+                    self.close_phone_link(window, cx);
+                }
             }
             return;
         }
@@ -1237,7 +1264,7 @@ impl Messenger {
             )
     }
 
-    fn render_pairing(&self, cx: &App) -> impl IntoElement {
+    fn render_pairing(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let failed = store.stopped().is_some();
         let connecting = store.link() == Link::Connecting && self.qr.is_none();
@@ -1260,7 +1287,12 @@ impl Messenger {
                 )
                 .child(div().text_color(themed_rgb(SECONDARY)).line_height(text_px(22.)).child(text))
         };
-        let code: AnyElement = match &self.qr {
+        let scan_step = if self.phone_link.is_some() {
+            "Tap Link a device, then Link with phone number instead."
+        } else {
+            "Tap Link a device and scan this code."
+        };
+        let qr: AnyElement = match &self.qr {
             Some((_, image)) => div()
                 .size(px(280.))
                 .rounded(px(12.))
@@ -1280,6 +1312,22 @@ impl Messenger {
                     (true, _) => "Not connected",
                     (false, true) => "Connecting to WhatsApp…",
                     (false, false) => "Preparing a code…",
+                })
+                .into_any_element(),
+        };
+        let code: AnyElement = match &self.phone_link {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .child(qr)
+                .when(!failed, |el| {
+                    el.child(
+                        text_button("link-with-number", "Link with phone number", false)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_phone_link(window, cx))),
+                    )
                 })
                 .into_any_element(),
         };
@@ -1317,7 +1365,7 @@ impl Messenger {
                             )
                             .child(step("1", "Open WhatsApp on your phone."))
                             .child(step("2", "Go to Settings, then Linked devices."))
-                            .child(step("3", "Tap Link a device and scan this code.")),
+                            .child(step("3", scan_step)),
                     )
                     .child(code),
             )

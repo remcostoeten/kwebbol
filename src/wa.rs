@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use gpui_kit::SharedString;
 use whatsapp_rust::UploadOptions;
 use whatsapp_rust::features::{MediaReuploadRequest, PollRef, PollVoteCiphertext, PresencePolicy};
+use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::{MessageId as MessageId_, MessageSecret};
 use whatsapp_rust::wacore::media_retry::MediaRetryResult;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
@@ -27,7 +28,7 @@ pub use chat_menu::{MenuAnswer, MenuRequest};
 
 use crate::call::{CallUpdate, Calls};
 use crate::cards::{card_message, selectable, shared_contact};
-use crate::connection::{Failure, failure};
+use crate::connection::{Failure, failure, link_code_problem};
 use crate::db::{self, ChatPatch, MediaKeys, NameRank, StoredMessage};
 use crate::marked::{PinChange, PinFor, note_pin, note_star, pins_in_history, read_pin, save_pin, set_star};
 use crate::mentions::{show_names, user_of, wire_text};
@@ -39,6 +40,7 @@ use crate::model::{
 };
 
 const RECONNECT_AFTER: Duration = Duration::from_secs(5);
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const AVATAR_TIMEOUT: Duration = Duration::from_secs(30);
 const AVATAR_RETRY: Duration = Duration::from_secs(600);
 const HISTORY_BATCH: usize = 2000;
@@ -136,6 +138,10 @@ pub enum Command {
         chat: String,
     },
     RetryReads,
+    LinkWithPhone {
+        number: String,
+    },
+    CancelPhoneLink,
     Presence {
         hidden: bool,
     },
@@ -199,6 +205,11 @@ pub enum Command {
 
 pub enum Inbound {
     Qr(String),
+    LinkCode {
+        code: String,
+        valid_for: Duration,
+    },
+    LinkCodeFailed(String),
     Linked,
     Connecting,
     Online,
@@ -477,6 +488,7 @@ async fn serve_commands(
 ) {
     let downloads = Arc::new(tokio::sync::Semaphore::new(3));
     let mut avatars = tokio::task::JoinSet::new();
+    let mut linking = tokio::task::JoinSet::new();
     while let Ok(command) = commands.recv().await {
         match command {
             Command::Send { chat, text, local, quote, mentions, link } => {
@@ -792,6 +804,15 @@ async fn serve_commands(
             }
             Command::MarkUnread { chat } => mark_chat(&client, &state, &chat, false).await,
             Command::RetryReads => retry_reads(&client, &state).await,
+            Command::LinkWithPhone { number } => {
+                linking.abort_all();
+                linking.spawn(request_link_code(client.clone(), number, inbound.clone()));
+            }
+            Command::CancelPhoneLink => {
+                linking.abort_all();
+                client.cancel_pair_code().await;
+                client.reconnect_immediately().await;
+            }
             Command::StartCall { chat, microphone } => calls.dial(chat, microphone),
             Command::AcceptCall { call_id, microphone } => calls.accept(&call_id, microphone),
             Command::RejectCall { call_id } => calls.reject(&call_id),
@@ -896,6 +917,22 @@ async fn announce_presence(client: &Arc<Client>, hidden: bool) {
     if let Err(error) = sent {
         eprintln!("could not set your online status, it is set again after a reconnect: {error}");
     }
+}
+
+async fn request_link_code(client: Arc<Client>, number: String, inbound: ChannelSender<Inbound>) {
+    if let Err(error) = client.wait_for_socket_ready(SOCKET_TIMEOUT).await {
+        eprintln!("could not get a linking code: {error}");
+        inbound.send(Inbound::LinkCodeFailed(link_code_problem(None).to_string())).await.ok();
+        return;
+    }
+    // A code that is still valid would make the new request fail.
+    client.cancel_pair_code().await;
+    let options = PairCodeOptions {
+        phone_number: number,
+        ..Default::default()
+    };
+    // Both the code and a failure arrive as events.
+    client.pair_with_code(options).await.ok();
 }
 
 async fn report(inbound: &ChannelSender<Inbound>, message: String) {
@@ -1654,6 +1691,19 @@ async fn handle(
     match &*event {
         Event::PairingQrCode(qr) => {
             inbound.send(Inbound::Qr(qr.code.clone())).await.ok();
+        }
+        Event::PairingCode(pairing) => {
+            let (code, valid_for) = (pairing.code.clone(), pairing.timeout);
+            inbound.send(Inbound::LinkCode { code, valid_for }).await.ok();
+        }
+        Event::PairingCodeError(failed) => {
+            eprintln!("could not link with a code: {}", failed.error);
+            let problem = link_code_problem(failed.rejection).to_string();
+            inbound.send(Inbound::LinkCodeFailed(problem)).await.ok();
+        }
+        Event::PairingCodeRefresh(_) => {
+            let problem = "That code no longer works. Get a new one.".to_string();
+            inbound.send(Inbound::LinkCodeFailed(problem)).await.ok();
         }
         Event::PairSuccess(_) => {
             if let Ok(state) = state.lock() {

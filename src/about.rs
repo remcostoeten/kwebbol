@@ -40,6 +40,7 @@ const fn feature(coverage: Coverage, name: &'static str, note: &'static str) -> 
 
 pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "End-to-end encryption", "Kwebbol is a linked device, like WhatsApp Web."),
+    feature(Coverage::Covered, "Link with a phone number", "Type a code on your phone when its camera cannot scan the QR code."),
     feature(Coverage::Covered, "Text messages and emoji", "Type a smiley or :name, or press Ctrl+E. Your unsent text is kept per chat until you quit."),
     feature(Coverage::Covered, "Bold, italic and other formatting", "Type *bold*, _italic_, ~strikethrough~ or `code`, or put ``` around a block of code."),
     feature(Coverage::Covered, "Mention people", "Type @ in a group and pick someone. Mentions of you are highlighted."),
