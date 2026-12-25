@@ -484,7 +484,8 @@ async fn serve_commands(
                 let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
                 let context = quote.as_ref().map(|quote| quote_context(quote, &me));
                 let stored = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
-                let outgoing_file = OutgoingFile { path, name: None, voice, caption, context, quote: stored };
+                let outgoing_file =
+                    OutgoingFile { path, name: None, voice, as_document: false, caption, context, quote: stored };
                 deliver_file(&client, &state, &inbound, chat, outgoing_file, local).await;
             }
             Command::Forward { chat, from, wire_id, text, file, local } => {
@@ -517,6 +518,11 @@ async fn serve_commands(
                         .ok();
                     continue;
                 };
+                let as_document = state
+                    .lock()
+                    .ok()
+                    .and_then(|state| db::media_keys(&state.db, &from, &wire_id))
+                    .is_some_and(|keys| keys.kind == "document");
                 let path = match file.path {
                     Some(path) => Some(path),
                     None => {
@@ -540,6 +546,7 @@ async fn serve_commands(
                     path: path.clone(),
                     name: file.name,
                     voice: file.voice,
+                    as_document,
                     caption: text,
                     context: Some(forwarded_context()),
                     quote: None,
@@ -821,6 +828,7 @@ struct OutgoingFile {
     path: String,
     name: Option<String>,
     voice: Option<VoiceNote>,
+    as_document: bool,
     caption: String,
     context: Option<wa::ContextInfo>,
     quote: Option<Quote>,
@@ -834,9 +842,9 @@ async fn deliver_file(
     file: OutgoingFile,
     local: MessageId,
 ) -> Option<String> {
-    let OutgoingFile { path, name, voice, caption, context, quote } = file;
+    let OutgoingFile { path, name, voice, as_document, caption, context, quote } = file;
     let sent_at = chrono::Local::now().timestamp();
-    let sent = send_file(client, state, &chat, &path, name.as_deref(), voice, &caption, context).await;
+    let sent = send_file(client, state, &chat, &path, name.as_deref(), voice, as_document, &caption, context).await;
     let wire_id = sent.as_ref().map(|file| file.id.clone());
     if let Some(SentFile { id, media, keys, video }) = sent {
         let attachment = Attachment {
@@ -1119,6 +1127,8 @@ pub fn mime_for(path: &Path) -> &'static str {
         "ogg" | "opus" => "audio/ogg; codecs=opus",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "amr" => "audio/amr",
         "pdf" => "application/pdf",
         "txt" => "text/plain",
         "zip" => "application/zip",
@@ -1197,6 +1207,7 @@ async fn send_file(
     path: &str,
     shown_name: Option<&str>,
     voice: Option<VoiceNote>,
+    as_document: bool,
     caption: &str,
     context: Option<wa::ContextInfo>,
 ) -> Option<SentFile> {
@@ -1223,9 +1234,19 @@ async fn send_file(
     } else {
         (data, None)
     };
+    let (data, length) = if voice.is_none() && !as_document && caption.is_empty() && crate::audio::is_audio(&file) {
+        tokio::task::spawn_blocking(move || {
+            let length = crate::audio::probe(&data).map_err(|error| eprintln!("sending audio as a file: {error}")).ok();
+            (data, length)
+        })
+        .await
+        .ok()?
+    } else {
+        (data, None)
+    };
     let mime = if video.is_some() { "video/mp4" } else { mime_for(&file) };
     let is_photo = voice.is_none() && crate::files::is_photo(&file);
-    let (media_type, kind) = if voice.is_some() {
+    let (media_type, kind) = if voice.is_some() || length.is_some() {
         (MediaType::Audio, "audio")
     } else if is_photo {
         (MediaType::Image, "image")
@@ -1265,13 +1286,15 @@ async fn send_file(
             audio.media_key_timestamp = Some(upload.media_key_timestamp);
             audio.mimetype = Some(mime.to_string());
             audio.context_info = context;
-            audio.ptt = Some(true);
-            let note = voice.unwrap_or_default();
-            audio.seconds = Some(note.seconds);
-            audio.waveform = (!note.waveform.is_empty()).then(|| note.waveform.to_vec());
+            audio.ptt = Some(voice.is_some());
+            audio.seconds = voice.as_ref().map_or(length, |note| Some(note.seconds));
+            audio.waveform = voice.as_ref().filter(|note| !note.waveform.is_empty()).map(|note| note.waveform.to_vec());
             audio.streaming_sidecar = upload.streaming_sidecar.clone();
             message.audio_message = MessageField::some(audio);
-            Media::Voice(note)
+            match voice {
+                Some(note) => Media::Voice(note),
+                None => Media::File(crate::audio::shown(&name, length.unwrap_or(0))),
+            }
         }
         ("video", Some(shown)) => {
             let mut video = wa::message::VideoMessage::default();
@@ -1428,21 +1451,6 @@ async fn reupload(
     }
 }
 
-fn extension_for(mime: &str) -> &'static str {
-    match mime.split(';').next().unwrap_or_default().trim() {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "audio/ogg" => "ogg",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" => "m4a",
-        "application/pdf" => "pdf",
-        _ => "bin",
-    }
-}
-
 async fn download(
     client: &Arc<Client>,
     state: &Shared,
@@ -1487,10 +1495,7 @@ async fn download(
     let dir = media_dir();
     ensure_private_cache_dir(&dir).ok()?;
     let stem: String = keys.sha.iter().take(10).map(|b| format!("{b:02x}")).collect();
-    let file = match name.filter(|n| !n.is_empty()) {
-        Some(name) => dir.join(format!("{stem}-{}", crate::files::safe_name(name))),
-        None => dir.join(format!("{stem}.{}", extension_for(&keys.mime))),
-    };
+    let file = dir.join(crate::files::cached_name(&stem, name, &keys.mime));
     let key = crate::security::data_key().ok()?;
     let output_file = file.clone();
     tokio::task::spawn_blocking(move || crate::security::write_media_file(&output_file, &bytes, &key))
@@ -2571,10 +2576,19 @@ fn parse(message: &wa::Message) -> Parsed {
         }
     } else if let Some(audio) = base.audio_message.as_option() {
         content_keys = keys("audio", &audio.direct_path, &audio.media_key, &audio.file_sha256, &audio.file_enc_sha256, audio.file_length, &audio.mimetype);
-        Media::Voice(VoiceNote {
-            seconds: audio.seconds.unwrap_or(0),
-            waveform: audio.waveform.clone().unwrap_or_default().into(),
-        })
+        let seconds = audio.seconds.unwrap_or(0);
+        if audio.ptt.unwrap_or(false) {
+            Media::Voice(VoiceNote {
+                seconds,
+                waveform: audio.waveform.clone().unwrap_or_default().into(),
+            })
+        } else {
+            let name = match crate::files::extension_for(audio.mimetype.as_deref().unwrap_or_default()) {
+                Some(extension) => format!("Audio.{extension}"),
+                None => "Audio".to_string(),
+            };
+            Media::File(crate::audio::shown(&name, seconds))
+        }
     } else if let Some(document) = base.document_message.as_option() {
         if text.is_empty() {
             text = caption(&document.caption);

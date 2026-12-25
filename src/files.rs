@@ -139,6 +139,82 @@ pub fn safe_name(name: &str) -> String {
 }
 
 /**
+ * @name extension_for
+ * @description The file extension that belongs to a MIME type. Programs are left out, because the type comes from the sender.
+ *
+ * @example
+ * assert_eq!(extension_for("audio/ogg; codecs=opus"), Some("ogg"));
+ */
+pub fn extension_for(mime: &str) -> Option<&'static str> {
+    Some(match mime.split(';').next().unwrap_or_default().trim() {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/heic" => "heic",
+        "video/mp4" => "mp4",
+        "video/3gpp" => "3gp",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/x-matroska" => "mkv",
+        "video/x-msvideo" => "avi",
+        "audio/ogg" => "ogg",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        "audio/aac" => "aac",
+        "audio/amr" => "amr",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/flac" => "flac",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/gzip" => "gz",
+        "application/x-7z-compressed" => "7z",
+        "application/vnd.rar" | "application/x-rar-compressed" => "rar",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+        "application/vnd.oasis.opendocument.presentation" => "odp",
+        "application/rtf" => "rtf",
+        "application/json" => "json",
+        "application/epub+zip" => "epub",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/markdown" => "md",
+        "text/calendar" => "ics",
+        "text/vcard" => "vcf",
+        _ => return None,
+    })
+}
+
+/**
+ * @name cached_name
+ * @description The name a download is stored under. It keeps the extension of the file name, and takes one from the type when the name has none.
+ *
+ * @example
+ * assert_eq!(cached_name("4f2a", Some("report"), "application/pdf"), "4f2a-report.pdf");
+ */
+pub fn cached_name(stem: &str, name: Option<&str>, mime: &str) -> String {
+    let Some(name) = name.map(safe_name).filter(|name| !name.is_empty()) else {
+        return format!("{stem}.{}", extension_for(mime).unwrap_or("bin"));
+    };
+    let has_extension = Path::new(&name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.len() <= 10 && extension.chars().all(|letter| letter.is_ascii_alphanumeric())
+        });
+    match extension_for(mime) {
+        Some(extension) if !has_extension => format!("{stem}-{name}.{extension}"),
+        _ => format!("{stem}-{name}"),
+    }
+}
+
+/**
  * @name create_unused
  * @description Creates a private file in a folder without replacing one. A taken name gets a number, such as scan (1).pdf.
  *
