@@ -18,16 +18,11 @@ pub(super) async fn changed(
     inbound: &ChannelSender<Inbound>,
 ) {
     let chat = update.group_jid.to_non_ad().to_string();
-    let saved = match state.lock() {
-        Ok(mut state) => record(&mut state, &chat, update).map_err(|error| error.to_string()),
-        Err(_) => Err("local storage is unavailable".to_string()),
-    };
+    let saved = state.with(|state| record(state, &chat, update).map_err(|error| error.to_string()));
     match saved {
         Ok(Some(stored)) => {
             let unnamed = state
-                .lock()
-                .ok()
-                .and_then(|state| {
+                .with(|state| {
                     state
                         .db
                         .query_row(

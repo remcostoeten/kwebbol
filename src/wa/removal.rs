@@ -43,10 +43,7 @@ pub(super) async fn run(
     inbound: &ChannelSender<Inbound>,
 ) {
     let chat = removal.chat().to_string();
-    let newest = state
-        .lock()
-        .ok()
-        .and_then(|state| db::message_key(&state.db, &chat, None));
+    let newest = state.with(|state| db::message_key(&state.db, &chat, None));
     if let Err(error) = tell_phone(&removal, newest.as_ref(), client, state).await {
         let problem =
             format!("Could not delete on your phone, so nothing was removed here: {error}");
@@ -57,12 +54,11 @@ pub(super) async fn run(
     let until = chrono::Local::now()
         .timestamp()
         .max(newest.map_or(0, |newest| newest.ts));
-    let removed = match state.lock() {
-        Ok(state) => removal
-            .apply(&state.db, until)
-            .map_err(|error| error.to_string()),
-        Err(_) => Err("local storage is unavailable".to_string()),
-    };
+    let removed = state.with(|state| {
+        state
+            .change(move |db| removal.apply(db, until))
+            .map_err(|error| error.to_string())
+    });
     match removed {
         Ok(removed) => finish(inbound, chat, removed).await,
         Err(error) => {
@@ -93,9 +89,7 @@ async fn tell_phone(
         }
         Removal::DeleteMessage { chat, wire_id } => {
             let key = state
-                .lock()
-                .ok()
-                .and_then(|state| db::message_key(&state.db, chat, Some(wire_id)))
+                .with(|state| db::message_key(&state.db, chat, Some(wire_id)))
                 .ok_or("the message is not stored on this computer")?;
             let sender = author(client, &jid, &key).await;
             let message = target_ref(&jid, wire_id, sender.as_ref(), key.from_me)
@@ -155,17 +149,16 @@ pub(super) async fn from_phone(
     state: &Shared,
     inbound: &ChannelSender<Inbound>,
     jid: &Jid,
-    remove: impl FnOnce(&Connection, &str) -> rusqlite::Result<Removed>,
+    remove: impl Fn(&Connection, &str) -> rusqlite::Result<Removed> + Send + 'static,
 ) {
-    let removed = match state.lock() {
-        Ok(state) => {
-            let chat = normalize(&state.aliases, jid);
-            remove(&state.db, &chat)
-                .map(|removed| (chat, removed))
-                .map_err(|error| error.to_string())
-        }
-        Err(_) => Err("local storage is unavailable".to_string()),
-    };
+    let removed = state.with(|state| {
+        let chat = normalize(&state.aliases, jid);
+        let from = chat.clone();
+        state
+            .change(move |db| remove(db, &from))
+            .map(|removed| (chat, removed))
+            .map_err(|error| error.to_string())
+    });
     match removed {
         Ok((chat, removed)) => finish(inbound, chat, removed).await,
         Err(error) => {

@@ -176,7 +176,7 @@ pub(super) fn remember_name(state: &Shared, name: &str) {
 }
 
 pub(super) fn name_missing(state: &Shared) -> bool {
-    state.lock().is_ok_and(|state| {
+    state.with(|state| {
         db::meta(&state.db, "my_name").is_none() && db::meta(&state.db, "name_asked").is_none()
     })
 }

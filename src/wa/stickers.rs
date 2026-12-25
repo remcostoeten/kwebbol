@@ -65,7 +65,7 @@ pub(super) async fn run(
             wire_id,
             favorite,
         } => {
-            let sha = state.lock().ok().and_then(|state| {
+            let sha = state.with(|state| {
                 stickers::keep_message_sticker(&state.db, &chat, &wire_id)
                     .ok()
                     .flatten()
@@ -264,7 +264,7 @@ async fn change_favorite(
     favorite: bool,
 ) {
     let now = chrono::Local::now().timestamp_millis();
-    let saved = state.lock().ok().and_then(|state| {
+    let saved = state.with(|state| -> Option<Sticker> {
         stickers::set_favorite(&state.db, sha, favorite, now).ok()?;
         stickers::sticker(&state.db, sha).ok().flatten()
     });
@@ -299,10 +299,7 @@ async fn change_favorite(
 }
 
 async fn fetch_missing(client: &Arc<Client>, state: &Shared, inbound: &ChannelSender<Inbound>) {
-    let wanted: Vec<StickerFile> = {
-        let Ok(state) = state.lock() else {
-            return;
-        };
+    let wanted: Vec<StickerFile> = state.with(|state| {
         let mut found = stickers::favorites(&state.db).unwrap_or_default();
         found.extend(stickers::recents(&state.db).unwrap_or_default());
         found
@@ -315,8 +312,8 @@ async fn fetch_missing(client: &Arc<Client>, state: &Shared, inbound: &ChannelSe
                         .is_none_or(|path| !std::path::Path::new(path).exists())
             })
             .map(|sticker| sticker.file)
-            .collect()
-    };
+            .collect::<Vec<_>>()
+    });
     for file in wanted {
         if let Some(path) = fetch(client, &file).await {
             keep_path(state, &file.sha, &path);
