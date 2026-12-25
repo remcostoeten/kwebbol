@@ -1115,6 +1115,7 @@ fn media_columns(media: &Media) -> (&'static str, String) {
         Media::Poll(poll) => ("poll", poll.question.to_string()),
         Media::ViewOnce(label) => ("view_once", label.to_string()),
         Media::Unsupported => ("unsupported", String::new()),
+        Media::Notice(line) => ("notice", line.to_string()),
     }
 }
 
@@ -1178,6 +1179,7 @@ fn media_from(kind: &str, meta: &str) -> Media {
         }),
         "view_once" => Media::ViewOnce(meta.to_string().into()),
         "unsupported" => Media::Unsupported,
+        "notice" => Media::Notice(meta.to_string().into()),
         _ => Media::None,
     }
 }
@@ -1628,7 +1630,7 @@ impl Source {
             }
             Source::All | Source::Nearby => {}
         }
-        clause.push_str(&format!("({})", filter.clause));
+        clause.push_str(&format!("m.media <> 'notice' AND ({})", filter.clause));
         params.extend(filter.params.iter().cloned());
         (clause, params)
     }
@@ -2132,7 +2134,8 @@ pub fn last_received(db: &Connection, chat: &str) -> Option<(String, i64)> {
 pub fn message_key(db: &Connection, chat: &str, wire_id: Option<&str>) -> Option<StoredKey> {
     db.query_row(
         "SELECT wire_id, sender, from_me, ts FROM messages
-         WHERE chat = ?1 AND (?2 IS NULL OR wire_id = ?2) ORDER BY ts DESC, rowid DESC LIMIT 1",
+         WHERE chat = ?1 AND media <> 'notice' AND (?2 IS NULL OR wire_id = ?2)
+         ORDER BY ts DESC, rowid DESC LIMIT 1",
         params![chat, wire_id],
         |row| {
             Ok(StoredKey {
@@ -2268,7 +2271,8 @@ pub fn set_avatar(
 
 pub fn oldest_message(db: &Connection, chat: &str) -> Option<(String, bool, i64)> {
     db.query_row(
-        "SELECT wire_id, from_me, ts FROM messages WHERE chat = ?1 ORDER BY ts ASC, rowid ASC LIMIT 1",
+        "SELECT wire_id, from_me, ts FROM messages WHERE chat = ?1 AND media <> 'notice'
+         ORDER BY ts ASC, rowid ASC LIMIT 1",
         [chat],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )

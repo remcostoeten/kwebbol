@@ -1036,3 +1036,28 @@ fn the_phone_is_told_about_the_newest_message_or_the_named_one() {
     );
     assert!(db::message_key(db, "other@s.whatsapp.net", None).is_none());
 }
+
+#[test]
+fn a_group_line_is_shown_but_not_searched_or_sent_to_the_phone() {
+    let database = TemporaryDatabase::new();
+    let db = database.connection();
+    add_messages_to_remove(db);
+    let chat = "chat@s.whatsapp.net";
+    db.execute(
+        "INSERT INTO messages (chat, wire_id, from_me, ts, media, media_meta)
+         VALUES ('chat@s.whatsapp.net', 'line', 0, 400, 'notice', 'Anna added Bob')",
+        [],
+    )
+    .expect("line is stored");
+
+    let chats = db::load_chats(db).expect("chats are read");
+    let preview = chats[0].preview.as_ref().expect("chat has a preview");
+    assert!(matches!(&preview.media, Media::Notice(line) if line.as_ref() == "Anna added Bob"));
+    let newest = db::message_key(db, chat, None).expect("chat has messages");
+    assert_eq!(newest.wire_id, "new");
+    let today = NaiveDate::from_ymd_opt(2026, 3, 18).expect("date exists");
+    let unanswered = search::parse("is:unanswered").expect("search parses");
+    let found = db::search_all_messages(db, &unanswered, today, None, 10).expect("search runs");
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().all(|message| message.wire_id != "line"));
+}

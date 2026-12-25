@@ -5,7 +5,7 @@ use gpui_kit::*;
 
 use crate::formatting::plain;
 use crate::images::{Fit, picture};
-use crate::model::{Chat, ChatId, Filter, initials, phone_label, tint_for};
+use crate::model::{Chat, ChatId, Filter, Media, initials, phone_label, tint_for};
 use crate::palette::px;
 use crate::palette::*;
 use crate::search::Query;
@@ -982,14 +982,19 @@ fn preview(chat: &Chat, draft: Option<SharedString>, unread: bool) -> Div {
     } else {
         plain(&message.text).replace('\n', " ").into()
     };
-    let prefix = if message.sender.is_me() {
+    let notice = matches!(message.media, Media::Notice(_));
+    let prefix = if notice {
+        String::new()
+    } else if message.sender.is_me() {
         "You: ".to_string()
     } else if chat.group {
         format!("{}: ", message.sender.label())
     } else {
         String::new()
     };
-    base.when(message.sender.is_me(), |el| el.child(tick(message.delivery)))
-        .when_some(media_icon, |el, name| el.child(icon(name, 13., tertiary())))
-        .child(div().truncate().child(format!("{prefix}{body}")))
+    base.when(message.sender.is_me() && !notice, |el| {
+        el.child(tick(message.delivery))
+    })
+    .when_some(media_icon, |el, name| el.child(icon(name, 13., tertiary())))
+    .child(div().truncate().child(format!("{prefix}{body}")))
 }
