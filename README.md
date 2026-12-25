@@ -12,7 +12,7 @@ Current version: `0.1.0-alpha.8`.
 
 Kwebbol connects to WhatsApp, keeps a local message database, and displays chats in a native desktop window.
 
-- Link a WhatsApp account with the pairing QR code.
+- Link a WhatsApp account with the pairing QR code, or with a code for your phone number.
 - Search contacts and start new chats.
 - Search every chat at once, with filters for chat, sender, kind of message and date.
 - Search text across the full stored history of the open chat.
@@ -40,9 +40,9 @@ brew install ffmpeg # FFmpeg on macOS
 
 On a Mac, use `Cmd` wherever this page says `Ctrl`.
 
-Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. Kwebbol syncs chats after linking.
+Start Kwebbol. On the first launch, scan the pairing QR code from WhatsApp on your phone under **Linked devices**. If the camera cannot scan it, choose **Link with phone number** and type the code on your phone. Kwebbol syncs chats after linking.
 
-Use the sidebar to select a chat or search for a contact. When no text field has the focus, `Shift+1` to `Shift+9` open the first nine chats in the list. `Escape` moves the focus from the message field to the chat list, and back. When no text field has the focus, press `/` to search chats, contacts and messages by plain words in the sidebar. `Up` and `Down` move through the results, `Enter` opens one, and `Ctrl+Enter` opens it while the search stays focused. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
+Use the sidebar to select a chat or search for a contact. In a chat with a number that is not in your contacts, choose **Save contact** to give it a name. The contact also appears on your phone. When no text field has the focus, `Shift+1` to `Shift+9` open the first nine chats in the list. `Escape` moves the focus from the message field to the chat list, and back. When no text field has the focus, press `/` to search chats, contacts and messages by plain words in the sidebar. `Up` and `Down` move through the results, `Enter` opens one, and `Ctrl+Enter` opens it while the search stays focused. Press `Ctrl+F` to search the open chat. Press `Enter` or `Shift+Enter` to move between matches.
 
 Press `Ctrl+K` for the command palette. Before you type, it shows your recent chats and searches and every command, such as muting the open chat, sending a poll or changing the theme. Type to find chats, commands, contacts and messages in one list. `Up` and `Down` move, `Enter` opens or runs, and `Escape` closes the palette.
 
@@ -67,6 +67,8 @@ You do not have to type filters in full. Press `Ctrl+K` again, or the button at 
 
 Press `Ctrl+S` to save a search under a name, and type that name to find it again. The empty palette shows your last searches. `Delete` or the cross removes one. Recent searches can be cleared and turned off in **Settings**.
 
+Settings also shows your picture, name and about text, and changes them there and on your phone.
+
 Open **Settings** with the gear at the top of the chat list, or with `Ctrl+,`, to enable 20% larger text or brighter secondary text. Accessibility switches can be reached with `Tab` and toggled with `Enter` or `Space`.
 
 Press `Ctrl` and `+` or `-` to zoom the whole window, and `Ctrl+0` for the normal size. Drag the edge of the chat list to change its width. Below a certain width it shows only pictures. `Ctrl+Shift+B` does the same from the keyboard, and double-clicking the edge restores the normal width.
@@ -83,6 +85,10 @@ To call someone, open the chat and choose the phone button. Incoming calls appea
 
 To keep a message at hand, move to it with the mouse or `Tab` and choose the star. Stars are private and sync with your phone. Type `is:starred` after `Ctrl+K` to find them. The pin next to it pins the message for everyone in the chat, for 24 hours, 7 days or 30 days. The last pinned message stays above the chat. Choose it to jump there.
 
+Choose **Message info** on a message you sent to see who received and read it, and when. The times are kept for messages from this version on and for what your phone sends with its history.
+
+Choose the sticker button next to the emoji button to send one of your recent or favourite stickers. They come from your phone when Kwebbol is linked and as you use them after that. `Left`, `Right`, `Up` and `Down` move, `Enter` sends and `F` adds or removes a favourite. A sticker in a chat has a button to send it again and a heart to save it as a favourite.
+
 To send a voice note, choose the microphone next to the message field or press `Ctrl+Shift+R`. You can pause, listen back, continue, delete or send. `Escape` pauses the recording. A paused recording stays in its chat until you send it, delete it or quit Kwebbol.
 
 To send files, choose **File** under the plus next to the message field, press `Ctrl+O`, drop them on the chat or paste them. They wait above the message field until you send. Text you type goes along with the first file. H.264 MP4 videos and GIFs play in the chat of the other person, which needs `ffmpeg` and `ffprobe`. Other videos are sent as files.
@@ -92,6 +98,10 @@ The plus also makes a poll and sends a contact or a location. `Up` and `Down` mo
 A link you type gets a preview with the title, description and picture of its page. It appears above the message field and goes along with the message. Only the first link gets one. Select the cross or press `Escape` to send the link without it, or turn off **Link previews** in Settings. If you send before the preview is ready, the message goes without it.
 
 To add an emoji, type a smiley such as `:-)`, type `:` and part of its name, or press `Ctrl+E` to search all of them. `Tab` or `Enter` inserts the selected name. Smileys can be left as text under **Convert smileys** in Settings.
+
+Choose the name at the top of a private chat for the contact info: picture, number, about text, the photos, videos, files and links shared in the chat, and the groups you are both in. Selecting a shared item shows its message. You can also mute, block or report from there.
+
+Choose the name at the top of a group to see its picture, description, members and admins. There you can copy the invite link when you are allowed to, and leave the group. Selecting a group invite link in a message shows the group name and how many members it has, with a button to join.
 
 The menu at the top right of a chat mutes it for 8 hours, a week or always, and changes the timer of disappearing messages. In some groups only admins can change that timer. In a private chat you can also block or report the person there. Kwebbol says what a report sends to WhatsApp before you confirm it. `Up` and `Down` move through the menu, and `Escape` goes back one step.
 

@@ -9,9 +9,7 @@ use crate::marked::{self, PinChange, PinFor};
 
 fn origin(state: &Shared, chat: &str, wire_id: &str) -> Result<(Option<Jid>, bool), String> {
     let (sender, from_me) = state
-        .lock()
-        .ok()
-        .and_then(|state| db::message_origin(&state.db, chat, wire_id))
+        .with(|state| db::message_origin(&state.db, chat, wire_id))
         .ok_or("the message is not stored on this computer")?;
     Ok((sender.parse::<Jid>().ok().filter(|_| !from_me), from_me))
 }

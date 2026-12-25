@@ -9,6 +9,7 @@ use crate::store::Store;
 use crate::ui::devices::DevicesPanel;
 use crate::ui::page::{heading, page, scroll_with_arrows};
 use crate::ui::parts::{icon_button, pressable, text_button};
+use crate::ui::profile::ProfilePanel;
 
 pub enum SettingsEvent {
     Closed,
@@ -19,6 +20,7 @@ pub enum SettingsEvent {
 pub struct SettingsPage {
     store: Entity<Store>,
     devices: Entity<DevicesPanel>,
+    profile: Entity<ProfilePanel>,
     confirm_unlink: bool,
     scroll: ScrollHandle,
     focus: FocusHandle,
@@ -33,9 +35,11 @@ impl SettingsPage {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let devices = cx.new(|cx| DevicesPanel::new(store.clone(), cx));
+        let profile = cx.new(|cx| ProfilePanel::new(store.clone(), window, cx));
         Self {
             store,
             devices,
+            profile,
             confirm_unlink: false,
             scroll: ScrollHandle::new(),
             focus,
@@ -198,6 +202,7 @@ impl SettingsPage {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
@@ -402,6 +407,7 @@ impl Render for SettingsPage {
             .flex_col()
             .gap(px(26.))
             .when(wide, |el| el.flex_1().min_w(px(0.)))
+            .when(linked, |el| el.child(self.profile.clone()))
             .child(
                 div()
                     .child(section("appearance", "Appearance"))

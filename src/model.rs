@@ -203,6 +203,7 @@ pub enum Media {
     Poll(PollInfo),
     ViewOnce(SharedString),
     Unsupported,
+    Notice(SharedString),
 }
 
 #[derive(Clone, Debug)]
@@ -279,6 +280,40 @@ pub struct Mention {
 pub struct Member {
     pub jid: SharedString,
     pub name: SharedString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMember {
+    pub name: SharedString,
+    pub number: SharedString,
+    pub tint: Tint,
+    pub admin: bool,
+    pub me: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupDetails {
+    pub description: SharedString,
+    pub members: Vec<GroupMember>,
+    pub invite_link: Option<SharedString>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupInvite {
+    pub name: SharedString,
+    pub members: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonGroup {
+    pub jid: SharedString,
+    pub name: SharedString,
+}
+
+impl GroupDetails {
+    pub fn includes_me(&self) -> bool {
+        self.members.iter().any(|member| member.me)
+    }
 }
 
 impl Message {
@@ -441,12 +476,13 @@ impl Media {
             Media::Poll(poll) => Some(format!("Poll: {}", poll.question).into()),
             Media::ViewOnce(label) => Some(label.clone()),
             Media::Unsupported => Some("This message can be seen on your phone".into()),
+            Media::Notice(line) => Some(line.clone()),
         }
     }
 
     pub fn icon(&self) -> Option<&'static str> {
         match self {
-            Media::None | Media::Unsupported => None,
+            Media::None | Media::Unsupported | Media::Notice(_) => None,
             Media::Photo | Media::Video { .. } | Media::Sticker | Media::ViewOnce(_) => Some("photo"),
             Media::Voice(_) => Some("mic"),
             Media::File(_) | Media::Contact { .. } | Media::Contacts(_) | Media::Poll(_) => Some("doc"),

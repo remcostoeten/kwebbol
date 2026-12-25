@@ -1,4 +1,7 @@
-use kwebbol::cards::{PollProblem, card_message, contact_jid, new_poll, shared_contact, vcard, vcard_number};
+use kwebbol::cards::{
+    PollProblem, card_message, contact_jid, new_poll, savable_number, shared_contact, vcard,
+    vcard_number,
+};
 use kwebbol::model::{Media, SharedContact};
 use whatsapp_rust::prelude::*;
 
@@ -101,4 +104,17 @@ fn every_contact_in_a_list_keeps_a_name_and_number() {
     assert_eq!(people, expected);
     assert!(matches!(Media::contacts(people.to_vec()), Media::Contacts(list) if list.len() == 2));
     assert!(matches!(Media::contacts(vec![people[0].clone()]), Media::Contact { .. }));
+}
+
+#[test]
+fn only_the_phone_number_of_a_person_can_be_saved() {
+    assert!(savable_number("31612345678@s.whatsapp.net"));
+    for jid in [
+        "0@s.whatsapp.net",
+        "123456789012345@lid",
+        "31612345678-1600000000@g.us",
+        "120363000000000000@g.us",
+    ] {
+        assert!(!savable_number(jid), "{jid}");
+    }
 }

@@ -14,6 +14,7 @@ pub use chat_menu::Report;
 use crate::db::{self, NameRank, StoredMessage, StoredSearch};
 use crate::call::CallUpdate;
 use crate::formatting::plain;
+use crate::links::invite_code;
 use crate::marked::Pin;
 use crate::mentions::wire_text;
 use crate::model::{
@@ -25,7 +26,13 @@ use crate::settings::{self, Settings};
 use crate::tray::{CallState, ConnectionState, MAX_UNREAD_ITEMS, NotificationSnooze, Snapshot, UnreadChat};
 use crate::wa::{self, Bridge, Command, Inbound, QuoteTarget};
 
+mod info;
+pub use info::InviteStep;
 mod marked;
+mod profile;
+mod receipts;
+mod removal;
+mod stickers;
 
 const NOTIFY_WITHIN_SECONDS: i64 = 120;
 
@@ -39,12 +46,14 @@ pub struct Notice {
 pub enum StoreEvent {
     Incoming(Vec<Notice>),
     Ringing(Notice),
+    Invite(String),
 }
 
 const RELOAD_AFTER: Duration = Duration::from_millis(400);
 const PREFETCH_AFTER: Duration = Duration::from_millis(600);
 const PREFETCHED_CHATS: usize = 8;
 const PROTECT_AFTER: Duration = Duration::from_secs(3);
+const TROUBLE_LINGERS: Duration = Duration::from_secs(30);
 const EVENT_BATCH: usize = 256;
 const SYNC_SILENT_FOR: Duration = Duration::from_secs(60);
 const AUTO_DOWNLOAD_WINDOW: usize = 40;
@@ -63,6 +72,15 @@ pub enum Link {
     Online,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum CodeLink {
+    #[default]
+    Idle,
+    Requesting,
+    Shown(SharedString),
+    Failed(SharedString),
+}
+
 struct Opened {
     db: Connection,
     chats: Vec<Chat>,
@@ -72,6 +90,7 @@ struct Opened {
     me: String,
     thread: Option<(ChatId, Vec<Message>)>,
     pins: Vec<Pin>,
+    drafts: Vec<(String, String)>,
 }
 
 type Opening = async_channel::Receiver<Result<Opened, String>>;
@@ -124,10 +143,11 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
     };
     Ok(Opened {
         linked: db::is_linked(&db),
-        me: db::meta(&db, "me_jid").unwrap_or_default(),
+        me: db::meta(&db, "my_name").unwrap_or_default(),
         thread,
         pins,
         searches: db::load_searches(&db).map_err(|error| error.to_string())?,
+        drafts: db::load_drafts(&db).map_err(|error| error.to_string())?,
         db,
         chats,
         contacts,
@@ -181,6 +201,8 @@ pub struct Store {
     drafts: HashMap<ChatId, SharedString>,
     linked: bool,
     qr: Option<SharedString>,
+    code_link: CodeLink,
+    code_turn: u64,
     link: Link,
     sync: HistorySync,
     me: SharedString,
@@ -190,7 +212,9 @@ pub struct Store {
     settings: Settings,
     error: Option<SharedString>,
     closed: Option<SharedString>,
-    startup: Option<(async_channel::Sender<Inbound>, async_channel::Receiver<Command>)>,
+    channels: (async_channel::Sender<Inbound>, async_channel::Receiver<Command>),
+    stopped: Option<SharedString>,
+    trouble: Option<SharedString>,
     call: Option<Call>,
     status_post: StatusPost,
     reload_generation: u64,
@@ -204,6 +228,10 @@ pub struct Store {
     pins: HashMap<ChatId, Vec<Pin>>,
     pin_generations: HashMap<ChatId, u64>,
     menu: chat_menu::MenuState,
+    info: info::InfoState,
+    receipts: receipts::ReceiptState,
+    stickers: stickers::StickerShelf,
+    profile: profile::Profile,
     snooze_wake: Option<Task<()>>,
 }
 
@@ -266,6 +294,8 @@ impl Store {
             drafts: HashMap::new(),
             linked: false,
             qr: None,
+            code_link: CodeLink::Idle,
+            code_turn: 0,
             link: Link::Connecting,
             sync: HistorySync::default(),
             me: SharedString::default(),
@@ -275,7 +305,9 @@ impl Store {
             settings,
             error: None,
             closed: None,
-            startup: Some((inbound_tx, command_rx)),
+            channels: (inbound_tx, command_rx),
+            stopped: None,
+            trouble: None,
             call: None,
             status_post: StatusPost::Draft,
             reload_generation: 0,
@@ -289,6 +321,10 @@ impl Store {
             pins: HashMap::new(),
             pin_generations: HashMap::new(),
             menu: Default::default(),
+            info: Default::default(),
+            receipts: Default::default(),
+            stickers: Default::default(),
+            profile: Default::default(),
             snooze_wake: None,
         };
         store.schedule_notification_snooze(cx);
@@ -330,6 +366,11 @@ impl Store {
                 self.index_chats();
                 self.contacts = opened.contacts;
                 self.searches = opened.searches;
+                self.drafts = opened
+                    .drafts
+                    .into_iter()
+                    .map(|(chat, text)| (chat.into(), text.into()))
+                    .collect();
                 self.contacts_revision = self.contacts_revision.wrapping_add(1);
                 self.linked = opened.linked;
                 self.me = opened.me.into();
@@ -346,10 +387,9 @@ impl Store {
                 if let Some(id) = self.current.clone() {
                     self.auto_download(&id, cx);
                 }
-                if let Some((inbound, commands)) = self.startup.take() {
-                    wa::start(inbound, commands);
-                }
+                self.connect();
                 self.prepare_for_use(cx);
+                self.reload_stickers(cx);
             }
             Err(error) => {
                 eprintln!("could not open the message database: {error}");
@@ -357,6 +397,37 @@ impl Store {
             }
         }
         self.changed(cx);
+    }
+
+    fn connect(&self) {
+        let (inbound, commands) = self.channels.clone();
+        wa::start(inbound, commands);
+    }
+
+    /**
+     * @name retry_connection
+     * @description Starts the WhatsApp connection again after it stopped. Commands sent in between are still waiting.
+     *
+     * @example
+     * store.retry_connection(cx);
+     */
+    pub fn retry_connection(&mut self, cx: &mut Context<Self>) {
+        if self.stopped.take().is_some() {
+            self.link = Link::Connecting;
+            self.connect();
+            self.changed(cx);
+        }
+    }
+
+    /**
+     * @name stopped
+     * @description Says why Kwebbol gave up on the WhatsApp connection, if it did.
+     *
+     * @example
+     * let offline = store.stopped().is_some();
+     */
+    pub fn stopped(&self) -> Option<&SharedString> {
+        self.stopped.as_ref()
     }
 
     fn prepare_for_use(&self, cx: &mut Context<Self>) {
@@ -442,6 +513,42 @@ impl Store {
         }
         self.schedule_reload(false, cx);
         self.changed(cx);
+    }
+
+    fn forget_removed(&mut self, id: &str, wire_ids: &[String], gone: bool) {
+        self.next_thread_generation(id);
+        self.next_refresh_generation(id);
+        self.loading_threads.remove(id);
+        self.history_requested.remove(id);
+        if gone {
+            self.chats.retain(|chat| chat.id.as_ref() != id);
+            self.index_chats();
+            self.drafts.remove(id);
+            self.members.remove(id);
+            self.info.forget(id);
+            self.pins.remove(id);
+            self.pending_receipts.remove(id);
+            self.history_exhausted.remove(id);
+            self.newer_exhausted.remove(id);
+        } else if let Some(chat) = self.chat_mut(id) {
+            let wire_ids: HashSet<&str> = wire_ids.iter().map(String::as_str).collect();
+            let removed = |message: &Message| {
+                message
+                    .wire_id
+                    .as_ref()
+                    .is_some_and(|wire| wire_ids.contains(wire.as_str()))
+            };
+            chat.messages.retain(|message| !removed(message));
+            if chat.preview.as_ref().is_some_and(removed) {
+                chat.preview = None;
+            }
+        }
+        if self.current.as_deref() == Some(id) {
+            if gone {
+                self.current = None;
+            }
+            self.thread_revision = self.thread_revision.wrapping_add(1);
+        }
     }
 
     fn index_chats(&mut self) {
@@ -705,6 +812,10 @@ impl Store {
      * store.start_call(cx);
      */
     pub fn start_call(&mut self, cx: &mut Context<Self>) {
+        if self.stopped.is_some() {
+            self.report_error("Could not start the call. Connect to WhatsApp first.", cx);
+            return;
+        }
         let Some(chat) = self.current().filter(|chat| !chat.group && self.call.is_none()) else {
             return;
         };
@@ -877,6 +988,80 @@ impl Store {
         self.link
     }
 
+    pub fn code_link(&self) -> &CodeLink {
+        &self.code_link
+    }
+
+    /**
+     * @name request_link_code
+     * @description Asks WhatsApp for a code that links Kwebbol to the phone with this number.
+     *
+     * @example
+     * store.request_link_code("31612345678".into(), cx);
+     */
+    pub fn request_link_code(&mut self, number: String, cx: &mut Context<Self>) {
+        self.set_code_link(CodeLink::Requesting);
+        self.bridge.send(Command::LinkWithPhone { number });
+        self.changed(cx);
+    }
+
+    /**
+     * @name cancel_link_code
+     * @description Drops the linking code and connects again, so there is a fresh QR code to scan.
+     *
+     * @example
+     * store.cancel_link_code(cx);
+     */
+    pub fn cancel_link_code(&mut self, cx: &mut Context<Self>) {
+        if self.code_link != CodeLink::Idle {
+            self.set_code_link(CodeLink::Idle);
+            self.qr = None;
+            self.bridge.send(Command::CancelPhoneLink);
+            self.changed(cx);
+        }
+    }
+
+    fn set_code_link(&mut self, code_link: CodeLink) {
+        self.code_link = code_link;
+        self.code_turn = self.code_turn.wrapping_add(1);
+    }
+
+    // Some stream errors leave the connection open, so no reconnect clears their notice.
+    fn expire_trouble(&mut self, message: &SharedString, cx: &mut Context<Self>) {
+        if matches!(self.link, Link::Online) && self.trouble.as_ref() == Some(message) {
+            self.trouble = None;
+            if self.error.as_ref() == Some(message) {
+                self.error = None;
+            }
+            self.changed(cx);
+        }
+    }
+
+    fn fail_link_code(&mut self, problem: impl Into<SharedString>) {
+        if matches!(self.code_link, CodeLink::Requesting | CodeLink::Shown(_)) {
+            self.set_code_link(CodeLink::Failed(problem.into()));
+        }
+    }
+
+    fn show_link_code(&mut self, code: String, valid_for: Duration, cx: &mut Context<Self>) {
+        if self.code_link != CodeLink::Requesting {
+            return;
+        }
+        self.set_code_link(CodeLink::Shown(code.into()));
+        let turn = self.code_turn;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(valid_for).await;
+            this.update(cx, |store, cx| {
+                if store.code_turn == turn {
+                    store.fail_link_code("That code expired. Get a new one.");
+                    store.changed(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn syncing(&self) -> Option<Option<u32>> {
         self.sync.running()
     }
@@ -973,7 +1158,7 @@ impl Store {
             .collect();
         let connection = if self.opening() {
             ConnectionState::Connecting
-        } else if let Some(error) = &self.error {
+        } else if let Some(error) = self.stopped.as_ref().or(self.error.as_ref()) {
             ConnectionState::Error(error.to_string())
         } else if !self.linked {
             ConnectionState::NotLinked
@@ -1356,12 +1541,16 @@ impl Store {
 
     /**
      * @name open_outside
-     * @description Opens a downloaded file or a URL in another app, without holding up the window.
+     * @description Opens a downloaded file or a URL in another app, without holding up the window. A link to join a group stays in Kwebbol.
      *
      * @example
      * store.open_outside("https://example.com".into(), cx);
      */
     pub fn open_outside(&self, target: SharedString, cx: &mut Context<Self>) {
+        if let Some(code) = invite_code(&target) {
+            cx.emit(StoreEvent::Invite(code.to_string()));
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let opened = cx.background_executor().spawn(async move { open_path(&target) }).await;
             if let Err(error) = opened {
@@ -1382,11 +1571,7 @@ impl Store {
     pub fn open(&mut self, id: ChatId, draft: SharedString, cx: &mut Context<Self>) {
         if self.current.as_ref() != Some(&id) {
             if let Some(previous) = self.current.clone() {
-                if draft.trim().is_empty() {
-                    self.drafts.remove(&previous);
-                } else {
-                    self.drafts.insert(previous, draft);
-                }
+                self.keep_draft(&previous, draft);
             }
             self.current = Some(id.clone());
             self.thread_revision = self.thread_revision.wrapping_add(1);
@@ -1490,7 +1675,13 @@ impl Store {
             }
         };
         if older.is_empty() {
-            if server_response {
+            // The phone needs a real message to count back from. A chat of only group lines has none.
+            let anchored = self.chat(&id).is_some_and(|chat| {
+                chat.messages
+                    .iter()
+                    .any(|message| message.wire_id.is_some() && !matches!(message.media, Media::Notice(_)))
+            });
+            if server_response || !anchored {
                 self.history_exhausted.insert(id);
             } else if self.history_requested.insert(id.clone()) {
                 self.bridge.send(Command::FetchOlder { chat: id.to_string() });
@@ -1649,6 +1840,10 @@ impl Store {
         self.contacts.retain(|(known, _, _)| *known != jid);
         self.contacts.push((jid.clone(), name.clone(), NameRank::Contact as i64));
         self.contacts_revision = self.contacts_revision.wrapping_add(1);
+        if let Some(chat) = self.chat_mut(&jid).filter(|chat| !chat.group) {
+            chat.initials = crate::model::initials(&name);
+            chat.name = name.clone().into();
+        }
         self.bridge.send(Command::SaveContact { jid, name });
         self.changed(cx);
     }
@@ -1663,7 +1858,11 @@ impl Store {
                 tint: crate::model::tint_for(&jid),
                 name: label.into(),
                 group: jid.ends_with("@g.us"),
-                status: crate::model::phone_label(&jid).into(),
+                status: if jid.ends_with("@g.us") {
+                    "Group".into()
+                } else {
+                    crate::model::phone_label(&jid).into()
+                },
                 pinned: false,
                 muted: false,
                 unread: 0,
@@ -1840,8 +2039,37 @@ impl Store {
         self.changed(cx);
     }
 
-    pub fn take_draft(&mut self, id: &str) -> SharedString {
-        self.drafts.remove(id).unwrap_or_default()
+    /**
+     * @name keep_draft
+     * @description Remembers the unsent text of a chat, also after quitting. Blank text forgets it. It stays on this computer.
+     *
+     * @example
+     * store.keep_draft(&chat, "See you at".into());
+     */
+    pub fn keep_draft(&mut self, id: &str, text: SharedString) {
+        let text = if text.trim().is_empty() {
+            SharedString::default()
+        } else {
+            text
+        };
+        if self.drafts.get(id).cloned().unwrap_or_default() == text {
+            return;
+        }
+        if text.is_empty() {
+            self.drafts.remove(id);
+        } else {
+            self.drafts.insert(id.to_string().into(), text.clone());
+        }
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        let id = id.to_string();
+        crate::worker::run_later(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(error) = db::save_draft(&db, &id, &text) {
+                eprintln!("could not keep a draft: {error}");
+            }
+        });
     }
 
     /**
@@ -1877,6 +2105,13 @@ impl Store {
             self.read_held = true;
             return false;
         }
+        self.clear_unread(id)
+    }
+
+    fn clear_unread(&mut self, id: &str) -> bool {
+        let Some(chat) = self.chat_mut(id).filter(|chat| chat.unread > 0) else {
+            return false;
+        };
         let unread = chat.unread as usize;
         let loaded = chat.loaded;
         chat.unread = 0;
@@ -1896,6 +2131,39 @@ impl Store {
         true
     }
 
+    /**
+     * @name read_chat
+     * @description Marks a chat as read because you asked for it, also while the window is in the background.
+     *
+     * @example
+     * store.read_chat(&chat, cx);
+     */
+    pub fn read_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.clear_unread(id) {
+            self.prefetch(id, cx);
+            self.changed(cx);
+        }
+    }
+
+    /**
+     * @name reply_to_chat
+     * @description Sends a text to a chat that does not have to be open, and marks it as read. A draft in that chat stays.
+     *
+     * @example
+     * store.reply_to_chat(&chat, "On my way".into(), cx);
+     */
+    pub fn reply_to_chat(&mut self, id: &str, text: SharedString, cx: &mut Context<Self>) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.prefetch(id, cx);
+        if self.send_text(id.to_string().into(), text, None, Vec::new(), None, cx) {
+            self.read_chat(id, cx);
+        } else {
+            self.report_error("Could not send your reply. The chat is not there anymore.".to_string(), cx);
+        }
+    }
+
     fn send_receipts(&self, id: &str, count: usize) {
         let Some(chat) = self.chat(id) else {
             return;
@@ -1904,7 +2172,7 @@ impl Store {
             .messages
             .iter()
             .rev()
-            .filter(|m| !m.sender.is_me())
+            .filter(|m| !m.sender.is_me() && !matches!(m.media, Media::Notice(_)))
             .take(count)
             .filter_map(|m| {
                 let wire = m.wire_id.as_ref()?.to_string();
@@ -2029,7 +2297,6 @@ impl Store {
             starred: false,
         });
         self.thread_revision = self.thread_revision.wrapping_add(1);
-        self.drafts.remove(&chat_id);
         self.bridge.send(Command::Send {
             chat: chat_id.to_string(),
             text: text.to_string(),
@@ -2255,8 +2522,13 @@ impl Store {
         else {
             return;
         };
-        found.delivery = Delivery::Pending;
         let command = match (&found.media, found.attachment.as_ref().and_then(|a| a.path.clone())) {
+            (Media::Sticker, Some(path)) => Command::Sticker(wa::StickerRequest::Send {
+                chat: chat_id.to_string(),
+                path: path.to_string(),
+                local: message,
+                quote: None,
+            }),
             (Media::None, _) => Command::Send {
                 chat: chat_id.to_string(),
                 text: found.text.to_string(),
@@ -2283,6 +2555,7 @@ impl Store {
             },
             _ => return,
         };
+        found.delivery = Delivery::Pending;
         self.bridge.send(command);
         self.changed(cx);
     }
@@ -2392,19 +2665,28 @@ impl Store {
         match event {
             Inbound::Connecting
             | Inbound::Online
-            | Inbound::Avatar { .. }
             | Inbound::Syncing(_)
             | Inbound::Synced
+            | Inbound::Stopped(_)
             | Inbound::Me(_) => Touched::LIST,
             Inbound::Presence { .. }
+            | Inbound::LinkCode { .. }
+            | Inbound::LinkCodeFailed(_)
             | Inbound::Reload
             | Inbound::History
             | Inbound::Thread(_)
             | Inbound::Error(_)
+            | Inbound::Trouble(_)
             | Inbound::Call(_)
             | Inbound::Members { .. }
+            | Inbound::MembersChanged(_)
+            | Inbound::Info(_)
+            | Inbound::Profile(_)
+            | Inbound::Recipients { .. }
+            | Inbound::Stickers
             | Inbound::StatusPosted(_) => Touched::NEITHER,
-            Inbound::Receipt { chat, .. }
+            Inbound::Avatar { chat, .. }
+            | Inbound::Receipt { chat, .. }
             | Inbound::Typing { chat, .. }
             | Inbound::SendResult { chat, .. } => in_chat(chat),
             Inbound::FileSent { chat, .. } | Inbound::Downloaded { chat, .. } => Touched {
@@ -2416,6 +2698,8 @@ impl Store {
             | Inbound::LoggedOut
             | Inbound::Messages(_)
             | Inbound::Changed(_)
+            | Inbound::Removed { .. }
+            | Inbound::Restore(_)
             | Inbound::ChatMenu(_) => Touched::EVERYTHING,
         }
     }
@@ -2429,10 +2713,23 @@ impl Store {
             Inbound::Linked => {
                 self.linked = true;
                 self.qr = None;
+                self.set_code_link(CodeLink::Idle);
             }
-            Inbound::Connecting => self.link = Link::Connecting,
+            Inbound::LinkCode { code, valid_for } => self.show_link_code(code, valid_for, cx),
+            Inbound::LinkCodeFailed(problem) => self.fail_link_code(problem),
+            Inbound::Connecting => {
+                self.link = Link::Connecting;
+                if !self.linked && matches!(self.code_link, CodeLink::Shown(_)) {
+                    self.fail_link_code("The connection dropped, so that code no longer works. Get a new one.");
+                }
+            }
             Inbound::Online => {
                 self.link = Link::Online;
+                if let Some(trouble) = self.trouble.take()
+                    && self.error.as_ref() == Some(&trouble)
+                {
+                    self.error = None;
+                }
                 self.bridge.send(Command::FetchAvatars);
                 self.refresh_people();
                 if let Some(id) = &self.current {
@@ -2446,16 +2743,25 @@ impl Store {
             }
             Inbound::Avatar { chat, path } => {
                 if let Some(chat) = self.chat_mut(&chat) {
-                    chat.avatar = Some(path.into());
+                    chat.avatar = path.map(Into::into);
                 }
             }
             Inbound::Members { chat, members } => {
                 self.members.insert(chat.into(), members);
             }
+            Inbound::MembersChanged(chat) => {
+                self.follow_members(&chat);
+                if self.members.contains_key(chat.as_str())
+                    || self.current.as_deref() == Some(chat.as_str())
+                {
+                    self.bridge.send(Command::FetchMembers { chat });
+                }
+            }
             Inbound::LoggedOut => {
                 self.members.clear();
                 self.linked = false;
                 self.qr = None;
+                self.set_code_link(CodeLink::Idle);
                 self.chats.clear();
                 self.positions.clear();
                 self.contacts.clear();
@@ -2471,6 +2777,11 @@ impl Store {
                 self.newer_exhausted.clear();
                 self.pins.clear();
                 self.menu = Default::default();
+                self.info = Default::default();
+                self.receipts = Default::default();
+                self.stickers = Default::default();
+                self.profile = Default::default();
+                self.me = SharedString::default();
                 self.thread_revision = self.thread_revision.wrapping_add(1);
             }
             Inbound::Syncing(progress) => {
@@ -2485,9 +2796,21 @@ impl Store {
                 })
                 .detach();
             }
-            Inbound::Synced => self.sync.finish(),
+            Inbound::Synced => {
+                self.sync.finish();
+                self.bridge.send(Command::RetryReads);
+                self.reload_stickers(cx);
+            }
             Inbound::Me(name) => self.me = name.into(),
-            Inbound::Messages(messages) => self.receive(messages, cx),
+            Inbound::Messages(messages) => {
+                let used_sticker = messages
+                    .iter()
+                    .any(|stored| stored.message.sender.is_me() && matches!(stored.message.media, Media::Sticker));
+                if used_sticker {
+                    self.reload_stickers(cx);
+                }
+                self.receive(messages, cx)
+            }
             Inbound::FileSent {
                 chat,
                 local,
@@ -2530,6 +2853,7 @@ impl Store {
                 }
             }
             Inbound::Receipt { chat, ids, delivery } => {
+                self.follow_receipts(&chat, &ids, cx);
                 if let Some(chat) = self.chat_mut(&chat) {
                     let matches = |m: &Message| {
                         m.sender.is_me()
@@ -2552,9 +2876,35 @@ impl Store {
                     self.thread_revision = self.thread_revision.wrapping_add(1);
                 }
             }
+            Inbound::Removed {
+                chat,
+                wire_ids,
+                gone,
+            } => {
+                self.forget_removed(&chat, &wire_ids, gone);
+                self.schedule_reload(false, cx);
+            }
+            Inbound::Restore(chat) => self.restore_removed(&chat, cx),
             Inbound::Reload => self.schedule_reload(false, cx),
-            Inbound::History => self.schedule_reload(true, cx),
+            Inbound::History => {
+                self.schedule_reload(true, cx);
+                self.reload_stickers(cx);
+            }
             Inbound::Error(message) => self.error = Some(message.into()),
+            Inbound::Stopped(reason) => {
+                self.stopped = Some(reason.into());
+                self.fail_link_code("Kwebbol is not connected to WhatsApp. Connect first, then get a code.");
+            }
+            Inbound::Trouble(message) => {
+                let message: SharedString = message.into();
+                self.trouble = Some(message.clone());
+                self.error = self.trouble.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(TROUBLE_LINGERS).await;
+                    this.update(cx, |store, cx| store.expire_trouble(&message, cx)).ok();
+                })
+                .detach();
+            }
             Inbound::Call(update) => self.apply_call(update, cx),
             Inbound::StatusPosted(posted) => {
                 self.status_post = match posted {
@@ -2625,6 +2975,12 @@ impl Store {
                 }
             }
             Inbound::ChatMenu(answer) => self.apply_menu(answer),
+            Inbound::Info(answer) => self.apply_info(answer),
+            Inbound::Stickers => self.reload_stickers(cx),
+            Inbound::Recipients { chat, wire_id, failed } => {
+                self.apply_recipients(&chat, &wire_id, failed, cx)
+            }
+            Inbound::Profile(answer) => self.apply_profile(answer),
         }
     }
 
@@ -2665,13 +3021,15 @@ impl Store {
             if duplicate {
                 continue;
             }
-            if !message.sender.is_me() {
+            let from_someone =
+                !message.sender.is_me() && !matches!(message.media, Media::Notice(_));
+            if from_someone {
                 if is_current {
                     read_now.push(stored.chat.clone());
                 }
                 chat.unread += 1;
             }
-            if !message.sender.is_me()
+            if from_someone
                 && !chat.muted
                 && crate::model::unix_seconds(message.sent_at) >= fresh_after
             {
@@ -2769,6 +3127,7 @@ impl Store {
                 return;
             }
         };
+        let first_chats = self.chats.is_empty();
         let mut previous: HashMap<ChatId, Chat> = std::mem::replace(&mut self.chats, chats)
             .into_iter()
             .map(|chat| (chat.id.clone(), chat))
@@ -2794,7 +3153,7 @@ impl Store {
             self.chats.push(chat);
             self.index_chats();
         }
-        if self.current.is_none() {
+        if self.current.is_none() && first_chats {
             self.current = self.visible(Filter::All, "").first().cloned();
         }
         if self.current != previous_current {

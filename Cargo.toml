@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 async-channel = "2"
+base64 = "0.22"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 chacha20poly1305 = "0.11.0"
 cpal = "0.18.2"
@@ -19,7 +20,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "crypto-rust", "sync-secret-service", "windows-native"] }
 libsqlite3-sys = { version = "0.40.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
-# rcgen 0.14.11 made P-384 the default key, which rtc-dtls 0.21.1 rejects, so calls cannot connect
+# rcgen 0.14.11 made P-384 the default key, which rtc-dtls 0.21.1 rejects. See vendor/PATCHES.md
 rcgen = { version = "=0.14.10", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,9 +32,11 @@ whatsapp-rust = { version = "0.8.0", default-features = false, features = ["sign
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
+futures-lite = "2"
 gpui_linux = { package = "gpui-pre-linux", version = "0.3.16", default-features = false }
 ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }
 notify-rust = { version = "4.19.0", features = ["images_no_default_features"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.28.0", default-features = false }

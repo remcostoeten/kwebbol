@@ -8,25 +8,37 @@ use rusqlite::Connection;
 use gpui_kit::SharedString;
 use whatsapp_rust::UploadOptions;
 use whatsapp_rust::features::{MediaReuploadRequest, PollRef, PollVoteCiphertext, PresencePolicy};
+use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::{MessageId as MessageId_, MessageSecret};
 use whatsapp_rust::wacore::media_retry::MediaRetryResult;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::call::CallAction;
-use whatsapp_rust::types::events::UnavailableType;
+use whatsapp_rust::types::events::{LazyHistorySync, UnavailableType};
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::waproto::whatsapp::message::extended_text_message::FontType;
-use whatsapp_rust::{StatusPrivacySetting, StatusSendOptions};
+use whatsapp_rust::{GroupParticipant, StatusPrivacySetting, StatusSendOptions};
 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 use whatsapp_rust::wacore_binary::JidExt;
 
 mod marked;
 mod chat_menu;
+mod groups;
+mod info;
+mod profile;
+mod receipts;
+mod removal;
+mod stickers;
 
 pub use chat_menu::{MenuAnswer, MenuRequest};
+pub use info::{InfoAnswer, InfoRequest, Membership};
+pub use profile::{ProfileAnswer, ProfileRequest};
+pub use removal::Removal;
+pub use stickers::StickerRequest;
 
 use crate::call::{CallUpdate, Calls};
 use crate::cards::{card_message, selectable, shared_contact};
+use crate::connection::{Failure, failure, link_code_problem};
 use crate::db::{self, ChatPatch, MediaKeys, NameRank, StoredMessage};
 use crate::marked::{PinChange, PinFor, note_pin, note_star, pins_in_history, read_pin, save_pin, set_star};
 use crate::mentions::{show_names, user_of, wire_text};
@@ -38,10 +50,12 @@ use crate::model::{
 };
 
 const RECONNECT_AFTER: Duration = Duration::from_secs(5);
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const AVATAR_TIMEOUT: Duration = Duration::from_secs(30);
 const AVATAR_RETRY: Duration = Duration::from_secs(600);
 const HISTORY_BATCH: usize = 2000;
 const STATUS_BACKGROUND: u32 = 0xFFB8693A;
+const UNNAMED: &str = "Kwebbol";
 
 pub struct QuoteTarget {
     pub wire_id: String,
@@ -89,6 +103,10 @@ pub enum Command {
     FetchMembers {
         chat: String,
     },
+    Recipients {
+        chat: String,
+        wire_id: String,
+    },
     Edit {
         chat: String,
         wire_id: String,
@@ -134,6 +152,11 @@ pub enum Command {
     MarkUnread {
         chat: String,
     },
+    RetryReads,
+    LinkWithPhone {
+        number: String,
+    },
+    CancelPhoneLink,
     Presence {
         hidden: bool,
     },
@@ -184,6 +207,10 @@ pub enum Command {
         pinned_for: Option<PinFor>,
     },
     ChatMenu(MenuRequest),
+    Info(InfoRequest),
+    Sticker(StickerRequest),
+    Profile(ProfileRequest),
+    Remove(Removal),
     SaveContact {
         jid: String,
         name: String,
@@ -197,6 +224,11 @@ pub enum Command {
 
 pub enum Inbound {
     Qr(String),
+    LinkCode {
+        code: String,
+        valid_for: Duration,
+    },
+    LinkCodeFailed(String),
     Linked,
     Connecting,
     Online,
@@ -221,6 +253,11 @@ pub enum Inbound {
         ids: Vec<String>,
         delivery: Delivery,
     },
+    Recipients {
+        chat: String,
+        wire_id: String,
+        failed: bool,
+    },
     Typing {
         chat: String,
         typing: bool,
@@ -234,23 +271,35 @@ pub enum Inbound {
     },
     Avatar {
         chat: String,
-        path: String,
+        path: Option<String>,
     },
     Members {
         chat: String,
         members: Vec<Member>,
     },
+    MembersChanged(String),
     Downloaded {
         chat: String,
         wire_id: String,
         path: Option<String>,
     },
+    Removed {
+        chat: String,
+        wire_ids: Vec<String>,
+        gone: bool,
+    },
+    Restore(String),
     Reload,
     History,
     Error(String),
+    Stopped(String),
+    Trouble(String),
     Call(CallUpdate),
     StatusPosted(Result<usize, String>),
     ChatMenu(MenuAnswer),
+    Info(InfoAnswer),
+    Stickers,
+    Profile(ProfileAnswer),
 }
 
 #[derive(Clone)]
@@ -260,7 +309,9 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn send(&self, command: Command) {
-        self.commands.try_send(command).ok();
+        if let Err(error) = self.commands.try_send(command) {
+            eprintln!("could not hand a command to WhatsApp: {error}");
+        }
     }
 }
 
@@ -281,9 +332,112 @@ struct State {
     aliases: HashMap<String, String>,
     named_groups: std::collections::HashSet<String>,
     me: String,
+    erased: u64,
+    meanwhile: Meanwhile,
 }
 
-type Shared = Arc<Mutex<State>>;
+#[derive(Default)]
+struct Meanwhile {
+    imports: usize,
+    unread: HashMap<String, Unread>,
+    redo: Vec<Box<dyn Fn(&Connection) + Send>>,
+    votes: Vec<PendingVote>,
+}
+
+#[derive(Default)]
+struct Unread {
+    replaces_history: bool,
+    count: u32,
+}
+
+impl State {
+    // History that is still being imported holds older values, so a live change is applied again after it.
+    fn change<T: 'static>(&mut self, change: impl Fn(&Connection) -> T + Send + 'static) -> T {
+        let done = change(&self.db);
+        if self.meanwhile.imports > 0 {
+            self.meanwhile.redo.push(Box::new(move |db: &Connection| {
+                change(db);
+            }));
+        }
+        done
+    }
+
+    fn count_unread(&mut self, chat: &str) -> rusqlite::Result<()> {
+        if self.meanwhile.imports > 0 {
+            self.meanwhile.unread.entry(chat.to_string()).or_default().count += 1;
+        }
+        db::add_unread(&self.db, chat, 1)
+    }
+
+    fn marked(&mut self, chat: &str, count: u32) {
+        if self.meanwhile.imports > 0 {
+            let unread = Unread { replaces_history: true, count };
+            self.meanwhile.unread.insert(chat.to_string(), unread);
+        }
+    }
+
+    fn unread_after_history(&self, chat: &str, earlier: Option<u32>) -> Option<u32> {
+        match self.meanwhile.unread.get(chat) {
+            Some(unread) if unread.replaces_history => Some(unread.count),
+            Some(unread) => earlier.map(|earlier| earlier.saturating_add(unread.count)),
+            None => earlier,
+        }
+    }
+
+    fn expect_history(&mut self) -> u64 {
+        self.meanwhile.imports += 1;
+        self.erased
+    }
+
+    fn history_written(&mut self, erased: u64) -> Vec<PendingVote> {
+        if erased != self.erased {
+            return Vec::new();
+        }
+        for change in &self.meanwhile.redo {
+            change(&self.db);
+        }
+        let votes = std::mem::take(&mut self.meanwhile.votes);
+        self.meanwhile.imports -= 1;
+        if self.meanwhile.imports == 0 {
+            self.meanwhile = Meanwhile::default();
+        }
+        votes
+    }
+
+    fn erase(&mut self) -> rusqlite::Result<()> {
+        self.erased += 1;
+        self.meanwhile = Meanwhile::default();
+        db::clear_account(&self.db)
+    }
+}
+
+struct Database {
+    state: tokio::sync::Mutex<State>,
+    importing: tokio::sync::Mutex<()>,
+}
+
+impl Database {
+    fn with<T>(&self, work: impl FnOnce(&mut State) -> T) -> T {
+        tokio::task::block_in_place(|| {
+            let mut state = self.state.blocking_lock();
+            // A panic in a history import leaves its transaction open.
+            db::end_batch(&state.db).ok();
+            work(&mut *state)
+        })
+    }
+
+    fn history_part(&self, erased: u64, work: impl FnOnce(&mut State)) -> Option<rusqlite::Result<()>> {
+        self.with(|state| {
+            (state.erased == erased).then(|| {
+                db::begin_batch(&state.db).ok();
+                work(&mut *state);
+                db::end_batch(&state.db)
+            })
+        })
+    }
+}
+
+type Shared = Arc<Database>;
 
 /**
  * @name start
@@ -295,59 +449,84 @@ type Shared = Arc<Mutex<State>>;
  * start(inbound_tx, commands);
  */
 pub fn start(inbound: ChannelSender<Inbound>, command_rx: Receiver<Command>) {
-    std::thread::Builder::new()
+    let spare = inbound.clone();
+    let spawned = std::thread::Builder::new()
         .name("whatsapp".into())
         .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
+            let reason = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("could not start the WhatsApp runtime: {error}");
-                    return;
-                }
+                Ok(runtime) => runtime.block_on(run(inbound.clone(), command_rx)),
+                Err(error) => not_started("Could not start the connection to WhatsApp", error),
             };
-            runtime.block_on(run(inbound, command_rx));
-        })
-        .ok();
+            report_stop(&inbound, reason);
+        });
+    if let Err(error) = spawned {
+        report_stop(&spare, not_started("Could not start the connection to WhatsApp", error));
+    }
 }
 
-async fn run(inbound: ChannelSender<Inbound>, commands: Receiver<Command>) {
+fn not_started(problem: &str, error: impl std::fmt::Display) -> String {
+    format!("{problem}: {error}. Nothing is sent or received until this is fixed.")
+}
+
+fn report_stop(inbound: &ChannelSender<Inbound>, reason: String) {
+    eprintln!("{reason}");
+    inbound.try_send(Inbound::Stopped(reason)).ok();
+}
+
+enum SessionEnd {
+    LoggedOut,
+    Retry,
+    Stopped(String),
+}
+
+#[derive(Default)]
+struct StopWatch(Mutex<Option<String>>);
+
+impl EventHandler for StopWatch {
+    fn handle_event(&self, event: Arc<Event>) {
+        if let Some(Failure::Stops(message)) = failure(&event)
+            && let Ok(mut reason) = self.0.lock()
+        {
+            reason.get_or_insert(message);
+        }
+    }
+}
+
+async fn run(inbound: ChannelSender<Inbound>, commands: Receiver<Command>) -> String {
     let dir = db::data_dir();
     let db_key = match crate::security::data_key() {
         Ok(key) => key,
-        Err(error) => {
-            inbound.send(Inbound::Error(format!("Could not access the system keyring: {error}"))).await.ok();
-            return;
-        }
+        Err(error) => return not_started("Could not access the system keyring", error),
     };
     let db = match db::open_secure(&dir.join("messages.db"), &db_key) {
         Ok(db) => db,
-        Err(error) => {
-            eprintln!("could not open the message database: {error}");
-            inbound.send(Inbound::Error(format!("Could not open the message database: {error}"))).await.ok();
-            return;
-        }
+        Err(error) => return not_started("Could not open the message database", error),
     };
     let aliases = db::load_aliases(&db).unwrap_or_default().into_iter().collect();
     let me = db::meta(&db, "me_jid").unwrap_or_default();
-    let state: Shared = Arc::new(Mutex::new(State {
-        db,
-        aliases,
-        named_groups: Default::default(),
-        me,
-    }));
+    let state: Shared = Arc::new(Database {
+        state: tokio::sync::Mutex::new(State {
+            db,
+            aliases,
+            named_groups: Default::default(),
+            me,
+            erased: 0,
+            meanwhile: Meanwhile::default(),
+        }),
+        importing: tokio::sync::Mutex::new(()),
+    });
 
     loop {
         inbound.send(Inbound::Connecting).await.ok();
-        let logged_out = session(&dir, state.clone(), inbound.clone(), commands.clone()).await;
-        if logged_out {
-            remove_session(&dir);
-            continue;
+        match session(&dir, state.clone(), inbound.clone(), commands.clone()).await {
+            SessionEnd::LoggedOut => remove_session(&dir),
+            SessionEnd::Retry => tokio::time::sleep(RECONNECT_AFTER).await,
+            SessionEnd::Stopped(reason) => return reason,
         }
-        tokio::time::sleep(RECONNECT_AFTER).await;
     }
 }
 
@@ -362,18 +541,18 @@ async fn session(
     state: Shared,
     inbound: ChannelSender<Inbound>,
     commands: Receiver<Command>,
-) -> bool {
+) -> SessionEnd {
     let path = dir.join("session.db");
     let session_key = match crate::security::data_key() {
         Ok(key) => key,
         Err(error) => {
             inbound.send(Inbound::Error(format!("Could not access the system keyring: {error}"))).await.ok();
-            return false;
+            return SessionEnd::Retry;
         }
     };
     if let Err(error) = crate::security::protect_database(&path, &session_key) {
         inbound.send(Inbound::Error(format!("Could not encrypt the WhatsApp session: {error}"))).await.ok();
-        return false;
+        return SessionEnd::Retry;
     }
     let sql_key = crate::security::sqlcipher_key(&session_key);
     let config = whatsapp_rust::store::SqliteDatabaseConfig::default().with_connection_init(move |connection| {
@@ -386,7 +565,7 @@ async fn session(
         Err(error) => {
             eprintln!("could not open the session store: {error}");
             inbound.send(Inbound::Error(format!("Could not open the WhatsApp session: {error}"))).await.ok();
-            return false;
+            return SessionEnd::Retry;
         }
     };
     let store = database.store(1);
@@ -396,9 +575,11 @@ async fn session(
     let handler_logged_out = logged_out.clone();
     let calls: Arc<std::sync::OnceLock<Calls>> = Arc::default();
     let handler_calls = calls.clone();
+    // The builder replaces the stored name on every start, so it gets your own name back.
+    let my_name = state.with(|state| db::meta(&state.db, "my_name"));
     let bot = Bot::builder()
         .with_backend(store)
-        .with_push_name("Kwebbol")
+        .with_push_name(my_name.unwrap_or_else(|| UNNAMED.to_string()))
         .on_event(move |event, client| {
             let state = handler_state.clone();
             let inbound = handler_inbound.clone();
@@ -417,10 +598,12 @@ async fn session(
         Err(error) => {
             eprintln!("could not start WhatsApp: {error}");
             inbound.send(Inbound::Error(format!("Could not start WhatsApp: {error}"))).await.ok();
-            return false;
+            return SessionEnd::Retry;
         }
     };
     let client = bot.client();
+    let stop_watch = Arc::new(StopWatch::default());
+    let _watching = client.subscribe_handler(stop_watch.clone());
     if crate::plus::current().hide_online {
         client.set_presence_policy(PresencePolicy::Manual);
     }
@@ -430,7 +613,13 @@ async fn session(
     handle.await;
     worker.abort();
     calls.hang_up();
-    logged_out.load(std::sync::atomic::Ordering::SeqCst)
+    if logged_out.load(std::sync::atomic::Ordering::SeqCst) {
+        return SessionEnd::LoggedOut;
+    }
+    match stop_watch.0.lock().ok().and_then(|mut reason| reason.take()) {
+        Some(reason) => SessionEnd::Stopped(reason),
+        None => SessionEnd::Retry,
+    }
 }
 
 async fn serve_commands(
@@ -443,11 +632,12 @@ async fn serve_commands(
 ) {
     let downloads = Arc::new(tokio::sync::Semaphore::new(3));
     let mut avatars = tokio::task::JoinSet::new();
+    let mut linking = tokio::task::JoinSet::new();
     while let Ok(command) = commands.recv().await {
         match command {
             Command::Send { chat, text, local, quote, mentions, link } => {
                 let sent_at = chrono::Local::now().timestamp();
-                let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
+                let me = state.with(|state| state.me.clone());
                 let local_quote = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
                 let (wire, mentioned) = wire_text(&text, &mentions);
                 let mut outgoing_message = reply_message(&wire, quote.as_ref(), &me, mentioned.clone());
@@ -486,7 +676,7 @@ async fn serve_commands(
                     .ok();
             }
             Command::SendFile { chat, path, voice, caption, quote, local } => {
-                let me = state.lock().map(|s| s.me.clone()).unwrap_or_default();
+                let me = state.with(|state| state.me.clone());
                 let context = quote.as_ref().map(|quote| quote_context(quote, &me));
                 let stored = quote.as_ref().map(|quote| stored_quote(&state, quote, &me));
                 let outgoing_file =
@@ -524,9 +714,7 @@ async fn serve_commands(
                     continue;
                 };
                 let as_document = state
-                    .lock()
-                    .ok()
-                    .and_then(|state| db::media_keys(&state.db, &from, &wire_id))
+                    .with(|state| db::media_keys(&state.db, &from, &wire_id))
                     .is_some_and(|keys| keys.kind == "document");
                 let path = match file.path {
                     Some(path) => Some(path),
@@ -585,17 +773,17 @@ async fn serve_commands(
                 for (id, sender) in items {
                     by_sender.entry(sender).or_default().push(id);
                 }
-                let hidden = crate::plus::current().hide_read;
                 for (sender, ids) in by_sender {
-                    let sender = sender.and_then(|s| s.parse::<Jid>().ok());
-                    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                    if !hidden {
-                        client.mark_as_read(&jid, sender.as_ref(), &refs).await.ok();
-                    } else if !jid.is_group() {
-                        mark_read_quietly(&client, &jid, &refs).await;
+                    if !send_read_receipts(&client, &jid, sender.as_deref(), &ids).await {
+                        let kept = store_locally(&state, |db| {
+                            db::keep_unsent_receipts(db, &chat, sender.as_deref(), &ids)
+                        });
+                        if let Err(error) = kept {
+                            eprintln!("could not keep read receipts for later: {error}");
+                        }
                     }
                 }
-                client.chat_actions().mark_chat_as_read(&jid, true, None).await.ok();
+                mark_chat(&client, &state, &chat, true).await;
             }
             Command::Pin { chat, pinned } => {
                 if let Ok(jid) = chat.parse::<Jid>() {
@@ -649,7 +837,8 @@ async fn serve_commands(
                 };
                 match edited {
                     Ok(()) => {
-                        if let Err(error) = store_locally(&state, |db| db::apply_edit(db, &chat, &wire_id, &text)) {
+                        let at = chat.clone();
+                        if let Err(error) = state.with(|state| state.change(move |db| db::apply_edit(db, &at, &wire_id, &text))) {
                             report(&inbound, format!("Message was edited but the local copy could not be updated: {error}")).await;
                         }
                     }
@@ -671,7 +860,8 @@ async fn serve_commands(
                 };
                 match revoked {
                     Ok(()) => {
-                        if let Err(error) = store_locally(&state, |db| db::apply_revoke(db, &chat, &wire_id, false)) {
+                        let at = chat.clone();
+                        if let Err(error) = state.with(|state| state.change(move |db| db::apply_revoke(db, &at, &wire_id, false))) {
                             report(&inbound, format!("Message was deleted but the local copy could not be updated: {error}")).await;
                         }
                     }
@@ -697,7 +887,7 @@ async fn serve_commands(
                 }
             }
             Command::FetchOlder { chat } => {
-                let oldest = state.lock().ok().and_then(|s| db::oldest_message(&s.db, &chat));
+                let oldest = state.with(|state| db::oldest_message(&state.db, &chat));
                 if let (Ok(jid), Some((id, from_me, ts))) = (chat.parse::<Jid>(), oldest) {
                     client
                         .fetch_message_history(&jid, &id, from_me, ts * 1000, 50)
@@ -718,7 +908,7 @@ async fn serve_commands(
                         report(&inbound, format!("Could not change the archive on your other devices: {error}")).await;
                     }
                 }
-                if let Err(error) = store_locally(&state, |db| db::set_archived(db, &chat, archived)) {
+                if let Err(error) = state.with(|state| state.change(move |db| db::set_archived(db, &chat, archived))) {
                     report(&inbound, format!("Could not save the archive change: {error}")).await;
                 }
             }
@@ -732,6 +922,9 @@ async fn serve_commands(
                     }
                 });
             }
+            Command::Recipients { chat, wire_id } => {
+                receipts::gather(chat, wire_id, &client, &state, &inbound);
+            }
             Command::FetchAvatars => {
                 let client = client.clone();
                 let state = state.clone();
@@ -743,25 +936,29 @@ async fn serve_commands(
                 logged_out.store(true, std::sync::atomic::Ordering::SeqCst);
                 let outcome = client.logout().await;
                 eprintln!("unlinked: {outcome:?}");
-                if let Err(error) = store_locally(&state, db::clear_account) {
+                if let Err(error) = state.with(State::erase) {
                     report(&inbound, format!("Could not remove your local messages: {error}")).await;
                 }
                 inbound.send(Inbound::LoggedOut).await.ok();
             }
             Command::Presence { hidden } => {
-                let presence = client.presence();
                 if hidden {
                     client.set_presence_policy(PresencePolicy::Manual);
-                    presence.set_unavailable().await.ok();
                 } else {
                     client.set_presence_policy(PresencePolicy::Automatic);
-                    presence.set_available().await.ok();
                 }
+                announce_presence(&client, hidden).await;
             }
-            Command::MarkUnread { chat } => {
-                if let Ok(jid) = chat.parse::<Jid>() {
-                    client.chat_actions().mark_chat_as_read(&jid, false, None).await.ok();
-                }
+            Command::MarkUnread { chat } => mark_chat(&client, &state, &chat, false).await,
+            Command::RetryReads => retry_reads(&client, &state).await,
+            Command::LinkWithPhone { number } => {
+                linking.abort_all();
+                linking.spawn(request_link_code(client.clone(), number, inbound.clone()));
+            }
+            Command::CancelPhoneLink => {
+                linking.abort_all();
+                client.cancel_pair_code().await;
+                client.reconnect_immediately().await;
             }
             Command::StartCall { chat, microphone } => calls.dial(chat, microphone),
             Command::AcceptCall { call_id, microphone } => calls.accept(&call_id, microphone),
@@ -785,6 +982,10 @@ async fn serve_commands(
                 inbound.send(Inbound::Thread(chat)).await.ok();
             }
             Command::ChatMenu(request) => chat_menu::run(request, &client, &state, &inbound).await,
+            Command::Info(request) => info::run(request, &client, &state, &inbound).await,
+            Command::Sticker(request) => stickers::run(request, &client, &state, &inbound).await,
+            Command::Profile(request) => profile::run(request, &client, &state, &inbound),
+            Command::Remove(removal) => removal::run(removal, &client, &state, &inbound).await,
             Command::SaveContact { jid, name } => {
                 if let Err(error) = save_contact(&client, &state, &jid, &name).await {
                     report(&inbound, format!("Could not save the contact: {error}")).await;
@@ -803,14 +1004,93 @@ async fn serve_commands(
     }
 }
 
+async fn send_read_receipts(client: &Arc<Client>, chat: &Jid, sender: Option<&str>, ids: &[String]) -> bool {
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    if crate::plus::current().hide_read {
+        return chat.is_group() || mark_read_quietly(client, chat, &refs).await;
+    }
+    let sender = sender.and_then(|sender| sender.parse::<Jid>().ok());
+    client
+        .mark_as_read(chat, sender.as_ref(), &refs)
+        .await
+        .map_err(|error| eprintln!("could not send read receipts: {error}"))
+        .is_ok()
+}
+
+async fn mark_chat(client: &Arc<Client>, state: &Shared, chat: &str, read: bool) {
+    let Ok(jid) = chat.parse::<Jid>() else {
+        return;
+    };
+    let sent = client.chat_actions().mark_chat_as_read(&jid, read, None).await;
+    if let Err(error) = &sent {
+        eprintln!("could not mark a chat on your other devices: {error}");
+    }
+    let kept = store_locally(state, |db| match &sent {
+        Ok(_) => db::drop_unsent_mark(db, chat),
+        Err(_) => db::keep_unsent_mark(db, chat, read),
+    });
+    if let Err(error) = kept {
+        eprintln!("could not keep a read change for later: {error}");
+    }
+    state.with(|state| state.marked(chat, u32::from(!read)));
+}
+
+async fn retry_reads(client: &Arc<Client>, state: &Shared) {
+    let (receipts, marks) = state.with(|state| {
+        let receipts = db::unsent_receipts(&state.db).unwrap_or_default();
+        (receipts, db::unsent_marks(&state.db).unwrap_or_default())
+    });
+    for unsent in receipts {
+        let Ok(jid) = unsent.chat.parse::<Jid>() else {
+            continue;
+        };
+        if send_read_receipts(client, &jid, unsent.sender.as_deref(), &unsent.ids).await {
+            let dropped = store_locally(state, |db| db::drop_unsent_receipts(db, &unsent.chat, &unsent.ids));
+            if let Err(error) = dropped {
+                eprintln!("could not forget sent read receipts: {error}");
+            }
+        }
+    }
+    for (chat, read) in marks {
+        mark_chat(client, state, &chat, read).await;
+    }
+}
+
+async fn announce_presence(client: &Arc<Client>, hidden: bool) {
+    let presence = client.presence();
+    let sent = if hidden {
+        presence.set_unavailable().await
+    } else {
+        presence.set_available().await
+    };
+    if let Err(error) = sent {
+        eprintln!("could not set your online status, it is set again after a reconnect: {error}");
+    }
+}
+
+async fn request_link_code(client: Arc<Client>, number: String, inbound: ChannelSender<Inbound>) {
+    if let Err(error) = client.wait_for_socket_ready(SOCKET_TIMEOUT).await {
+        eprintln!("could not get a linking code: {error}");
+        inbound.send(Inbound::LinkCodeFailed(link_code_problem(None).to_string())).await.ok();
+        return;
+    }
+    // A code that is still valid would make the new request fail.
+    client.cancel_pair_code().await;
+    let options = PairCodeOptions {
+        phone_number: number,
+        ..Default::default()
+    };
+    // Both the code and a failure arrive as events.
+    client.pair_with_code(options).await.ok();
+}
+
 async fn report(inbound: &ChannelSender<Inbound>, message: String) {
     eprintln!("{message}");
     inbound.send(Inbound::Error(message)).await.ok();
 }
 
 fn store_locally(state: &Shared, change: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> Result<(), String> {
-    let state = state.lock().map_err(|_| "local storage is unavailable".to_string())?;
-    change(&state.db).map_err(|error| error.to_string())
+    state.with(|state| change(&state.db)).map_err(|error| error.to_string())
 }
 
 async fn save_contact(client: &Arc<Client>, state: &Shared, jid: &str, name: &str) -> Result<(), String> {
@@ -821,7 +1101,7 @@ async fn save_contact(client: &Arc<Client>, state: &Shared, jid: &str, name: &st
         .save_contact(&id, Some(name.to_string()), first, true)
         .await
         .map_err(|error| error.to_string())?;
-    store_locally(state, |db| db::save_name(db, jid, name, NameRank::Contact))
+    store_locally(state, |db| db::save_contact_name(db, jid, name))
 }
 
 async fn post_status(client: &Arc<Client>, text: &str, recipients: &[String]) -> Result<usize, String> {
@@ -935,7 +1215,7 @@ fn stored_quote(state: &Shared, quote: &QuoteTarget, me: &str) -> Quote {
         sender: if mine {
             Sender::Me
         } else {
-            quote_sender(&state.lock().unwrap_or_else(|p| p.into_inner()), quote.participant.as_deref())
+            state.with(|state| quote_sender(state, quote.participant.as_deref()))
         },
         text: quote.text.clone().into(),
     }
@@ -949,40 +1229,45 @@ async fn fetch_members(client: &Arc<Client>, state: &Shared, chat: &str) -> Opti
         .await
         .map_err(|error| eprintln!("could not load the group members: {error}"))
         .ok()?;
-    let state = state.lock().ok()?;
-    let mut members: Vec<Member> = meta
-        .participants
-        .iter()
-        .filter_map(|participant| {
-            let address = participant
-                .phone_number
-                .as_ref()
-                .map(|phone| phone.to_non_ad().to_string())
-                .unwrap_or_else(|| normalize(&state.aliases, &participant.jid));
-            if address == state.me {
-                return None;
-            }
-            let saved: Option<String> = state
-                .db
-                .query_row("SELECT name FROM names WHERE jid = ?1", [&address], |row| row.get(0))
-                .ok();
-            let name = saved
-                .or_else(|| {
-                    participant
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.display_name.as_ref().map(|name| name.to_string()))
+    let mut members: Vec<Member> = state.with(|state| {
+        meta.participants
+            .iter()
+            .filter_map(|participant| {
+                let (address, name) = participant_identity(state, participant);
+                if address == state.me {
+                    return None;
+                }
+                Some(Member {
+                    jid: participant.jid.to_non_ad().to_string().into(),
+                    name: name.into(),
                 })
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| phone_label(&address));
-            Some(Member {
-                jid: participant.jid.to_non_ad().to_string().into(),
-                name: name.into(),
             })
-        })
-        .collect();
+            .collect::<Vec<_>>()
+    });
     members.sort_by_key(|member| member.name.to_lowercase());
     Some(members)
+}
+
+fn participant_identity(state: &State, participant: &GroupParticipant) -> (String, String) {
+    let address = participant
+        .phone_number
+        .as_ref()
+        .map(|phone| phone.to_non_ad().to_string())
+        .unwrap_or_else(|| normalize(&state.aliases, &participant.jid));
+    let saved: Option<String> = state
+        .db
+        .query_row("SELECT name FROM names WHERE jid = ?1", [&address], |row| row.get(0))
+        .ok();
+    let name = saved
+        .or_else(|| {
+            participant
+                .details
+                .as_ref()
+                .and_then(|details| details.display_name.as_ref().map(|name| name.to_string()))
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| phone_label(&address));
+    (address, name)
 }
 
 fn resolve_mentions(state: &State, text: String, jids: &[String]) -> (String, Vec<Mention>) {
@@ -1010,7 +1295,7 @@ fn resolve_mentions(state: &State, text: String, jids: &[String]) -> (String, Ve
 
 async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSender<Inbound>) {
     let now = chrono::Local::now().timestamp();
-    let mut due = state.lock().map(|s| db::avatars_due(&s.db, now)).unwrap_or_default();
+    let mut due = state.with(|state| db::avatars_due(&state.db, now));
     let dir = media_dir().with_file_name("avatars");
     if let Err(error) = ensure_private_cache_dir(&dir) {
         eprintln!("could not secure the avatar cache: {error}");
@@ -1022,15 +1307,20 @@ async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSe
             let Ok(jid) = chat.parse::<Jid>() else {
                 continue;
             };
-            let stem: String = chat.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-            match fetch_avatar(client, &jid, dir.join(format!("{stem}.jpg"))).await {
-                Ok(saved) => {
-                    if let Ok(state) = state.lock() {
-                        db::set_avatar(&state.db, &chat, saved.as_deref(), chrono::Local::now().timestamp()).ok();
-                    }
-                    if let Some(path) = saved {
-                        inbound.send(Inbound::Avatar { chat, path }).await.ok();
-                    }
+            match fetch_avatar(client, &jid, dir.clone(), &chat).await {
+                Ok(Some(path)) => {
+                    store_avatar(state, &chat, Some(&path));
+                    inbound
+                        .send(Inbound::Avatar {
+                            chat,
+                            path: Some(path),
+                        })
+                        .await
+                        .ok();
+                }
+                Ok(None) => {
+                    let now = chrono::Local::now().timestamp();
+                    state.with(|state| db::set_avatar(&state.db, &chat, None, now)).ok();
                 }
                 Err(()) => failed.push(chat),
             }
@@ -1043,7 +1333,67 @@ async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSe
     }
 }
 
-async fn fetch_avatar(client: &Client, jid: &Jid, file: PathBuf) -> Result<Option<String>, ()> {
+async fn picture_changed(
+    client: Arc<Client>,
+    state: Shared,
+    inbound: ChannelSender<Inbound>,
+    chat: String,
+    removed: bool,
+) {
+    let known = state.with(|state| {
+        state
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chats WHERE jid = ?1)",
+                [&chat],
+                |row| row.get::<_, bool>(0),
+            )
+            .ok()
+    });
+    if known != Some(true) {
+        return;
+    }
+    let path = if removed {
+        None
+    } else {
+        let Ok(jid) = chat.parse::<Jid>() else {
+            return;
+        };
+        let dir = media_dir().with_file_name("avatars");
+        if let Err(error) = ensure_private_cache_dir(&dir) {
+            eprintln!("could not secure the avatar cache: {error}");
+            return;
+        }
+        match fetch_avatar(&client, &jid, dir, &chat).await {
+            Ok(path) => path,
+            Err(()) => {
+                // Marked as never checked, so the next connection fetches it again.
+                state.with(|state| db::set_avatar(&state.db, &chat, None, 0)).ok();
+                return;
+            }
+        }
+    };
+    store_avatar(&state, &chat, path.as_deref());
+    inbound.send(Inbound::Avatar { chat, path }).await.ok();
+}
+
+fn store_avatar(state: &Shared, chat: &str, path: Option<&str>) {
+    let unused = state.with(|state| {
+        db::replace_avatar(&state.db, chat, path, chrono::Local::now().timestamp())
+            .ok()
+            .flatten()
+    });
+    if let Some(file) = unused {
+        std::fs::remove_file(file).ok();
+    }
+}
+
+async fn fetch_avatar(
+    client: &Client,
+    jid: &Jid,
+    dir: PathBuf,
+    chat: &str,
+) -> Result<Option<String>, ()> {
     let target = if jid.is_group() {
         ProfilePictureTarget::Group(jid)
     } else {
@@ -1058,6 +1408,12 @@ async fn fetch_avatar(client: &Client, jid: &Jid, file: PathBuf) -> Result<Optio
         return Ok(None);
     };
     let url = picture.url.clone();
+    // A new name for every picture, so that the window does not keep showing the one it has loaded.
+    let name: String = format!("{chat}{}", picture.id)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let file = dir.join(format!("{name}.jpg"));
     tokio::task::spawn_blocking(move || {
         let request = ureq::get(&url).config().timeout_global(Some(AVATAR_TIMEOUT)).build();
         let bytes = request.call().ok()?.body_mut().read_to_vec().ok()?;
@@ -1107,21 +1463,22 @@ fn record_sent(
     thumb: Option<Vec<u8>>,
     sent_at: i64,
 ) -> Result<(), String> {
-    let mut state = state.lock().map_err(|_| "local storage lock unavailable".to_string())?;
-    let stored = StoredMessage {
-        chat: chat.to_string(),
-        sender_name: String::new(),
-        message,
-        keys,
-        thumb,
-        expires: db::expires_at(sent_at, db::chat_timer(&state.db, chat)),
-    };
-    db::save_messages(&mut state.db, &[stored]).map_err(|error| error.to_string())?;
-    touch_chat(&state.db, chat, sent_at).map_err(|error| error.to_string())
+    state.with(|state| -> Result<(), String> {
+        let stored = StoredMessage {
+            chat: chat.to_string(),
+            sender_name: String::new(),
+            message,
+            keys,
+            thumb,
+            expires: db::expires_at(sent_at, db::chat_timer(&state.db, chat)),
+        };
+        db::save_messages(&mut state.db, &[stored]).map_err(|error| error.to_string())?;
+        touch_chat(&state.db, chat, sent_at).map_err(|error| error.to_string())
+    })
 }
 
 fn with_chat_timer(state: &Shared, chat: &str, message: &mut wa::Message) {
-    let timer = state.lock().map(|state| db::chat_timer(&state.db, chat)).unwrap_or(0);
+    let timer = state.with(|state| db::chat_timer(&state.db, chat));
     if timer > 0 {
         message.set_ephemeral_expiration(timer);
     }
@@ -1173,9 +1530,7 @@ fn target_ref<'a>(
 async fn react(client: &Arc<Client>, state: &Shared, chat: &str, wire_id: &str, emoji: &str) -> Result<(), String> {
     let chat_jid = chat.parse::<Jid>().map_err(|error| error.to_string())?;
     let (sender, from_me) = state
-        .lock()
-        .ok()
-        .and_then(|s| db::message_origin(&s.db, chat, wire_id))
+        .with(|state| db::message_origin(&state.db, chat, wire_id))
         .ok_or("the message is not stored on this computer")?;
     let sender = sender.parse::<Jid>().ok();
     let target = target_ref(&chat_jid, wire_id, sender.as_ref().filter(|_| !from_me), from_me)
@@ -1187,9 +1542,7 @@ async fn react(client: &Arc<Client>, state: &Shared, chat: &str, wire_id: &str, 
 async fn vote(client: &Arc<Client>, state: &Shared, chat: &str, poll_id: &str, options: &[String]) -> Result<(), String> {
     let chat_jid = chat.parse::<Jid>().map_err(|error| error.to_string())?;
     let (poll, me) = state
-        .lock()
-        .ok()
-        .and_then(|s| db::poll(&s.db, chat, poll_id).map(|poll| (poll, s.me.clone())))
+        .with(|state| db::poll(&state.db, chat, poll_id).map(|poll| (poll, state.me.clone())))
         .ok_or("the poll is not stored on this computer")?;
     let secret = poll
         .secret
@@ -1449,7 +1802,7 @@ async fn reupload(
     media_key: &[u8],
 ) -> Option<String> {
     let chat_jid = chat.parse::<Jid>().ok()?;
-    let (sender, from_me) = state.lock().ok().and_then(|s| db::message_origin(&s.db, chat, wire_id))?;
+    let (sender, from_me) = state.with(|state| db::message_origin(&state.db, chat, wire_id))?;
     let sender = sender.parse::<Jid>().ok();
     let key: [u8; 32] = media_key.try_into().ok()?;
     let target = target_ref(&chat_jid, wire_id, sender.as_ref().filter(|_| !from_me), from_me)?;
@@ -1464,9 +1817,7 @@ async fn reupload(
         .ok()?;
     match result {
         MediaRetryResult::Success { direct_path, .. } => {
-            if let Ok(state) = state.lock() {
-                db::update_direct_path(&state.db, chat, wire_id, &direct_path).ok();
-            }
+            state.with(|state| db::update_direct_path(&state.db, chat, wire_id, &direct_path)).ok();
             Some(direct_path)
         }
         _ => None,
@@ -1480,7 +1831,7 @@ async fn download(
     wire_id: &str,
     name: Option<&str>,
 ) -> Option<String> {
-    let keys = state.lock().ok().and_then(|state| db::media_keys(&state.db, chat, wire_id))?;
+    let keys = state.with(|state| db::media_keys(&state.db, chat, wire_id))?;
     let media_type = match keys.kind.as_str() {
         "image" => MediaType::Image,
         "video" => MediaType::Video,
@@ -1516,7 +1867,7 @@ async fn download(
     };
     let dir = media_dir();
     ensure_private_cache_dir(&dir).ok()?;
-    let stem: String = keys.sha.iter().take(10).map(|b| format!("{b:02x}")).collect();
+    let stem = crate::stickers::file_stem(&keys.sha);
     let file = dir.join(crate::files::cached_name(&stem, name, &keys.mime));
     let key = crate::security::data_key().ok()?;
     let output_file = file.clone();
@@ -1525,9 +1876,7 @@ async fn download(
         .ok()?
         .ok()?;
     let path = file.to_string_lossy().to_string();
-    if let Ok(state) = state.lock() {
-        db::set_local_path(&state.db, chat, wire_id, &path).ok();
-    }
+    state.with(|state| db::set_local_path(&state.db, chat, wire_id, &path)).ok();
     Some(path)
 }
 
@@ -1560,52 +1909,82 @@ async fn handle(
         Event::PairingQrCode(qr) => {
             inbound.send(Inbound::Qr(qr.code.clone())).await.ok();
         }
+        Event::PairingCode(pairing) => {
+            let (code, valid_for) = (pairing.code.clone(), pairing.timeout);
+            inbound.send(Inbound::LinkCode { code, valid_for }).await.ok();
+        }
+        Event::PairingCodeError(failed) => {
+            eprintln!("could not link with a code: {}", failed.error);
+            let problem = link_code_problem(failed.rejection).to_string();
+            inbound.send(Inbound::LinkCodeFailed(problem)).await.ok();
+        }
+        Event::PairingCodeRefresh(_) => {
+            let problem = "That code no longer works. Get a new one.".to_string();
+            inbound.send(Inbound::LinkCodeFailed(problem)).await.ok();
+        }
         Event::PairSuccess(_) => {
-            if let Ok(state) = state.lock() {
+            state.with(|state| {
                 db::set_meta(&state.db, "linked", "1").ok();
-            }
+                // A new link gets your name with its first sync.
+                db::set_meta(&state.db, "name_asked", "1").ok();
+            });
             inbound.send(Inbound::Linked).await.ok();
         }
         Event::Connected(_) => {
-            if let Ok(mut state) = state.lock() {
+            state.with(|state| {
                 db::set_meta(&state.db, "linked", "1").ok();
                 if let Some(me) = client.pn() {
                     if let Some(lid) = client.lid() {
-                        remember_alias(&mut state, &lid, &me).ok();
+                        remember_alias(state, &lid, &me).ok();
                     }
                     let me = me.to_non_ad_string();
                     db::set_meta(&state.db, "me_jid", &me).ok();
                     state.me = me;
                 }
-            }
+            });
             inbound.send(Inbound::Linked).await.ok();
             inbound.send(Inbound::Online).await.ok();
-            if crate::plus::current().hide_online {
-                client.presence().set_unavailable().await.ok();
-            } else {
-                client.presence().set_available().await.ok();
-            }
+            announce_presence(&client, crate::plus::current().hide_online).await;
             let name = client.push_name();
-            if !name.is_empty() {
+            if !name.is_empty() && name != UNNAMED {
+                inbound.send(Inbound::Me(name)).await.ok();
+            }
+            if profile::name_missing(&state) {
+                tokio::spawn(profile::recover_name(client.clone(), state.clone()));
+            }
+        }
+        Event::SelfPushNameUpdated(update) => {
+            if !update.new_name.is_empty() && update.new_name != UNNAMED {
+                profile::remember_name(&state, &update.new_name);
+                let name = update.new_name.clone();
                 inbound.send(Inbound::Me(name)).await.ok();
             }
         }
         Event::Disconnected(_) => {
             inbound.send(Inbound::Connecting).await.ok();
         }
+        Event::ConnectFailure(_)
+        | Event::StreamError(_)
+        | Event::PairError(_)
+        | Event::QrScannedWithoutMultidevice(_) => {
+            match &*event {
+                Event::PairError(error) => eprintln!("linking failed: {}", error.error),
+                Event::StreamError(error) => eprintln!("WhatsApp stream error: {}", error.code),
+                _ => {}
+            }
+            if let Some(Failure::Passes(message)) = failure(&event) {
+                inbound.send(Inbound::Trouble(message)).await.ok();
+            }
+        }
         Event::LoggedOut(_) => {
             logged_out.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Err(error) = store_locally(&state, db::clear_account) {
+            if let Err(error) = state.with(State::erase) {
                 report(&inbound, format!("Could not remove your local messages: {error}")).await;
             }
             inbound.send(Inbound::LoggedOut).await.ok();
         }
         Event::Messages(batch) => {
-            let live = match state.lock() {
-                Ok(mut state) => live_messages(&mut state, batch).map_err(|error| error.to_string()),
-                Err(_) => Err("Local storage is unavailable".to_string()),
-            };
-            let live = match live {
+            let live = match state.with(|state| live_messages(state, batch)) {
                 Ok(live) => live,
                 Err(error) => {
                     eprintln!("could not save incoming messages: {error}");
@@ -1643,58 +2022,33 @@ async fn handle(
                 ReceiptType::Read | ReceiptType::Played => Delivery::Read,
                 _ => return,
             };
-            let ids: Vec<String> = receipt.message_ids.iter().map(|id| id.to_string()).collect();
-            let chat = {
-                let Ok(state) = state.lock() else {
-                    return;
-                };
-                let chat = normalize(&state.aliases, &receipt.source.chat);
-                db::set_delivery(&state.db, &chat, &ids, delivery).ok();
-                chat
-            };
-            inbound
-                .send(Inbound::Receipt {
-                    chat,
-                    ids,
-                    delivery,
-                })
-                .await
-                .ok();
+            receipts::received(receipt, delivery, &client, &state, &inbound).await;
+        }
+        Event::FavoriteStickerUpdate(update) => {
+            stickers::favorite_from_phone(update, &state, &inbound).await;
+        }
+        Event::RemoveRecentStickerUpdate(update) => {
+            stickers::removed_from_phone(update, &state, &inbound).await;
         }
         Event::ChatPresence(update) => {
-            let chat = {
-                let Ok(state) = state.lock() else {
-                    return;
-                };
-                normalize(&state.aliases, &update.source.chat)
-            };
+            let chat = state.with(|state| normalize(&state.aliases, &update.source.chat));
             let typing = !matches!(update.state, ChatActivity::Idle);
             inbound.send(Inbound::Typing { chat, typing }).await.ok();
         }
         Event::HistorySync(history) => {
             let progress = history.progress();
             inbound.send(Inbound::Syncing(progress)).await.ok();
+            let erased = state.with(State::expect_history);
+            // Its own task keeps the few event workers free for messages and calls.
             let history = history.clone();
-            let state = state.clone();
-            let imported = tokio::task::spawn_blocking(move || match (history.get(), state.lock()) {
-                (Some(parsed), Ok(mut state)) => import_history(&mut state, parsed),
-                _ => None,
-            })
-            .await;
-            if let Ok(Some(error)) = imported {
-                report(&inbound, format!("Some older messages could not be saved: {error}")).await;
-            }
-            inbound.send(Inbound::History).await.ok();
-            if progress.is_none_or(|p| p >= 100) {
-                inbound.send(Inbound::Synced).await.ok();
-            }
+            tokio::spawn(save_history(history, erased, client.clone(), state.clone(), inbound.clone()));
         }
         Event::OfflineSyncCompleted(_) => {
             inbound.send(Inbound::Synced).await.ok();
             inbound.send(Inbound::Reload).await.ok();
         }
         Event::ContactUpdate(update) => {
-            if let Ok(state) = state.lock() {
+            state.with(|state| {
                 let jid = update.jid.to_non_ad().to_string();
                 let name = update
                     .action
@@ -1703,16 +2057,11 @@ async fn handle(
                     .or_else(|| update.action.first_name.clone())
                     .unwrap_or_default();
                 db::save_name(&state.db, &jid, &name, NameRank::Contact).ok();
-            }
+            });
             inbound.send(Inbound::Reload).await.ok();
         }
         Event::Presence(update) => {
-            let chat = {
-                let Ok(state) = state.lock() else {
-                    return;
-                };
-                normalize(&state.aliases, &update.from)
-            };
+            let chat = state.with(|state| normalize(&state.aliases, &update.from));
             let text = match update.status {
                 PresenceStatus::Available => Some("online".to_string()),
                 _ => update.last_seen.map(|seen| {
@@ -1727,11 +2076,59 @@ async fn handle(
             };
             inbound.send(Inbound::Presence { chat, text }).await.ok();
         }
+        Event::DeleteChatUpdate(update) => {
+            let until = removal::cutoff(
+                update.action.message_range.as_option(),
+                update.action_timestamp,
+            );
+            removal::from_phone(&state, &inbound, &update.jid, move |db, chat| {
+                db::delete_chat(db, chat, until, 0)
+            })
+            .await;
+        }
+        Event::ClearChatUpdate(update) => {
+            let until = removal::cutoff(
+                update.action.message_range.as_option(),
+                update.action_timestamp,
+            );
+            let delete_starred = update.delete_starred;
+            removal::from_phone(&state, &inbound, &update.jid, move |db, chat| {
+                db::clear_chat(db, chat, until, 0, delete_starred)
+            })
+            .await;
+        }
+        Event::DeleteMessageForMeUpdate(update) => {
+            let message_id = update.message_id.clone();
+            removal::from_phone(&state, &inbound, &update.chat_jid, move |db, chat| {
+                db::delete_message(db, chat, &message_id)
+            })
+            .await;
+        }
+        Event::GroupUpdate(update) => groups::changed(update, &client, &state, &inbound).await,
+        Event::PictureUpdate(update) => {
+            let chat = state.with(|state| normalize(&state.aliases, &update.jid));
+            tokio::spawn(picture_changed(
+                client.clone(),
+                state.clone(),
+                inbound.clone(),
+                chat,
+                update.removed,
+            ));
+        }
+        Event::UserAboutUpdate(update) => {
+            let chat = state.with(|state| normalize(&state.aliases, &update.jid));
+            let about = Some(update.status.clone());
+            inbound
+                .send(Inbound::Info(InfoAnswer::About { chat, about }))
+                .await
+                .ok();
+        }
         Event::ArchiveUpdate(update) => {
-            if let Ok(state) = state.lock() {
+            state.with(|state| {
                 let chat = normalize(&state.aliases, &update.jid);
-                db::set_archived(&state.db, &chat, update.action.archived.unwrap_or(false)).ok();
-            }
+                let archived = update.action.archived.unwrap_or(false);
+                state.change(move |db| db::set_archived(db, &chat, archived)).ok();
+            });
             inbound.send(Inbound::Reload).await.ok();
         }
         Event::PinUpdate(update) => {
@@ -1746,16 +2143,15 @@ async fn handle(
         Event::MarkChatAsReadUpdate(update) => {
             let unread = if update.action.read.unwrap_or(true) { 0 } else { 1 };
             patch_flags(&state, &update.jid, None, None, Some(unread));
+            state.with(|state| {
+                let chat = normalize(&state.aliases, &update.jid);
+                db::drop_unsent_mark(&state.db, &chat).ok();
+            });
             inbound.send(Inbound::Reload).await.ok();
         }
         Event::IncomingCall(call) => match &call.action {
             CallAction::Offer { caller_pn, .. } => {
-                let chat = {
-                    let Ok(state) = state.lock() else {
-                        return;
-                    };
-                    normalize(&state.aliases, caller_pn.as_ref().unwrap_or(&call.from))
-                };
+                let chat = state.with(|state| normalize(&state.aliases, caller_pn.as_ref().unwrap_or(&call.from)));
                 calls.ring(call, chat);
             }
             CallAction::Terminate { call_id, .. } => calls.stop_ringing(call_id),
@@ -1764,11 +2160,7 @@ async fn handle(
         Event::MissedCall(call) => calls.stop_ringing(&call.call_id),
         Event::CallEndedElsewhere(call) => calls.stop_ringing(&call.call_id),
         Event::UndecryptableMessage(missing) if missing.unavailable_type == UnavailableType::ViewOnce => {
-            let saved = match state.lock() {
-                Ok(mut state) => view_once_placeholder(&mut state, &missing.info).map_err(|error| error.to_string()),
-                Err(_) => Err("Local storage is unavailable".to_string()),
-            };
-            match saved {
+            match state.with(|state| view_once_placeholder(state, &missing.info)) {
                 Ok(Some(stored)) => {
                     inbound.send(Inbound::Messages(vec![stored])).await.ok();
                 }
@@ -1777,18 +2169,48 @@ async fn handle(
             }
         }
         Event::StarUpdate(update) => {
-            if let Ok(state) = state.lock() {
+            state.with(|state| {
                 let chat = normalize(&state.aliases, &update.chat_jid);
                 set_star(&state.db, &chat, &update.message_id, update.action.starred.unwrap_or(false)).ok();
-            }
+            });
             inbound.send(Inbound::Reload).await.ok();
         }
         _ => {}
     }
 }
 
+async fn save_history(
+    history: Box<LazyHistorySync>,
+    erased: u64,
+    client: Arc<Client>,
+    state: Shared,
+    inbound: ChannelSender<Inbound>,
+) {
+    let progress = history.progress();
+    let database = state.clone();
+    let imported = tokio::task::spawn_blocking(move || {
+        let _turn = database.importing.blocking_lock();
+        let failure = history.get().and_then(|parsed| import_history(&database, erased, parsed));
+        let votes = database.with(|state| state.history_written(erased));
+        (failure, votes)
+    })
+    .await;
+    if let Ok((failure, votes)) = imported {
+        for vote in votes {
+            record_vote(&client, &state, vote).await;
+        }
+        if let Some(error) = failure {
+            report(&inbound, format!("Some older messages could not be saved: {error}")).await;
+        }
+    }
+    inbound.send(Inbound::History).await.ok();
+    if progress.is_none_or(|p| p >= 100) {
+        inbound.send(Inbound::Synced).await.ok();
+    }
+}
+
 // Like WhatsApp with read receipts off: read-self tells our own devices only, so the sender sees no blue ticks.
-async fn mark_read_quietly(client: &Client, chat: &Jid, ids: &[&str]) {
+async fn mark_read_quietly(client: &Client, chat: &Jid, ids: &[&str]) -> bool {
     let now = chrono::Utc::now().timestamp().to_string();
     for chunk in ids.chunks(256) {
         let Some((first, rest)) = chunk.split_first() else {
@@ -1803,8 +2225,12 @@ async fn mark_read_quietly(client: &Client, chat: &Jid, ids: &[&str]) {
             let items: Vec<_> = rest.iter().map(|id| whatsapp_rust::NodeBuilder::new("item").attr("id", *id).build()).collect();
             receipt = receipt.children(vec![whatsapp_rust::NodeBuilder::new("list").children(items).build()]);
         }
-        client.send_node(receipt.build()).await.ok();
+        if let Err(error) = client.send_node(receipt.build()).await {
+            eprintln!("could not mark messages read on your other devices: {error}");
+            return false;
+        }
     }
+    true
 }
 
 fn view_once_placeholder(state: &mut State, info: &MessageInfo) -> rusqlite::Result<Option<StoredMessage>> {
@@ -1834,7 +2260,7 @@ fn view_once_placeholder(state: &mut State, info: &MessageInfo) -> rusqlite::Res
         },
     )?;
     if !source.is_from_me {
-        db::add_unread(&state.db, &chat, 1)?;
+        state.count_unread(&chat)?;
     }
     let expires = db::expires_at(ts, db::chat_timer(&state.db, &chat));
     let stored = StoredMessage {
@@ -1879,13 +2305,9 @@ fn patch_flags(
     muted: Option<(bool, Option<i64>)>,
     unread: Option<u32>,
 ) {
-    let Ok(state) = state.lock() else {
-        return;
-    };
-    let chat = normalize(&state.aliases, jid);
-    db::save_chat(
-        &state.db,
-        &ChatPatch {
+    state.with(|state| {
+        let chat = normalize(&state.aliases, jid);
+        let patch = ChatPatch {
             group: chat.ends_with("@g.us"),
             jid: chat,
             name: None,
@@ -1895,9 +2317,14 @@ fn patch_flags(
             last_ts: None,
             archived: None,
             muted_until: muted.and_then(|(_, until)| until),
-        },
-    )
-    .ok();
+        };
+        if let Some(count) = unread {
+            state.marked(&patch.jid, count);
+            db::save_chat(&state.db, &patch).ok();
+        } else {
+            state.change(move |db| db::save_chat(db, &patch)).ok();
+        }
+    });
 }
 
 async fn name_group(client: &Arc<Client>, state: &Shared, group: &str) {
@@ -1910,7 +2337,7 @@ async fn name_group(client: &Arc<Client>, state: &Shared, group: &str) {
     let Some(subject) = meta.subject.filter(|s| !s.is_empty()) else {
         return;
     };
-    if let Ok(state) = state.lock() {
+    state.with(|state| {
         db::save_chat(
             &state.db,
             &ChatPatch {
@@ -1926,7 +2353,7 @@ async fn name_group(client: &Arc<Client>, state: &Shared, group: &str) {
             },
         )
         .ok();
-    }
+    });
 }
 
 fn normalize(aliases: &HashMap<String, String>, jid: &Jid) -> String {
@@ -1950,6 +2377,7 @@ fn remember_alias(state: &mut State, a: &Jid, b: &Jid) -> rusqlite::Result<()> {
     if state.aliases.get(&lid) != Some(&pn) {
         db::save_alias(&state.db, &lid, &pn)?;
         crate::marked::follow_alias(&state.db, &lid, &pn)?;
+        crate::receipts::follow_alias(&state.db, &lid, &pn)?;
         state.aliases.insert(lid, pn);
     }
     Ok(())
@@ -1974,7 +2402,8 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
         let content = match parse(&inbound.message) {
             Parsed::Content(content) => content,
             Parsed::Edit { target, text } => {
-                db::apply_edit(&state.db, &chat, &target, &text)?;
+                let (at, id, new) = (chat.clone(), target.clone(), text.clone());
+                state.change(move |db| db::apply_edit(db, &at, &id, &new))?;
                 live.changes.push(Change {
                     chat,
                     wire_id: target,
@@ -1984,7 +2413,9 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 continue;
             }
             Parsed::Revoke { target } => {
-                db::apply_revoke(&state.db, &chat, &target, crate::plus::current().keep_deleted)?;
+                let (at, id) = (chat.clone(), target.clone());
+                let keep_deleted = crate::plus::current().keep_deleted;
+                state.change(move |db| db::apply_revoke(db, &at, &id, keep_deleted))?;
                 live.changes.push(Change {
                     chat,
                     wire_id: target,
@@ -2004,7 +2435,7 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
                 continue;
             }
             Parsed::Timer { seconds } => {
-                db::set_chat_timer(&state.db, &chat, seconds)?;
+                state.change(move |db| db::set_chat_timer(db, &chat, seconds))?;
                 live.timer_changed = true;
                 continue;
             }
@@ -2061,13 +2492,30 @@ fn live_messages(state: &mut State, batch: &MessageBatch) -> rusqlite::Result<Li
             },
         )?;
         if !source.is_from_me {
-            db::add_unread(&state.db, &chat, 1)?;
+            state.count_unread(&chat)?;
         }
         if content.timer > 0 && db::chat_timer(&state.db, &chat) != content.timer {
             db::set_chat_timer(&state.db, &chat, content.timer)?;
             live.timer_changed = true;
         }
         let sender_name = if source.is_from_me { String::new() } else { push_name };
+        if source.is_from_me
+            && matches!(content.media, Media::Sticker)
+            && let Some(keys) = &content.keys
+        {
+            let file = crate::stickers::StickerFile {
+                sha: keys.sha.clone(),
+                direct_path: keys.direct_path.clone(),
+                media_key: keys.media_key.clone(),
+                enc_sha: keys.enc.clone(),
+                length: keys.len,
+                mime: keys.mime.clone(),
+                width: content.width,
+                height: content.height,
+            };
+            crate::stickers::save_sticker(&state.db, &file, None)?;
+            crate::stickers::mark_used(&state.db, &file.sha, crate::stickers::millis(ts))?;
+        }
         if let Some(poll) = &content.poll {
             let creator = if source.is_from_me {
                 state.me.clone()
@@ -2150,7 +2598,19 @@ struct PendingVote {
 }
 
 async fn record_vote(client: &Arc<Client>, state: &Shared, vote: PendingVote) -> Option<String> {
-    let poll = state.lock().ok().and_then(|state| db::poll(&state.db, &vote.chat, &vote.poll_id))?;
+    let (poll, vote) = state.with(|state| {
+        let found = db::poll(&state.db, &vote.chat, &vote.poll_id);
+        match found {
+            Some(poll) => Some((poll, vote)),
+            None => {
+                // The poll may be in history that is not written yet, so the vote is tried again after it.
+                if state.meanwhile.imports > 0 {
+                    state.meanwhile.votes.push(vote);
+                }
+                None
+            }
+        }
+    })?;
     let secret = poll.secret?;
     let creator = poll.creator.parse::<Jid>().ok()?;
     let hashes = client
@@ -2167,10 +2627,13 @@ async fn record_vote(client: &Arc<Client>, state: &Shared, vote: PendingVote) ->
         )
         .await
         .ok()?;
-    let state = state.lock().ok()?;
-    let voter = normalize(&state.aliases, &vote.voter);
-    let voter = if voter == state.me { "me".to_string() } else { voter };
-    db::save_vote(&state.db, &vote.chat, &vote.poll_id, &voter, &hashes).ok()?;
+    state
+        .with(|state| {
+            let voter = normalize(&state.aliases, &vote.voter);
+            let voter = if voter == state.me { "me".to_string() } else { voter };
+            db::save_vote(&state.db, &vote.chat, &vote.poll_id, &voter, &hashes)
+        })
+        .ok()?;
     Some(vote.chat)
 }
 
@@ -2206,230 +2669,297 @@ fn quote_sender(state: &State, participant: Option<&str>) -> Sender {
     Sender::Contact(name.unwrap_or_else(|| phone_label(&jid)).into())
 }
 
-fn import_history(state: &mut State, history: &wa::HistorySync) -> Option<rusqlite::Error> {
+fn import_history(database: &Database, erased: u64, history: &wa::HistorySync) -> Option<rusqlite::Error> {
     let mut failure = None;
     let mut keep = |result: rusqlite::Result<()>| {
         if let Err(error) = result {
             failure.get_or_insert(error);
         }
     };
-    db::begin_batch(&state.db).ok();
-    let mut written = history.phone_number_to_lid_mappings.len() + history.pushnames.len();
-    for mapping in &history.phone_number_to_lid_mappings {
-        if let (Some(pn), Some(lid)) = (&mapping.pn_jid, &mapping.lid_jid)
-            && let (Ok(pn), Ok(lid)) = (pn.parse::<Jid>(), lid.parse::<Jid>())
-        {
-            keep(remember_alias(state, &lid, &pn));
+    for mappings in history.phone_number_to_lid_mappings.chunks(HISTORY_BATCH) {
+        let saved = database.history_part(erased, |state| {
+            for mapping in mappings {
+                if let (Some(pn), Some(lid)) = (&mapping.pn_jid, &mapping.lid_jid)
+                    && let (Ok(pn), Ok(lid)) = (pn.parse::<Jid>(), lid.parse::<Jid>())
+                {
+                    keep(remember_alias(state, &lid, &pn));
+                }
+            }
+        });
+        if let Some(saved) = saved {
+            keep(saved);
         }
     }
-    for push in &history.pushnames {
-        if let (Some(id), Some(name)) = (&push.id, &push.pushname)
-            && let Ok(jid) = id.parse::<Jid>()
-        {
-            let jid = normalize(&state.aliases, &jid);
-            keep(db::save_name(&state.db, &jid, name, NameRank::PushName));
+    for pushnames in history.pushnames.chunks(HISTORY_BATCH) {
+        let saved = database.history_part(erased, |state| {
+            for push in pushnames {
+                if let (Some(id), Some(name)) = (&push.id, &push.pushname)
+                    && let Ok(jid) = id.parse::<Jid>()
+                {
+                    let jid = normalize(&state.aliases, &jid);
+                    keep(db::save_name(&state.db, &jid, name, NameRank::PushName));
+                }
+            }
+        });
+        if let Some(saved) = saved {
+            keep(saved);
         }
+    }
+    let saved = database.history_part(erased, |state| {
+        for sticker in &history.recent_stickers {
+            let Some(sha) = sticker.file_sha256.clone() else {
+                continue;
+            };
+            let file = crate::stickers::StickerFile {
+                sha,
+                direct_path: sticker.direct_path.clone().unwrap_or_default(),
+                media_key: sticker.media_key.clone().unwrap_or_default(),
+                enc_sha: sticker.file_enc_sha256.clone(),
+                length: sticker.file_length.unwrap_or(0),
+                mime: sticker.mimetype.clone().unwrap_or_else(|| "image/webp".to_string()),
+                width: sticker.width.unwrap_or(0),
+                height: sticker.height.unwrap_or(0),
+            };
+            let used = crate::stickers::millis(sticker.last_sticker_sent_ts.unwrap_or(0)).max(1);
+            keep(crate::stickers::save_sticker(&state.db, &file, None));
+            keep(crate::stickers::mark_used(&state.db, &file.sha, used));
+        }
+    });
+    if let Some(saved) = saved {
+        keep(saved);
     }
     let now = chrono::Local::now().timestamp();
-    for conversation in &history.conversations {
-        let Ok(raw) = conversation.id.parse::<Jid>() else {
-            continue;
-        };
-        if skip_chat(&raw) {
-            continue;
-        }
-        if let Some(pn) = conversation.pn_jid.as_ref().and_then(|pn| pn.parse::<Jid>().ok()) {
-            keep(remember_alias(state, &raw, &pn));
-        }
-        let chat = normalize(&state.aliases, &raw);
-        let group = raw.is_group();
-        let name = conversation
-            .name
-            .clone()
-            .or_else(|| conversation.display_name.clone())
-            .filter(|n| !n.is_empty());
-        let mute = conversation.mute_end_time.map(|end| (end != 0, mute_end(end as i64)));
-        let muted = mute.map(|(muted, until)| is_muted(muted, until, now));
-        let muted_until = mute.and_then(|(_, until)| until);
-        let mut stored = Vec::new();
-        let mut later = Vec::new();
-        let mut last_ts = conversation.conversation_timestamp.map(|t| t as i64);
-        for item in &conversation.messages {
-            let Some(info) = item.message.as_option() else {
-                continue;
-            };
-            for change in pins_in_history(info) {
-                keep(note_pin(&state.db, &chat, &change));
-            }
-            if let (Some(true), Some(id)) = (info.starred, &info.key.id) {
-                keep(note_star(&state.db, &chat, id));
-            }
-            let Some(message) = info.message.as_option() else {
-                continue;
-            };
-            let mut content = match parse(message) {
-                Parsed::Content(content)
-                    if matches!(content.media, Media::Unsupported) && info.message_stub_type.is_some() =>
-                {
-                    continue;
-                }
-                Parsed::Content(content) => content,
-                Parsed::Skip => continue,
-                other => {
-                    later.push(other);
-                    continue;
-                }
-            };
-            let key = &info.key;
-            let Some(id) = key.id.clone() else {
-                continue;
-            };
-            let from_me = key.from_me.unwrap_or(false);
-            let ts = info.message_timestamp.map(|t| t as i64).unwrap_or(0);
-            last_ts = Some(last_ts.unwrap_or(0).max(ts));
-            if let Media::LiveLocation(live) = &mut content.media {
-                let shared = info.duration.filter(|seconds| *seconds > 0);
-                live.until = shared.map(|seconds| local_time(ts + i64::from(seconds)));
-                if let Some(last) = info.final_live_location.as_option() {
-                    live.stopped = true;
-                    live.lat = last.degrees_latitude.unwrap_or(live.lat);
-                    live.lng = last.degrees_longitude.unwrap_or(live.lng);
+    let mut conversations = history.conversations.iter().peekable();
+    while conversations.peek().is_some() {
+        let saved = database.history_part(erased, |state| {
+            let mut written = 0;
+            for conversation in conversations.by_ref() {
+                written += import_conversation(state, conversation, now, &mut keep);
+                if written >= HISTORY_BATCH {
+                    break;
                 }
             }
-            let timer = if content.timer > 0 { content.timer } else { info.ephemeral_duration.unwrap_or(0) };
-            let expires = db::expires_at(ts, timer);
-            if expires > 0 && expires <= now {
-                continue;
-            }
-            let sender_raw = if group {
-                key.participant.clone().or_else(|| info.participant.clone())
-            } else if from_me {
-                None
-            } else {
-                Some(chat.clone())
-            };
-            let sender_jid = sender_raw.as_ref().map(|raw| {
-                raw.parse::<Jid>()
-                    .map(|jid| normalize(&state.aliases, &jid))
-                    .unwrap_or_else(|_| raw.clone())
-            });
-            let push_name = info.push_name.clone().unwrap_or_default();
-            if let (false, Some(jid)) = (from_me, &sender_jid) {
-                keep(db::save_name(&state.db, jid, &push_name, NameRank::PushName));
-            }
-            let delivery = match info.status.map(|status| status as i32) {
-                Some(5) | Some(6) => Delivery::Read,
-                Some(4) => Delivery::Delivered,
-                _ => Delivery::Sent,
-            };
-            if let Some(poll) = &content.poll {
-                let creator = if from_me {
-                    state.me.clone()
-                } else {
-                    sender_jid.clone().unwrap_or_else(|| chat.clone())
-                };
-                let secret = poll.secret.clone().or_else(|| info.message_secret.clone());
-                keep(db::save_poll(
-                    &state.db,
-                    &chat,
-                    &id,
-                    &db::StoredPoll {
-                        question: poll.question.clone(),
-                        options: poll.options.clone(),
-                        selectable: poll.selectable,
-                        secret,
-                        creator,
-                    },
-                ));
-                for update in &info.poll_updates {
-                    let Some(vote) = update.vote.as_option() else {
-                        continue;
-                    };
-                    let key = update.poll_update_message_key.as_option();
-                    let voter = history_actor(state, &chat, group, key);
-                    keep(db::save_vote(&state.db, &chat, &id, &voter, &vote.selected_options));
-                }
-            }
-            for reaction in &info.reactions {
-                let voter = history_actor(state, &chat, group, reaction.key.as_option());
-                let emoji = reaction.text.clone().unwrap_or_default();
-                keep(db::save_reaction(&state.db, &chat, &id, &voter, &emoji));
-            }
-            let attachment = attachment_of(&content);
-            let quote = content.quote.map(|(target, participant, text)| Quote {
-                target: target.map(Into::into),
-                sender: quote_sender(state, participant.as_deref()),
-                text: text.into(),
-            });
-            let (text, mentions) = resolve_mentions(state, content.text, &content.mentions);
-            stored.push(StoredMessage {
-                chat: chat.clone(),
-                sender_name: push_name.clone(),
-                keys: content.keys,
-                thumb: content.thumb,
-                expires,
-                message: Message {
-                    id: 0,
-                    wire_id: Some(id.into()),
-                    sender: if from_me {
-                        Sender::Me
-                    } else {
-                        Sender::Contact(push_name.into())
-                    },
-                    sender_jid: sender_jid.map(Into::into),
-                    sent_at: local_time(ts),
-                    text: text.into(),
-                    media: content.media,
-                    link: content.link,
-                    quote,
-                    delivery: if from_me { delivery } else { Delivery::Read },
-                    attachment,
-                    edited: false,
-                    revoked: false,
-                    reactions: Vec::new(),
-                    mentions,
-                    starred: false,
-                },
-            });
-        }
-        keep(db::save_chat(
-            &state.db,
-            &ChatPatch {
-                jid: chat.clone(),
-                name,
-                group,
-                pinned: conversation.pinned.map(|p| p > 0),
-                muted,
-                unread: conversation.unread_count,
-                last_ts,
-                archived: conversation.archived,
-                muted_until,
-            },
-        ));
-        if let Some(seconds) = conversation.ephemeral_expiration {
-            keep(db::set_chat_timer(&state.db, &chat, seconds));
-        }
-        keep(db::save_messages(&mut state.db, &stored));
-        written += 1 + stored.len() + later.len();
-        for change in later {
-            match change {
-                Parsed::Edit { target, text } => {
-                    keep(db::apply_edit(&state.db, &chat, &target, &text));
-                }
-                Parsed::Revoke { target } => {
-                    keep(db::apply_revoke(&state.db, &chat, &target, crate::plus::current().keep_deleted));
-                }
-                _ => {}
-            }
-        }
-        if written >= HISTORY_BATCH {
-            keep(db::end_batch(&state.db));
-            db::begin_batch(&state.db).ok();
-            written = 0;
+        });
+        match saved {
+            Some(saved) => keep(saved),
+            None => break,
         }
     }
-    keep(db::end_batch(&state.db));
     failure
+}
+
+fn import_conversation(
+    state: &mut State,
+    conversation: &wa::Conversation,
+    now: i64,
+    keep: &mut impl FnMut(rusqlite::Result<()>),
+) -> usize {
+    let Ok(raw) = conversation.id.parse::<Jid>() else {
+        return 0;
+    };
+    if skip_chat(&raw) {
+        return 0;
+    }
+    if let Some(pn) = conversation.pn_jid.as_ref().and_then(|pn| pn.parse::<Jid>().ok()) {
+        keep(remember_alias(state, &raw, &pn));
+    }
+    let chat = normalize(&state.aliases, &raw);
+    let group = raw.is_group();
+    let name = conversation
+        .name
+        .clone()
+        .or_else(|| conversation.display_name.clone())
+        .filter(|n| !n.is_empty());
+    let mute = conversation.mute_end_time.map(|end| (end != 0, mute_end(end as i64)));
+    let muted = mute.map(|(muted, until)| is_muted(muted, until, now));
+    let muted_until = mute.and_then(|(_, until)| until);
+    let mut stored = Vec::new();
+    let mut later = Vec::new();
+    let mut last_ts = conversation.conversation_timestamp.map(|t| t as i64);
+    for item in &conversation.messages {
+        let Some(info) = item.message.as_option() else {
+            continue;
+        };
+        for change in pins_in_history(info) {
+            keep(note_pin(&state.db, &chat, &change));
+        }
+        if let (Some(true), Some(id)) = (info.starred, &info.key.id) {
+            keep(note_star(&state.db, &chat, id));
+        }
+        let Some(message) = info.message.as_option() else {
+            continue;
+        };
+        let mut content = match parse(message) {
+            Parsed::Content(content)
+                if matches!(content.media, Media::Unsupported) && info.message_stub_type.is_some() =>
+            {
+                continue;
+            }
+            Parsed::Content(content) => content,
+            Parsed::Skip => continue,
+            other => {
+                later.push(other);
+                continue;
+            }
+        };
+        let key = &info.key;
+        let Some(id) = key.id.clone() else {
+            continue;
+        };
+        let from_me = key.from_me.unwrap_or(false);
+        let ts = info.message_timestamp.map(|t| t as i64).unwrap_or(0);
+        last_ts = Some(last_ts.unwrap_or(0).max(ts));
+        if let Media::LiveLocation(live) = &mut content.media {
+            let shared = info.duration.filter(|seconds| *seconds > 0);
+            live.until = shared.map(|seconds| local_time(ts + i64::from(seconds)));
+            if let Some(last) = info.final_live_location.as_option() {
+                live.stopped = true;
+                live.lat = last.degrees_latitude.unwrap_or(live.lat);
+                live.lng = last.degrees_longitude.unwrap_or(live.lng);
+            }
+        }
+        let timer = if content.timer > 0 { content.timer } else { info.ephemeral_duration.unwrap_or(0) };
+        let expires = db::expires_at(ts, timer);
+        if expires > 0 && expires <= now {
+            continue;
+        }
+        let sender_raw = if group {
+            key.participant.clone().or_else(|| info.participant.clone())
+        } else if from_me {
+            None
+        } else {
+            Some(chat.clone())
+        };
+        let sender_jid = sender_raw.as_ref().map(|raw| {
+            raw.parse::<Jid>()
+                .map(|jid| normalize(&state.aliases, &jid))
+                .unwrap_or_else(|_| raw.clone())
+        });
+        let push_name = info.push_name.clone().unwrap_or_default();
+        if let (false, Some(jid)) = (from_me, &sender_jid) {
+            keep(db::save_name(&state.db, jid, &push_name, NameRank::PushName));
+        }
+        let delivery = match info.status.map(|status| status as i32) {
+            Some(5) | Some(6) => Delivery::Read,
+            Some(4) => Delivery::Delivered,
+            _ => Delivery::Sent,
+        };
+        if let Some(poll) = &content.poll {
+            let creator = if from_me {
+                state.me.clone()
+            } else {
+                sender_jid.clone().unwrap_or_else(|| chat.clone())
+            };
+            let secret = poll.secret.clone().or_else(|| info.message_secret.clone());
+            keep(db::save_poll(
+                &state.db,
+                &chat,
+                &id,
+                &db::StoredPoll {
+                    question: poll.question.clone(),
+                    options: poll.options.clone(),
+                    selectable: poll.selectable,
+                    secret,
+                    creator,
+                },
+            ));
+            for update in &info.poll_updates {
+                let Some(vote) = update.vote.as_option() else {
+                    continue;
+                };
+                let key = update.poll_update_message_key.as_option();
+                let voter = history_actor(state, &chat, group, key);
+                keep(db::save_vote(&state.db, &chat, &id, &voter, &vote.selected_options));
+            }
+        }
+        for reaction in &info.reactions {
+            let voter = history_actor(state, &chat, group, reaction.key.as_option());
+            let emoji = reaction.text.clone().unwrap_or_default();
+            keep(db::save_reaction(&state.db, &chat, &id, &voter, &emoji));
+        }
+        if from_me {
+            for receipt in &info.user_receipt {
+                let Ok(jid) = receipt.user_jid.parse::<Jid>() else {
+                    continue;
+                };
+                let person = if group { normalize(&state.aliases, &jid) } else { chat.clone() };
+                if group && person == state.me {
+                    continue;
+                }
+                let read_at = receipt.read_timestamp.or(receipt.played_timestamp).unwrap_or(0);
+                let delivered_at = receipt.receipt_timestamp.unwrap_or(read_at);
+                keep(crate::receipts::save_receipt(&state.db, &chat, &id, &person, delivered_at, read_at));
+            }
+        }
+        let attachment = attachment_of(&content);
+        let quote = content.quote.map(|(target, participant, text)| Quote {
+            target: target.map(Into::into),
+            sender: quote_sender(state, participant.as_deref()),
+            text: text.into(),
+        });
+        let (text, mentions) = resolve_mentions(state, content.text, &content.mentions);
+        stored.push(StoredMessage {
+            chat: chat.clone(),
+            sender_name: push_name.clone(),
+            keys: content.keys,
+            thumb: content.thumb,
+            expires,
+            message: Message {
+                id: 0,
+                wire_id: Some(id.into()),
+                sender: if from_me {
+                    Sender::Me
+                } else {
+                    Sender::Contact(push_name.into())
+                },
+                sender_jid: sender_jid.map(Into::into),
+                sent_at: local_time(ts),
+                text: text.into(),
+                media: content.media,
+                link: content.link,
+                quote,
+                delivery: if from_me { delivery } else { Delivery::Read },
+                attachment,
+                edited: false,
+                revoked: false,
+                reactions: Vec::new(),
+                mentions,
+                starred: false,
+            },
+        });
+    }
+    let unread = state.unread_after_history(&chat, conversation.unread_count);
+    keep(db::save_chat(
+        &state.db,
+        &ChatPatch {
+            jid: chat.clone(),
+            name,
+            group,
+            pinned: conversation.pinned.map(|p| p > 0),
+            muted,
+            unread,
+            last_ts,
+            archived: conversation.archived,
+            muted_until,
+        },
+    ));
+    if let Some(seconds) = conversation.ephemeral_expiration {
+        keep(db::set_chat_timer(&state.db, &chat, seconds));
+    }
+    keep(db::save_messages(&mut state.db, &stored));
+    let written = 1 + stored.len() + later.len();
+    for change in later {
+        match change {
+            Parsed::Edit { target, text } => {
+                keep(db::apply_edit(&state.db, &chat, &target, &text));
+            }
+            Parsed::Revoke { target } => {
+                keep(db::apply_revoke(&state.db, &chat, &target, crate::plus::current().keep_deleted));
+            }
+            _ => {}
+        }
+    }
+    written
 }
 
 fn history_actor(state: &State, chat: &str, group: bool, key: Option<&wa::MessageKey>) -> String {
@@ -2783,7 +3313,7 @@ fn save_own_poll(state: &Shared, chat: &str, id: &str, media: &Media, secret: &[
     let Media::Poll(poll) = media else {
         return Ok(());
     };
-    let creator = state.lock().map(|state| state.me.clone()).unwrap_or_default();
+    let creator = state.with(|state| state.me.clone());
     let stored = db::StoredPoll {
         question: poll.question.to_string(),
         options: poll.options.iter().map(|option| option.name.to_string()).collect(),

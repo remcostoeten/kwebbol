@@ -9,7 +9,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, InterruptHandle, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use whatsapp_rust::wacore::poll::compute_option_hash;
 
@@ -104,12 +104,29 @@ CREATE TABLE IF NOT EXISTS pins (
     chat TEXT NOT NULL, wire_id TEXT NOT NULL, pinned_at INTEGER NOT NULL, ends INTEGER NOT NULL,
     PRIMARY KEY (chat, wire_id)
 );
+CREATE TABLE IF NOT EXISTS unsent_marks (chat TEXT PRIMARY KEY, as_read INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS unsent_receipts (
+    chat TEXT NOT NULL, wire_id TEXT NOT NULL, sender TEXT NOT NULL DEFAULT '', PRIMARY KEY (chat, wire_id)
+);
+CREATE TABLE IF NOT EXISTS receipts (
+    chat TEXT NOT NULL, wire_id TEXT NOT NULL, person TEXT NOT NULL, expected INTEGER NOT NULL DEFAULT 0,
+    delivered_at INTEGER NOT NULL DEFAULT 0, read_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat, wire_id, person)
+);
+CREATE INDEX IF NOT EXISTS receipts_by_person ON receipts (person);
+CREATE TABLE IF NOT EXISTS drafts (chat TEXT PRIMARY KEY, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS stickers (
+    sha BLOB PRIMARY KEY, direct_path TEXT NOT NULL DEFAULT '', media_key BLOB NOT NULL DEFAULT x'',
+    enc_sha BLOB, length INTEGER NOT NULL DEFAULT 0, mime TEXT NOT NULL DEFAULT 'image/webp',
+    width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0,
+    favorited_at INTEGER NOT NULL DEFAULT 0, used_at INTEGER NOT NULL DEFAULT 0, local_path TEXT
+);
 ";
 
 const NEARBY: usize = 3000;
 const SEARCH_ROW: &str = "(s.rowid & 1073741823)";
 
-const MIGRATIONS: [&str; 22] = [
+const MIGRATIONS: [&str; 23] = [
     "ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE chats ADD COLUMN avatar TEXT",
     "ALTER TABLE chats ADD COLUMN avatar_checked INTEGER NOT NULL DEFAULT 0",
@@ -133,6 +150,7 @@ const MIGRATIONS: [&str; 22] = [
     "INSERT OR IGNORE INTO search_queue (message) SELECT rowid FROM messages
      WHERE text <> '' AND (ts << 30) | rowid NOT IN (SELECT id FROM message_search_docsize)",
     "ALTER TABLE chats ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE chats ADD COLUMN emptied INTEGER NOT NULL DEFAULT 0",
 ];
 
 const SCHEMA_VERSION: i32 = schema_version();
@@ -201,6 +219,19 @@ pub struct Expired {
     pub chat: String,
     pub wire_id: String,
     pub file: Option<String>,
+}
+
+pub struct StoredKey {
+    pub wire_id: String,
+    pub sender: String,
+    pub from_me: bool,
+    pub ts: i64,
+}
+
+pub struct Removed {
+    pub wire_ids: Vec<String>,
+    pub files: Vec<String>,
+    pub gone: bool,
 }
 
 /**
@@ -279,7 +310,7 @@ pub fn follow_media_folder(db: &Connection, old: &Path, new: &Path) -> rusqlite:
     if meta(db, "media_folder").as_deref() == Some(new.as_str()) {
         return Ok(());
     }
-    for (table, column) in [("messages", "local_path"), ("chats", "avatar")] {
+    for (table, column) in [("messages", "local_path"), ("chats", "avatar"), ("stickers", "local_path")] {
         db.execute(
             &format!(
                 "UPDATE {table} SET {column} = ?2 || substr({column}, length(?1) + 1)
@@ -494,7 +525,8 @@ pub fn clear_account(db: &Connection) -> rusqlite::Result<()> {
          DELETE FROM search_queue; DELETE FROM searches;
          DELETE FROM messages; DELETE FROM chats; DELETE FROM names; DELETE FROM aliases;
          DELETE FROM reactions; DELETE FROM polls; DELETE FROM poll_votes; DELETE FROM meta;
-         DELETE FROM stars; DELETE FROM pins;",
+         DELETE FROM stars; DELETE FROM pins; DELETE FROM unsent_marks; DELETE FROM unsent_receipts;
+         DELETE FROM receipts; DELETE FROM drafts; DELETE FROM stickers;",
     )?;
     tx.execute_batch(SCHEMA)?;
     tx.commit()
@@ -523,6 +555,25 @@ pub fn save_name(db: &Connection, jid: &str, name: &str, rank: NameRank) -> rusq
          ON CONFLICT(jid) DO UPDATE SET name = excluded.name, rank = excluded.rank
          WHERE excluded.rank >= names.rank",
         params![jid, name.trim(), rank as i64],
+    )?;
+    Ok(())
+}
+
+/**
+ * @name save_contact_name
+ * @description Names a person as saved in your contacts, also on the chat with them.
+ *
+ * @example
+ * save_contact_name(&db, "31612345678@s.whatsapp.net", "Lotte")?;
+ */
+pub fn save_contact_name(db: &Connection, jid: &str, name: &str) -> rusqlite::Result<()> {
+    if name.trim().is_empty() {
+        return Ok(());
+    }
+    save_name(db, jid, name, NameRank::Contact)?;
+    db.execute(
+        "UPDATE chats SET name = ?2 WHERE jid = ?1 AND is_group = 0",
+        params![jid, name.trim()],
     )?;
     Ok(())
 }
@@ -605,7 +656,7 @@ pub fn expires_at(sent: i64, timer: u32) -> i64 {
  */
 pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired>> {
     let tx = db.unchecked_transaction()?;
-    let expired = {
+    let mut expired = {
         let mut query = tx.prepare(
             "SELECT chat, wire_id, local_path FROM messages WHERE expires > 0 AND expires <= ?1",
         )?;
@@ -618,6 +669,25 @@ pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    erase_messages(
+        &tx,
+        &expired
+            .iter()
+            .map(|gone| (gone.chat.as_str(), gone.wire_id.as_str()))
+            .collect::<Vec<_>>(),
+    )?;
+    let unused = unused_files(
+        &tx,
+        expired.iter().filter_map(|gone| gone.file.clone()).collect(),
+    )?;
+    for gone in &mut expired {
+        gone.file = gone.file.take().filter(|file| unused.contains(file));
+    }
+    tx.commit()?;
+    Ok(expired)
+}
+
+fn erase_messages(db: &Connection, messages: &[(&str, &str)]) -> rusqlite::Result<()> {
     for statement in [
         "DELETE FROM reactions WHERE chat = ?1 AND target = ?2",
         "DELETE FROM poll_votes WHERE chat = ?1 AND poll_id = ?2",
@@ -625,14 +695,188 @@ pub fn remove_expired(db: &Connection, now: i64) -> rusqlite::Result<Vec<Expired
         "DELETE FROM messages WHERE chat = ?1 AND wire_id = ?2",
         "DELETE FROM stars WHERE chat = ?1 AND wire_id = ?2",
         "DELETE FROM pins WHERE chat = ?1 AND wire_id = ?2",
+        "DELETE FROM receipts WHERE chat = ?1 AND wire_id = ?2",
     ] {
-        let mut delete = tx.prepare(statement)?;
-        for gone in &expired {
-            delete.execute(params![gone.chat, gone.wire_id])?;
+        let mut delete = db.prepare(statement)?;
+        for (chat, wire_id) in messages {
+            delete.execute(params![chat, wire_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_messages(
+    db: &Connection,
+    chat: &str,
+    select: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Removed> {
+    let (wire_ids, files): (Vec<String>, Vec<Option<String>>) = db
+        .prepare(select)?
+        .query_map(params, |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    erase_messages(
+        db,
+        &wire_ids
+            .iter()
+            .map(|wire_id| (chat, wire_id.as_str()))
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(Removed {
+        files: unused_files(db, files.into_iter().flatten().collect())?,
+        wire_ids,
+        gone: false,
+    })
+}
+
+fn unused_files(db: &Connection, files: Vec<String>) -> rusqlite::Result<Vec<String>> {
+    if files.is_empty() {
+        return Ok(files);
+    }
+    let used = db
+        .prepare(
+            "SELECT local_path FROM messages WHERE local_path IS NOT NULL
+             UNION SELECT local_path FROM stickers WHERE local_path IS NOT NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<String>>>()?;
+    Ok(files
+        .into_iter()
+        .filter(|file| !used.contains(file))
+        .collect())
+}
+
+/**
+ * @name removal_cutoff
+ * @description The moment in unix seconds up to which the phone deleted or cleared a chat: the newest message it named, else when it did so, else everything.
+ *
+ * @example
+ * assert_eq!(removal_cutoff(Some(100), None, Some(200)), 100);
+ */
+pub fn removal_cutoff(
+    last_message: Option<i64>,
+    last_system_message: Option<i64>,
+    acted: Option<i64>,
+) -> i64 {
+    last_message
+        .max(last_system_message)
+        .filter(|seconds| *seconds > 0)
+        .or(acted)
+        .unwrap_or(i64::MAX)
+}
+
+/**
+ * @name newest_row
+ * @description The row of the message stored last. A removal asked for now leaves what is stored after it.
+ *
+ * @example
+ * let seen = newest_row(&db)?;
+ */
+pub fn newest_row(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("SELECT IFNULL(MAX(rowid), 0) FROM messages", [], |row| row.get(0))
+}
+
+/**
+ * @name delete_chat
+ * @description Removes the messages of a deleted chat: those up to a moment in unix seconds, and those stored up to the row `seen`. The chat leaves the list, unless another message is left.
+ *
+ * @example
+ * let removed = delete_chat(&db, "31612345678@s.whatsapp.net", now, 0)?;
+ */
+pub fn delete_chat(db: &Connection, chat: &str, until: i64, seen: i64) -> rusqlite::Result<Removed> {
+    let tx = db.unchecked_transaction()?;
+    let mut removed = remove_messages(
+        &tx,
+        chat,
+        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND (ts <= ?2 OR rowid <= ?3)",
+        params![chat, until, seen],
+    )?;
+    let kept: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1)",
+        [chat],
+        |row| row.get(0),
+    )?;
+    removed.gone = !kept;
+    if removed.gone {
+        for statement in [
+            "DELETE FROM reactions WHERE chat = ?1",
+            "DELETE FROM poll_votes WHERE chat = ?1",
+            "DELETE FROM polls WHERE chat = ?1",
+            "DELETE FROM stars WHERE chat = ?1",
+            "DELETE FROM pins WHERE chat = ?1",
+            "DELETE FROM unsent_marks WHERE chat = ?1",
+            "DELETE FROM receipts WHERE chat = ?1",
+            "DELETE FROM drafts WHERE chat = ?1",
+            "UPDATE chats SET last_ts = 0, unread = 0, pinned = 0, archived = 0, emptied = 0 WHERE jid = ?1",
+        ] {
+            tx.execute(statement, [chat])?;
         }
     }
     tx.commit()?;
-    Ok(expired)
+    Ok(removed)
+}
+
+/**
+ * @name clear_chat
+ * @description Removes the messages of a chat up to a moment in unix seconds or a stored row and keeps the chat in the list. Starred messages stay, unless they are to be removed too.
+ *
+ * @example
+ * let removed = clear_chat(&db, "31612345678@s.whatsapp.net", now, 0, false)?;
+ */
+pub fn clear_chat(
+    db: &Connection,
+    chat: &str,
+    until: i64,
+    seen: i64,
+    delete_starred: bool,
+) -> rusqlite::Result<Removed> {
+    let tx = db.unchecked_transaction()?;
+    let removed = remove_messages(
+        &tx,
+        chat,
+        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND (ts <= ?2 OR rowid <= ?3)
+         AND (?4 OR wire_id NOT IN (SELECT wire_id FROM stars WHERE starred = 1))",
+        params![chat, until, seen, delete_starred],
+    )?;
+    tx.execute(
+        "UPDATE chats SET emptied = 1, unread = CASE WHEN EXISTS
+             (SELECT 1 FROM messages WHERE chat = ?1 AND ts > ?2 AND rowid > ?3 AND from_me = 0) THEN unread ELSE 0 END
+         WHERE jid = ?1",
+        params![chat, until, seen],
+    )?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+/**
+ * @name delete_message
+ * @description Removes one message that was deleted for you only. The chat stays in the list, also when it was the last one.
+ *
+ * @example
+ * let removed = delete_message(&db, "31612345678@s.whatsapp.net", "3EB0")?;
+ */
+pub fn delete_message(db: &Connection, chat: &str, wire_id: &str) -> rusqlite::Result<Removed> {
+    let tx = db.unchecked_transaction()?;
+    let removed = remove_messages(
+        &tx,
+        chat,
+        "SELECT wire_id, local_path FROM messages WHERE chat = ?1 AND wire_id = ?2",
+        params![chat, wire_id],
+    )?;
+    if !removed.wire_ids.is_empty() {
+        tx.execute(
+            "UPDATE chats SET emptied = 1,
+                 unread = CASE WHEN EXISTS(SELECT 1 FROM messages WHERE chat = ?1) THEN unread ELSE 0 END
+             WHERE jid = ?1",
+            [chat],
+        )?;
+    }
+    tx.commit()?;
+    Ok(removed)
 }
 
 /**
@@ -655,6 +899,121 @@ pub fn add_unread(db: &Connection, jid: &str, count: u32) -> rusqlite::Result<()
         params![jid, count],
     )?;
     Ok(())
+}
+
+/**
+ * @name keep_unsent_mark
+ * @description Remembers that the phone has not heard yet that a chat was marked read or unread. The newest choice replaces the older one.
+ *
+ * @example
+ * keep_unsent_mark(&db, "31612345678@s.whatsapp.net", true)?;
+ */
+pub fn keep_unsent_mark(db: &Connection, chat: &str, read: bool) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO unsent_marks (chat, as_read) VALUES (?1, ?2) ON CONFLICT(chat) DO UPDATE SET as_read = excluded.as_read",
+        params![chat, read],
+    )?;
+    Ok(())
+}
+
+/**
+ * @name drop_unsent_mark
+ * @description Forgets the read or unread change waiting for a chat, because it arrived or the phone decided otherwise.
+ *
+ * @example
+ * drop_unsent_mark(&db, "31612345678@s.whatsapp.net")?;
+ */
+pub fn drop_unsent_mark(db: &Connection, chat: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM unsent_marks WHERE chat = ?1", [chat])?;
+    Ok(())
+}
+
+/**
+ * @name unsent_marks
+ * @description The read and unread changes to send again, as chat and whether it was read. A change that no longer fits the chat, such as read after a newer message arrived, is forgotten.
+ *
+ * @example
+ * for (chat, read) in unsent_marks(&db)? { send(chat, read); }
+ */
+pub fn unsent_marks(db: &Connection) -> rusqlite::Result<Vec<(String, bool)>> {
+    db.execute(
+        "DELETE FROM unsent_marks WHERE NOT EXISTS (
+             SELECT 1 FROM chats c WHERE c.jid = unsent_marks.chat AND (c.unread = 0) = unsent_marks.as_read)",
+        [],
+    )?;
+    let mut statement = db.prepare("SELECT chat, as_read FROM unsent_marks ORDER BY chat")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnsentReceipts {
+    pub chat: String,
+    pub sender: Option<String>,
+    pub ids: Vec<String>,
+}
+
+/**
+ * @name keep_unsent_receipts
+ * @description Remembers read receipts that could not be sent.
+ *
+ * @example
+ * keep_unsent_receipts(&db, "31612345678@s.whatsapp.net", None, &["3EB0".to_string()])?;
+ */
+pub fn keep_unsent_receipts(db: &Connection, chat: &str, sender: Option<&str>, ids: &[String]) -> rusqlite::Result<()> {
+    let mut insert = db.prepare("INSERT OR IGNORE INTO unsent_receipts (chat, wire_id, sender) VALUES (?1, ?2, ?3)")?;
+    for id in ids {
+        insert.execute(params![chat, id, sender.unwrap_or_default()])?;
+    }
+    Ok(())
+}
+
+/**
+ * @name drop_unsent_receipts
+ * @description Forgets read receipts that have been sent now.
+ *
+ * @example
+ * drop_unsent_receipts(&db, &unsent.chat, &unsent.ids)?;
+ */
+pub fn drop_unsent_receipts(db: &Connection, chat: &str, ids: &[String]) -> rusqlite::Result<()> {
+    let mut delete = db.prepare("DELETE FROM unsent_receipts WHERE chat = ?1 AND wire_id = ?2")?;
+    for id in ids {
+        delete.execute(params![chat, id])?;
+    }
+    Ok(())
+}
+
+/**
+ * @name unsent_receipts
+ * @description The read receipts to send again, grouped by chat and by who sent the messages.
+ *
+ * @example
+ * for unsent in unsent_receipts(&db)? { send(&unsent.chat, &unsent.ids); }
+ */
+pub fn unsent_receipts(db: &Connection) -> rusqlite::Result<Vec<UnsentReceipts>> {
+    let mut statement =
+        db.prepare("SELECT chat, sender, wire_id FROM unsent_receipts ORDER BY chat, sender, wire_id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut groups: Vec<UnsentReceipts> = Vec::new();
+    for row in rows {
+        let (chat, sender, id) = row?;
+        let sender = Some(sender).filter(|sender| !sender.is_empty());
+        match groups.last_mut() {
+            Some(group) if group.chat == chat && group.sender == sender => group.ids.push(id),
+            _ => groups.push(UnsentReceipts {
+                chat,
+                sender,
+                ids: vec![id],
+            }),
+        }
+    }
+    Ok(groups)
 }
 
 /**
@@ -769,6 +1128,40 @@ pub fn save_messages(db: &mut Connection, messages: &[StoredMessage]) -> rusqlit
     Ok(())
 }
 
+/**
+ * @name save_draft
+ * @description Keeps the unsent text of a chat on this computer. Blank text removes it.
+ *
+ * @example
+ * save_draft(&db, "31612345678@s.whatsapp.net", "See you at")?;
+ */
+pub fn save_draft(db: &Connection, chat: &str, text: &str) -> rusqlite::Result<()> {
+    if text.trim().is_empty() {
+        db.prepare_cached("DELETE FROM drafts WHERE chat = ?1")?
+            .execute([chat])?;
+    } else {
+        db.prepare_cached(
+            "INSERT INTO drafts (chat, text) VALUES (?1, ?2)
+             ON CONFLICT(chat) DO UPDATE SET text = excluded.text",
+        )?
+        .execute(params![chat, text])?;
+    }
+    Ok(())
+}
+
+/**
+ * @name load_drafts
+ * @description The unsent text of every chat that has some, as pairs of chat and text.
+ *
+ * @example
+ * let drafts = load_drafts(&db)?;
+ */
+pub fn load_drafts(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut statement = db.prepare("SELECT chat, text FROM drafts")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
 pub fn set_delivery(
     db: &Connection,
     chat: &str,
@@ -821,6 +1214,7 @@ fn media_columns(media: &Media) -> (&'static str, String) {
         Media::Poll(poll) => ("poll", poll.question.to_string()),
         Media::ViewOnce(label) => ("view_once", label.to_string()),
         Media::Unsupported => ("unsupported", String::new()),
+        Media::Notice(line) => ("notice", line.to_string()),
     }
 }
 
@@ -891,6 +1285,7 @@ fn media_from(kind: &str, meta: &str) -> Media {
         }),
         "view_once" => Media::ViewOnce(meta.to_string().into()),
         "unsupported" => Media::Unsupported,
+        "notice" => Media::Notice(meta.to_string().into()),
         _ => Media::None,
     }
 }
@@ -995,12 +1390,12 @@ pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
                 c.muted, c.unread, c.archived, c.avatar, c.timer, c.muted_until, {MESSAGE_COLUMNS}
              FROM chats c
              LEFT JOIN names chat_names ON chat_names.jid = c.jid
-             JOIN messages m ON m.rowid = (
+             LEFT JOIN messages m ON m.rowid = (
                 SELECT latest.rowid FROM messages latest
                 WHERE latest.chat = c.jid ORDER BY latest.ts DESC, latest.rowid DESC LIMIT 1
              )
              LEFT JOIN names n ON n.jid = m.sender
-             WHERE c.last_ts > 0"
+             WHERE c.last_ts > 0 AND (m.rowid IS NOT NULL OR c.emptied = 1)"
     ))?;
     let rows = chats_query.query_map([], |row| {
         Ok((
@@ -1014,7 +1409,9 @@ pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
             row.get::<_, Option<String>>(7)?,
             row.get::<_, u32>(8)?,
             row.get::<_, i64>(9)?,
-            message_from_row_at(row, 10)?,
+            row.get::<_, Option<String>>(10)?
+                .map(|_| message_from_row_at(row, 10))
+                .transpose()?,
         ))
     })?;
     let now = chrono::Local::now().timestamp();
@@ -1049,7 +1446,7 @@ pub fn load_chats(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
                 .filter(|path| Path::new(path).exists())
                 .map(SharedString::from),
             presence: None,
-            preview: Some(preview),
+            preview,
             messages: Vec::new(),
             loaded: false,
             timer,
@@ -1076,6 +1473,34 @@ pub fn load_thread(db: &Connection, jid: &str, limit: i64) -> rusqlite::Result<V
     messages.reverse();
     hydrate_messages(db, jid, &mut messages)?;
     Ok(messages)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SharedKind {
+    Media,
+    Files,
+    Links,
+}
+
+/**
+ * @name shared_in_chat
+ * @description The photos and videos, the files, or the messages with a link in a chat, newest first. Deleted messages are left out.
+ *
+ * @example
+ * let files = shared_in_chat(&db, "31612345678@s.whatsapp.net", SharedKind::Files, 20)?;
+ */
+pub fn shared_in_chat(db: &Connection, jid: &str, kind: SharedKind, limit: i64) -> rusqlite::Result<Vec<Message>> {
+    let filter = match kind {
+        SharedKind::Media => "m.media IN ('photo', 'video', 'gif')",
+        SharedKind::Files => "m.media = 'file'",
+        SharedKind::Links => "(m.text LIKE '%http://%' OR m.text LIKE '%https://%')",
+    };
+    let mut query = db.prepare_cached(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN names n ON n.jid = m.sender
+         WHERE m.chat = ?1 AND m.revoked = 0 AND {filter} ORDER BY m.ts DESC, m.rowid DESC LIMIT ?2"
+    ))?;
+    let rows = query.query_map(params![jid, limit], message_from_row)?;
+    rows.collect()
 }
 
 /**
@@ -1339,7 +1764,7 @@ impl Source {
             }
             Source::All | Source::Nearby => {}
         }
-        clause.push_str(&format!("({})", filter.clause));
+        clause.push_str(&format!("m.media <> 'notice' AND ({})", filter.clause));
         params.extend(filter.params.iter().cloned());
         (clause, params)
     }
@@ -1833,6 +2258,31 @@ pub fn last_received(db: &Connection, chat: &str) -> Option<(String, i64)> {
     .ok()
 }
 
+/**
+ * @name message_key
+ * @description Who sent a stored message and when, which the phone needs to find it. Without an id, the newest message of the chat.
+ *
+ * @example
+ * let newest = message_key(&db, "31612345678@s.whatsapp.net", None);
+ */
+pub fn message_key(db: &Connection, chat: &str, wire_id: Option<&str>) -> Option<StoredKey> {
+    db.query_row(
+        "SELECT wire_id, sender, from_me, ts FROM messages
+         WHERE chat = ?1 AND media <> 'notice' AND (?2 IS NULL OR wire_id = ?2)
+         ORDER BY ts DESC, rowid DESC LIMIT 1",
+        params![chat, wire_id],
+        |row| {
+            Ok(StoredKey {
+                wire_id: row.get(0)?,
+                sender: row.get(1)?,
+                from_me: row.get(2)?,
+                ts: row.get(3)?,
+            })
+        },
+    )
+    .ok()
+}
+
 pub fn update_direct_path(
     db: &Connection,
     chat: &str,
@@ -1953,9 +2403,36 @@ pub fn set_avatar(
     Ok(())
 }
 
+/**
+ * @name replace_avatar
+ * @description Saves the new profile picture of a chat, or that it has none, and returns the file it no longer uses.
+ *
+ * @example
+ * let unused = replace_avatar(&db, "31612345678@s.whatsapp.net", None, now)?;
+ */
+pub fn replace_avatar(
+    db: &Connection,
+    jid: &str,
+    path: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
+    let old: Option<String> = db
+        .query_row("SELECT avatar FROM chats WHERE jid = ?1", [jid], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .optional()?
+        .flatten();
+    db.execute(
+        "UPDATE chats SET avatar = ?2, avatar_checked = ?3 WHERE jid = ?1",
+        params![jid, path, now],
+    )?;
+    Ok(old.filter(|old| Some(old.as_str()) != path))
+}
+
 pub fn oldest_message(db: &Connection, chat: &str) -> Option<(String, bool, i64)> {
     db.query_row(
-        "SELECT wire_id, from_me, ts FROM messages WHERE chat = ?1 ORDER BY ts ASC, rowid ASC LIMIT 1",
+        "SELECT wire_id, from_me, ts FROM messages WHERE chat = ?1 AND media <> 'notice'
+         ORDER BY ts ASC, rowid ASC LIMIT 1",
         [chat],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )

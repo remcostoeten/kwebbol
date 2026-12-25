@@ -134,6 +134,8 @@ pub enum Action {
     ToggleWindow,
     LaunchedAgain(String),
     OpenChat(String),
+    MarkRead(String),
+    Reply { chat: String, text: String },
     NewChat,
     AnswerCall,
     EndCall,
