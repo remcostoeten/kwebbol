@@ -29,6 +29,7 @@ use crate::wa::{self, Bridge, Command, Inbound, QuoteTarget};
 mod info;
 pub use info::InviteStep;
 mod marked;
+mod profile;
 mod removal;
 
 const NOTIFY_WITHIN_SECONDS: i64 = 120;
@@ -138,7 +139,7 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
     };
     Ok(Opened {
         linked: db::is_linked(&db),
-        me: db::meta(&db, "me_jid").unwrap_or_default(),
+        me: db::meta(&db, "my_name").unwrap_or_default(),
         thread,
         pins,
         searches: db::load_searches(&db).map_err(|error| error.to_string())?,
@@ -223,6 +224,7 @@ pub struct Store {
     pin_generations: HashMap<ChatId, u64>,
     menu: chat_menu::MenuState,
     info: info::InfoState,
+    profile: profile::Profile,
     snooze_wake: Option<Task<()>>,
 }
 
@@ -313,6 +315,7 @@ impl Store {
             pin_generations: HashMap::new(),
             menu: Default::default(),
             info: Default::default(),
+            profile: Default::default(),
             snooze_wake: None,
         };
         store.schedule_notification_snooze(cx);
@@ -2576,6 +2579,7 @@ impl Store {
             | Inbound::Members { .. }
             | Inbound::MembersChanged(_)
             | Inbound::Info(_)
+            | Inbound::Profile(_)
             | Inbound::StatusPosted(_) => Touched::NEITHER,
             Inbound::Avatar { chat, .. }
             | Inbound::Receipt { chat, .. }
@@ -2671,6 +2675,8 @@ impl Store {
                 self.pins.clear();
                 self.menu = Default::default();
                 self.info = Default::default();
+                self.profile = Default::default();
+                self.me = SharedString::default();
                 self.thread_revision = self.thread_revision.wrapping_add(1);
             }
             Inbound::Syncing(progress) => {
@@ -2843,6 +2849,7 @@ impl Store {
             }
             Inbound::ChatMenu(answer) => self.apply_menu(answer),
             Inbound::Info(answer) => self.apply_info(answer),
+            Inbound::Profile(answer) => self.apply_profile(answer),
         }
     }
 

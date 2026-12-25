@@ -76,7 +76,7 @@ pub const FEATURES: &[Feature] = &[
     feature(Coverage::Covered, "Links", "Select a link or its preview to open it in your browser. The first link you send gets a preview, which you can remove before sending or turn off in Settings."),
     feature(Coverage::Missing, "Communities, channels and broadcast lists", ""),
     feature(Coverage::Covered, "Block and report", "In the menu of a private chat. Group and message reports stay on your phone."),
-    feature(Coverage::Missing, "Edit your profile", ""),
+    feature(Coverage::Covered, "Edit your profile", "Change your picture, name and about text in Settings."),
     feature(Coverage::Missing, "More than one account", ""),
     feature(Coverage::Extra, "An app for Linux", "WhatsApp's own desktop apps are for Windows and Mac."),
     feature(Coverage::Extra, "Command palette", "Press Ctrl+K to open a chat, find a message or run a command."),
