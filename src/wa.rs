@@ -37,6 +37,8 @@ use crate::model::{
 };
 
 const RECONNECT_AFTER: Duration = Duration::from_secs(5);
+const AVATAR_TIMEOUT: Duration = Duration::from_secs(30);
+const AVATAR_RETRY: Duration = Duration::from_secs(600);
 const HISTORY_BATCH: usize = 2000;
 const STATUS_BACKGROUND: u32 = 0xFFB8693A;
 
@@ -435,6 +437,7 @@ async fn serve_commands(
     calls: Calls,
 ) {
     let downloads = Arc::new(tokio::sync::Semaphore::new(3));
+    let mut avatars = tokio::task::JoinSet::new();
     while let Ok(command) = commands.recv().await {
         match command {
             Command::Send { chat, text, local, quote, mentions, link } => {
@@ -721,7 +724,8 @@ async fn serve_commands(
                 let client = client.clone();
                 let state = state.clone();
                 let inbound = inbound.clone();
-                tokio::spawn(async move { fetch_avatars(&client, &state, &inbound).await });
+                avatars.abort_all();
+                avatars.spawn(async move { fetch_avatars(&client, &state, &inbound).await });
             }
             Command::Logout => {
                 logged_out.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -976,60 +980,66 @@ fn resolve_mentions(state: &State, text: String, jids: &[String]) -> (String, Ve
 
 async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSender<Inbound>) {
     let now = chrono::Local::now().timestamp();
-    let due = state.lock().map(|s| db::avatars_due(&s.db, now)).unwrap_or_default();
+    let mut due = state.lock().map(|s| db::avatars_due(&s.db, now)).unwrap_or_default();
     let dir = media_dir().with_file_name("avatars");
     if let Err(error) = ensure_private_cache_dir(&dir) {
         eprintln!("could not secure the avatar cache: {error}");
         return;
     }
-    for chat in due {
-        let Ok(jid) = chat.parse::<Jid>() else {
-            continue;
-        };
-        let target = if jid.is_group() {
-            ProfilePictureTarget::Group(&jid)
-        } else {
-            ProfilePictureTarget::Contact(&jid)
-        };
-        let found = client
-            .pictures()
-            .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Preview))
-            .await
-            .ok()
-            .and_then(|lookup| lookup.into_found());
-        let mut saved = None;
-        if let Some(picture) = found {
-            let url = picture.url.clone();
-            let bytes = tokio::task::spawn_blocking(move || {
-                ureq::get(&url).call().ok()?.body_mut().read_to_vec().ok()
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(bytes) = bytes {
-                let stem: String = chat.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-                let file = dir.join(format!("{stem}.jpg"));
-                let key = crate::security::data_key().ok();
-                let saved_file = tokio::task::spawn_blocking(move || {
-                    key.filter(|key| crate::security::write_media_file(&file, &bytes, key).is_ok())
-                        .map(|_| file)
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some(file) = saved_file {
-                    saved = Some(file.to_string_lossy().to_string());
+    while !due.is_empty() {
+        let mut failed = Vec::new();
+        for chat in due {
+            let Ok(jid) = chat.parse::<Jid>() else {
+                continue;
+            };
+            let stem: String = chat.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            match fetch_avatar(client, &jid, dir.join(format!("{stem}.jpg"))).await {
+                Ok(saved) => {
+                    if let Ok(state) = state.lock() {
+                        db::set_avatar(&state.db, &chat, saved.as_deref(), chrono::Local::now().timestamp()).ok();
+                    }
+                    if let Some(path) = saved {
+                        inbound.send(Inbound::Avatar { chat, path }).await.ok();
+                    }
                 }
+                Err(()) => failed.push(chat),
             }
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        if let Ok(state) = state.lock() {
-            db::set_avatar(&state.db, &chat, saved.as_deref(), now).ok();
+        due = failed;
+        if !due.is_empty() {
+            tokio::time::sleep(AVATAR_RETRY).await;
         }
-        if let Some(path) = saved {
-            inbound.send(Inbound::Avatar { chat, path }).await.ok();
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+async fn fetch_avatar(client: &Client, jid: &Jid, file: PathBuf) -> Result<Option<String>, ()> {
+    let target = if jid.is_group() {
+        ProfilePictureTarget::Group(jid)
+    } else {
+        ProfilePictureTarget::Contact(jid)
+    };
+    let lookup = client
+        .pictures()
+        .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Preview))
+        .await
+        .map_err(|_| ())?;
+    let Some(picture) = lookup.into_found() else {
+        return Ok(None);
+    };
+    let url = picture.url.clone();
+    tokio::task::spawn_blocking(move || {
+        let request = ureq::get(&url).config().timeout_global(Some(AVATAR_TIMEOUT)).build();
+        let bytes = request.call().ok()?.body_mut().read_to_vec().ok()?;
+        let key = crate::security::data_key().ok()?;
+        crate::security::write_media_file(&file, &bytes, &key).ok()?;
+        Some(file.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(Some)
+    .ok_or(())
 }
 
 fn outgoing(
