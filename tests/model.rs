@@ -96,6 +96,6 @@ fn a_live_location_says_until_when_and_when_it_ended() {
     assert_eq!(live.status(sent, at(1)), "Sharing ended");
     live.stopped = false;
     live.until = None;
-    assert_eq!(live.status(sent, at(479)), "Live, follow it on your phone");
+    assert_eq!(live.status(sent, at(479)), "Live. Updates are not supported yet, follow it on your phone");
     assert_eq!(live.status(sent, at(480)), "Sharing ended");
 }

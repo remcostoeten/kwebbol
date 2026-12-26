@@ -168,8 +168,11 @@ impl LiveLocation {
         let ends = self.until.unwrap_or(sent_at + TimeDelta::hours(8));
         if !self.stopped && now < ends {
             return match self.until {
-                Some(until) => format!("Live until {}, follow it on your phone", until.format("%H:%M")),
-                None => "Live, follow it on your phone".to_string(),
+                Some(until) => format!(
+                    "Live until {}. Updates are not supported yet, follow it on your phone",
+                    until.format("%H:%M")
+                ),
+                None => "Live. Updates are not supported yet, follow it on your phone".to_string(),
             };
         }
         match self.until {
