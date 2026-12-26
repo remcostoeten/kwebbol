@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.0-alpha.9 - 2026-12-26
+
+- Link Kwebbol with a code on your phone when its camera cannot scan the QR code.
+- Delete and clear chats, or delete a message only for you. Chats and messages that you delete on your phone go away here too.
+- See who is in a group, leave it, or join one from an invite link. Renames, joins, leaves and admin changes show in the chat.
+- See the info of a contact with shared media and groups in common, and save a new number as a contact.
+- Change your picture, name and about text in Settings.
+- See who received and read your message. Ticks in a group turn blue only when every member has read it.
+- Send recent and favourite stickers, and save a received one.
+- Message or save the contacts you receive, also when there are several.
+- A live location says that it is live and when it ended. Updates to its position are not supported yet.
+- Keep disappearing messages with a setting.
+- On Linux you can mark as read from a notification, and reply where your desktop supports it.
+- Unsent text is kept after you quit.
+- Audio files are sent and shown as audio.
+- A message that Kwebbol cannot display shows a line that says so.
+- Kwebbol says why it cannot connect to WhatsApp, and stops trying when that cannot help.
+- Saved files no longer replace a file in Downloads, and opened files are removed when you quit.
+- Fixes for removing and expiring messages, sending to the right chat, keyboard use and large pictures.
+
 ## 0.1.0-alpha.8 - 2026-12-19
 
 - Kwebbel is now called Kwebbol. Your chats, settings and downloads move along at the first start.
