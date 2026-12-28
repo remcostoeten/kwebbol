@@ -158,7 +158,7 @@ impl Recorder {
         }
         let samples = self.recording.samples();
         let from = ((self.heard * VOICE_RATE as f32) as usize).min(samples.len());
-        match listen(&samples[from..], VOICE_RATE, |problem| eprintln!("{problem}")) {
+        match listen(&samples[from..], VOICE_RATE, |problem| log::error!("{problem}")) {
             Ok(sound) => {
                 self.preview = Some(Preview {
                     _sound: sound,

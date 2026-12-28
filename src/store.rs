@@ -127,7 +127,7 @@ fn open_messages(path: &Path) -> Result<Opened, String> {
     let cache = crate::folders::cache_folder();
     db::follow_media_folder(&db, &crate::renamed::former(&cache), &cache).map_err(|error| error.to_string())?;
     if let Err(error) = settle_expired(&db, crate::settings::read().keep_disappearing) {
-        eprintln!("could not remove disappearing messages: {error}");
+        log::error!("could not remove disappearing messages: {error}");
     }
     let chats = db::load_chats(&db).map_err(|error| error.to_string())?;
     let contacts = db::load_contacts(&db).map_err(|error| error.to_string())?;
@@ -392,7 +392,7 @@ impl Store {
                 self.reload_stickers(cx);
             }
             Err(error) => {
-                eprintln!("could not open the message database: {error}");
+                log::error!("could not open the message database: {error}");
                 self.closed = Some(format!("Reason: {error}").into());
             }
         }
@@ -486,7 +486,7 @@ impl Store {
             Ok(Ok(gone)) if !gone.is_empty() => {
                 this.update(cx, |store, cx| store.forget_expired(gone, cx)).ok();
             }
-            Ok(Err(error)) => eprintln!("could not remove disappearing messages: {error}"),
+            Ok(Err(error)) => log::error!("could not remove disappearing messages: {error}"),
             _ => {}
         })
         .detach();
@@ -1294,7 +1294,7 @@ impl Store {
         let mut messages = match result {
             Ok(messages) => messages,
             Err(error) => {
-                eprintln!("could not load chat history: {error}");
+                log::error!("could not load chat history: {error}");
                 return;
             }
         };
@@ -1381,7 +1381,7 @@ impl Store {
         let mut messages = match result {
             Ok(messages) => messages,
             Err(error) => {
-                eprintln!("could not jump to the selected message: {error}");
+                log::error!("could not jump to the selected message: {error}");
                 return;
             }
         };
@@ -1453,7 +1453,7 @@ impl Store {
                 })
                 .collect::<HashMap<_, _>>(),
             Err(error) => {
-                eprintln!("could not refresh the open chat: {error}");
+                log::error!("could not refresh the open chat: {error}");
                 return;
             }
         };
@@ -1670,7 +1670,7 @@ impl Store {
         let mut older = match result {
             Ok(messages) => messages,
             Err(error) => {
-                eprintln!("could not load older messages: {error}");
+                log::error!("could not load older messages: {error}");
                 return;
             }
         };
@@ -1753,7 +1753,7 @@ impl Store {
         let mut newer = match result {
             Ok(messages) => messages,
             Err(error) => {
-                eprintln!("could not load newer messages: {error}");
+                log::error!("could not load newer messages: {error}");
                 return;
             }
         };
@@ -2067,7 +2067,7 @@ impl Store {
         crate::worker::run_later(move || {
             let db = db.lock().unwrap_or_else(PoisonError::into_inner);
             if let Err(error) = db::save_draft(&db, &id, &text) {
-                eprintln!("could not keep a draft: {error}");
+                log::error!("could not keep a draft: {error}");
             }
         });
     }
@@ -3123,7 +3123,7 @@ impl Store {
         let (chats, contacts) = match result {
             Ok(result) => result,
             Err(error) => {
-                eprintln!("could not reload the chat list: {error}");
+                log::error!("could not reload the chat list: {error}");
                 return;
             }
         };
@@ -3240,7 +3240,7 @@ pub fn remove_opened_files() {
         if entry.file_name().to_string_lossy().starts_with(&prefix)
             && let Err(error) = std::fs::remove_file(entry.path())
         {
-            eprintln!("could not remove an opened file: {error}");
+            log::error!("could not remove an opened file: {error}");
         }
     }
 }

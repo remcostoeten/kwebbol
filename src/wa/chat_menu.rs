@@ -145,7 +145,7 @@ async fn timer_locked(client: &Arc<Client>, state: &Shared, chat: &str) -> Optio
         .groups()
         .fetch_metadata(&jid)
         .await
-        .map_err(|error| eprintln!("could not load the group settings: {error}"))
+        .map_err(|error| log::error!("could not load the group settings: {error}"))
         .ok()?;
     let admin = state.with(|state| {
         meta.participants
@@ -168,7 +168,7 @@ async fn blocked_people(client: &Arc<Client>, state: &Shared) -> Option<Vec<Stri
         .blocking()
         .get_blocklist()
         .await
-        .map_err(|error| eprintln!("could not load the blocked people: {error}"))
+        .map_err(|error| log::error!("could not load the blocked people: {error}"))
         .ok()?;
     let mut people = Vec::new();
     for entry in &entries {

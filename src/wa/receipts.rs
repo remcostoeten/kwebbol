@@ -48,7 +48,7 @@ pub(super) async fn received(
                 if let Err(error) =
                     receipts::save_receipt(&state.db, &chat, id, &person, at, read_at)
                 {
-                    eprintln!("could not keep a receipt: {error}");
+                    log::error!("could not keep a receipt: {error}");
                 }
             }
         }
@@ -70,7 +70,7 @@ pub(super) async fn received(
         if let Some(people) = &people {
             for id in &unknown {
                 if let Err(error) = receipts::save_audience(&state.db, &chat, id, people) {
-                    eprintln!("could not keep who gets a message: {error}");
+                    log::error!("could not keep who gets a message: {error}");
                 }
             }
         }
@@ -140,7 +140,7 @@ async fn audience(client: &Arc<Client>, state: &Shared, group: &Jid) -> Option<V
         .groups()
         .routing_info(group)
         .await
-        .map_err(|error| eprintln!("could not load who gets a group message: {error}"))
+        .map_err(|error| log::error!("could not load who gets a group message: {error}"))
         .ok()?;
     Some(state.with(|state| {
         let mut people = Vec::new();

@@ -194,7 +194,7 @@ impl SearchField {
                     content.clone().with_token(label.range, token).unwrap_or(content)
                 });
             if let Err(error) = input.set_tokens(content, cx) {
-                eprintln!("could not show the filters as labels: {error}");
+                log::error!("could not show the filters as labels: {error}");
             }
         });
     }

@@ -19,6 +19,7 @@ hkdf = "0.12.4"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "crypto-rust", "sync-secret-service", "windows-native"] }
 libsqlite3-sys = { version = "0.40.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+log = "0.4"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 # rcgen 0.14.11 made P-384 the default key, which rtc-dtls 0.21.1 rejects. See vendor/PATCHES.md
 rcgen = { version = "=0.14.10", default-features = false }

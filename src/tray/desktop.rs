@@ -51,7 +51,7 @@ impl Tray {
                 Ok(())
             });
         if let Err(error) = shown {
-            eprintln!("could not update the tray icon: {error}");
+            log::error!("could not update the tray icon: {error}");
         }
     }
 }
@@ -218,7 +218,7 @@ pub fn start(snapshot: Snapshot, send: Sender<Action>) -> Option<Tray> {
     match build(&snapshot) {
         Ok(tray) => Some(tray),
         Err(error) => {
-            eprintln!("no tray icon: {error}");
+            log::error!("no tray icon: {error}");
             None
         }
     }

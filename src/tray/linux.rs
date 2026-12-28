@@ -424,7 +424,7 @@ pub fn start(snapshot: Snapshot, send: Sender<Action>) -> Option<Tray> {
     match (Item { snapshot, send }).spawn() {
         Ok(handle) => Some(Tray { handle }),
         Err(error) => {
-            eprintln!("no tray icon: {error}");
+            log::error!("no tray icon: {error}");
             None
         }
     }
@@ -445,7 +445,7 @@ pub fn announce(announcement: Announcement, send: Sender<Action>, _: &App) {
                     return false;
                 };
                 if let Err(error) = announce_with_reply(&connection, &announcement, &send).await {
-                    eprintln!("could not show a notification: {error}");
+                    log::error!("could not show a notification: {error}");
                 }
                 true
             });
@@ -490,7 +490,7 @@ pub fn announce(announcement: Announcement, send: Sender<Action>, _: &App) {
                 }
                 _ => {}
             }),
-            Err(error) => eprintln!("could not show a notification: {error}"),
+            Err(error) => log::error!("could not show a notification: {error}"),
         }
     });
 }

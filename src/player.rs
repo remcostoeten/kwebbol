@@ -330,7 +330,7 @@ fn hear(data: Arc<[u8]>, from: &str) -> Option<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| eprintln!("could not play the sound of a video: {error}"))
+        .map_err(|error| log::error!("could not play the sound of a video: {error}"))
         .ok()?;
     feed(child.stdin.take(), data);
     Some(child)

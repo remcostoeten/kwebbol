@@ -105,12 +105,12 @@ async fn load(client: &Arc<Client>, inbound: &ChannelSender<Inbound>) {
     let address = me.to_string();
     let text = about(client, &address)
         .await
-        .map_err(|error| eprintln!("could not load your about text: {error}"))
+        .map_err(|error| log::error!("could not load your about text: {error}"))
         .ok();
     answer(inbound, ProfileAnswer::Loaded(text)).await;
     let folder = media_dir().with_file_name("avatars");
     if let Err(error) = ensure_private_cache_dir(&folder) {
-        eprintln!("could not secure the avatar cache: {error}");
+        log::error!("could not secure the avatar cache: {error}");
         return;
     }
     if let Ok(path) = fetch_avatar(client, &me, folder, &address).await {
@@ -154,7 +154,7 @@ async fn set_about(client: &Arc<Client>, about: &str) -> Result<(), ProfileError
     }
     // Phones no longer show this older field, but it is the one Kwebbol can read back.
     if let Err(error) = profile.set_status_text(about).await {
-        eprintln!("could not keep the older about text in step: {error}");
+        log::error!("could not keep the older about text in step: {error}");
     }
     Ok(())
 }
@@ -164,14 +164,14 @@ fn write_picture(jpeg: &[u8]) -> Option<String> {
     let file = media_dir().with_file_name("avatars").join(name);
     let key = crate::security::data_key().ok()?;
     crate::security::write_media_file(&file, jpeg, &key)
-        .map_err(|error| eprintln!("could not keep your picture: {error}"))
+        .map_err(|error| log::error!("could not keep your picture: {error}"))
         .ok()?;
     Some(file.to_string_lossy().to_string())
 }
 
 pub(super) fn remember_name(state: &Shared, name: &str) {
     if let Err(error) = store_locally(state, |db| db::set_meta(db, "my_name", name)) {
-        eprintln!("could not save your name: {error}");
+        log::error!("could not save your name: {error}");
     }
 }
 
@@ -189,10 +189,10 @@ pub(super) async fn recover_name(client: Arc<Client>, state: Shared) {
     match asked {
         Ok(synced) if synced.all_synced() => {
             if let Err(error) = store_locally(&state, |db| db::set_meta(db, "name_asked", "1")) {
-                eprintln!("could not remember that your name was asked for: {error}");
+                log::error!("could not remember that your name was asked for: {error}");
             }
         }
-        Ok(_) => eprintln!("could not get your name yet, asking again after a reconnect"),
-        Err(error) => eprintln!("could not get your name: {error}"),
+        Ok(_) => log::error!("could not get your name yet, asking again after a reconnect"),
+        Err(error) => log::error!("could not get your name: {error}"),
     }
 }
