@@ -1239,3 +1239,48 @@ fn drafts_survive_a_restart_until_they_are_blanked_or_their_chat_is_deleted() {
     db::delete_chat(&db, other, i64::MAX, 0).expect("chat is deleted");
     assert!(db::load_drafts(&db).expect("drafts load").is_empty());
 }
+
+#[test]
+fn a_database_from_before_numbered_migrations_keeps_its_messages() {
+    let root = std::env::temp_dir().join(format!("kwebbol-db-unnumbered-{}", std::process::id()));
+    let path = root.join("kwebbol/messages.db");
+    std::fs::create_dir_all(root.join("kwebbol")).expect("folder is created");
+    let old = Connection::open(&path).expect("old database opens");
+    old.execute_batch(
+        "CREATE TABLE chats (
+             jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', is_group INTEGER NOT NULL DEFAULT 0,
+             pinned INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0,
+             unread INTEGER NOT NULL DEFAULT 0, last_ts INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE messages (
+             chat TEXT NOT NULL, wire_id TEXT NOT NULL, sender TEXT NOT NULL DEFAULT '',
+             sender_name TEXT NOT NULL DEFAULT '', from_me INTEGER NOT NULL, ts INTEGER NOT NULL,
+             text TEXT NOT NULL DEFAULT '', media TEXT NOT NULL DEFAULT '', media_meta TEXT NOT NULL DEFAULT '',
+             quote_id TEXT, quote_sender TEXT, quote_text TEXT, link_title TEXT, link_desc TEXT,
+             link_domain TEXT, delivery INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (chat, wire_id)
+         );
+         INSERT INTO chats (jid, name) VALUES ('chat@s.whatsapp.net', 'Lotte');
+         INSERT INTO messages (chat, wire_id, from_me, ts, text)
+         VALUES ('chat@s.whatsapp.net', 'old', 0, 100, 'see you at eight');
+         PRAGMA user_version = 1234567890;",
+    )
+    .expect("old schema is written");
+    drop(old);
+
+    for _ in 0..2 {
+        let db = db::open(&path).expect("database migrates");
+        let kept: (String, i64, i64) = db
+            .query_row(
+                "SELECT m.text, m.expires, c.emptied FROM messages m JOIN chats c ON c.jid = m.chat",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("message is read");
+        assert_eq!(kept, ("see you at eight".to_string(), 0, 0));
+        let version: i32 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version is read");
+        assert_eq!(version, 1);
+    }
+    std::fs::remove_dir_all(root).expect("temporary database directory is removed");
+}
