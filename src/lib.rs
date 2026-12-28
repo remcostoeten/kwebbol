@@ -15,6 +15,7 @@ mod folders;
 pub mod formatting;
 pub mod group_events;
 pub mod images;
+pub mod incoming;
 pub mod links;
 pub mod logging;
 pub mod marked;

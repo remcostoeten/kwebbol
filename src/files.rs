@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use gpui_kit::{Image, ImageFormat, SharedString};
 
+use crate::incoming::size_label;
 use crate::wa;
 
 const PROGRAM_EXTENSIONS: [&str; 34] = [
@@ -47,7 +48,7 @@ impl PendingFile {
         Ok(Self {
             path: path.to_path_buf(),
             name: name.into(),
-            size: wa::size_label(Some(details.len())).into(),
+            size: size_label(Some(details.len())).into(),
             thumb,
             pasted: false,
         })
@@ -69,7 +70,7 @@ impl PendingFile {
         let file = Self::inspect(&path, key)?;
         Ok(Self {
             name: "Pasted image".into(),
-            size: wa::size_label(Some(image.bytes.len() as u64)).into(),
+            size: size_label(Some(image.bytes.len() as u64)).into(),
             pasted: true,
             ..file
         })
