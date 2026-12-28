@@ -123,7 +123,7 @@ pub fn listen(socket: &Path, program: String, launched: impl Fn(String) + Send +
     let listener = match bind(socket) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("a second launch will open its own window: {error}");
+            log::warn!("a second launch will open its own window: {error}");
             return;
         }
     };

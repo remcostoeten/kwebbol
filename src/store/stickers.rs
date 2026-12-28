@@ -82,7 +82,7 @@ impl Store {
                         this.stickers.revision = turn;
                         this.changed(cx);
                     }
-                    Err(error) => eprintln!("could not load the stickers: {error}"),
+                    Err(error) => log::error!("could not load the stickers: {error}"),
                 }
             })
             .ok();

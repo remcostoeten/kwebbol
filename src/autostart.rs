@@ -115,7 +115,7 @@ pub fn replace_former_entry(enabled: bool) {
         return;
     }
     if let Err(error) = sync(enabled).and_then(|()| std::fs::remove_file(former)) {
-        eprintln!("could not replace the login entry: {error}");
+        log::error!("could not replace the login entry: {error}");
     }
 }
 

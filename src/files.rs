@@ -86,7 +86,7 @@ impl PendingFile {
         if self.pasted
             && let Err(error) = std::fs::remove_file(&self.path)
         {
-            eprintln!("could not remove a pasted image: {error}");
+            log::error!("could not remove a pasted image: {error}");
         }
     }
 }

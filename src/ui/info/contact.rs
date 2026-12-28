@@ -73,7 +73,7 @@ impl InfoPage {
                         this.shared.links = links;
                         this.shared.loaded = true;
                     }
-                    Err(error) => eprintln!("could not load what was shared: {error}"),
+                    Err(error) => log::error!("could not load what was shared: {error}"),
                 }
                 cx.notify();
             })

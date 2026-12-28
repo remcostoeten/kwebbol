@@ -31,7 +31,7 @@ pub fn start(path: &Path) {
         .name("search-index".into())
         .spawn(move || follow(&path, &changes));
     if let Err(error) = spawned {
-        eprintln!("could not start indexing messages for the search: {error}");
+        log::error!("could not start indexing messages for the search: {error}");
     }
 }
 
@@ -52,7 +52,7 @@ fn follow(path: &Path, changes: &Receiver<()>) {
     while changes.recv_blocking().is_ok() {
         std::thread::sleep(SETTLE);
         if let Err(error) = open(path).and_then(|mut db| catch_up(&mut db)) {
-            eprintln!("could not index messages for the search: {error}");
+            log::error!("could not index messages for the search: {error}");
         }
     }
 }

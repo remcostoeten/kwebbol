@@ -118,7 +118,7 @@ async fn downloaded(
 
 fn keep_path(state: &Shared, sha: &[u8], path: &str) {
     if let Err(error) = store_locally(state, |db| stickers::set_sticker_path(db, sha, path)) {
-        eprintln!("could not keep a sticker file: {error}");
+        log::error!("could not keep a sticker file: {error}");
     }
 }
 
@@ -260,7 +260,7 @@ async fn deliver(
         stickers::mark_used(db, &file.sha, stickers::millis(sent_at))
     });
     if let Err(error) = kept {
-        eprintln!("could not keep a recent sticker: {error}");
+        log::error!("could not keep a recent sticker: {error}");
     }
     Ok(id)
 }
@@ -353,7 +353,7 @@ async fn fetch(client: &Arc<Client>, file: &StickerFile) -> Option<String> {
     let bytes = client
         .download(&params, DownloadLimits::default())
         .await
-        .map_err(|error| eprintln!("could not download a sticker: {error}"))
+        .map_err(|error| log::error!("could not download a sticker: {error}"))
         .ok()?;
     let dir = media_dir();
     ensure_private_cache_dir(&dir).ok()?;
@@ -400,7 +400,7 @@ pub(super) async fn favorite_from_phone(
         stickers::set_favorite(db, &file.sha, favorite, at)
     });
     if let Err(error) = kept {
-        eprintln!("could not keep a favourite sticker: {error}");
+        log::error!("could not keep a favourite sticker: {error}");
     }
     inbound.send(Inbound::Stickers).await.ok();
 }
@@ -415,7 +415,7 @@ pub(super) async fn removed_from_phone(
     };
     let last_sent = update.action.last_sticker_sent_ts.map(stickers::millis);
     if let Err(error) = store_locally(state, |db| stickers::forget_recent(db, &sha, last_sent)) {
-        eprintln!("could not remove a recent sticker: {error}");
+        log::error!("could not remove a recent sticker: {error}");
     }
     inbound.send(Inbound::Stickers).await.ok();
 }

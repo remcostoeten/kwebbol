@@ -149,13 +149,13 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
     let types_text = !["ctrl-", "alt-", "cmd-", "super-"].iter().any(|held| search.contains(held));
     match KeyBinding::load(&search, Box::new(Search), outside_text.clone().filter(|_| types_text), false, None, cx) {
         Ok(binding) => bindings.push(binding),
-        Err(_) => eprintln!("ignoring shortcut \"{search}\" for search: not a valid keystroke"),
+        Err(_) => log::warn!("ignoring shortcut \"{search}\" for search: not a valid keystroke"),
     }
     for (name, action) in actions {
         let keys = settings.shortcut(name);
         match KeyBinding::load(&keys, action, None, false, None, cx) {
             Ok(binding) => bindings.push(binding),
-            Err(_) => eprintln!("ignoring shortcut \"{keys}\" for {name}: not a valid keystroke"),
+            Err(_) => log::warn!("ignoring shortcut \"{keys}\" for {name}: not a valid keystroke"),
         }
     }
     let chats: [Box<dyn gpui_kit::Action>; 9] = [
@@ -174,7 +174,7 @@ pub fn bind_shortcuts(settings: &Settings, cx: &mut App) {
         let keys = settings.shortcut(&name);
         match KeyBinding::load(&keys, action, outside_text.clone(), false, None, cx) {
             Ok(binding) => bindings.push(binding),
-            Err(_) => eprintln!("ignoring shortcut \"{keys}\" for {name}: not a valid keystroke"),
+            Err(_) => log::warn!("ignoring shortcut \"{keys}\" for {name}: not a valid keystroke"),
         }
     }
     cx.bind_keys(bindings);

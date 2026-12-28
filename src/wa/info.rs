@@ -61,7 +61,7 @@ pub(super) async fn run(
             tokio::spawn(async move {
                 let details = group_details(&client, &state, &chat)
                     .await
-                    .map_err(|error| eprintln!("could not load the group: {error}"))
+                    .map_err(|error| log::error!("could not load the group: {error}"))
                     .ok();
                 answer(&inbound, InfoAnswer::Group { chat, details }).await;
             });
@@ -79,7 +79,7 @@ pub(super) async fn run(
             tokio::spawn(async move {
                 let group = group_invite(&client, &code)
                     .await
-                    .map_err(|error| eprintln!("could not look up a group invite: {error}"))
+                    .map_err(|error| log::error!("could not look up a group invite: {error}"))
                     .ok();
                 answer(&inbound, InfoAnswer::Invite { code, group }).await;
             });
@@ -89,7 +89,7 @@ pub(super) async fn run(
             tokio::spawn(async move {
                 let membership = join(&client, &state, &code)
                     .await
-                    .map_err(|error| eprintln!("could not join a group: {error}"))
+                    .map_err(|error| log::error!("could not join a group: {error}"))
                     .ok();
                 answer(&inbound, InfoAnswer::Joined { code, membership }).await;
             });
@@ -104,7 +104,7 @@ pub(super) async fn run(
 async fn report_about(client: Arc<Client>, chat: String, inbound: ChannelSender<Inbound>) {
     let about = about(&client, &chat)
         .await
-        .map_err(|error| eprintln!("could not load an about text: {error}"))
+        .map_err(|error| log::error!("could not load an about text: {error}"))
         .ok();
     answer(&inbound, InfoAnswer::About { chat, about }).await;
 }
@@ -112,7 +112,7 @@ async fn report_about(client: Arc<Client>, chat: String, inbound: ChannelSender<
 async fn report_common_groups(client: Arc<Client>, chat: String, inbound: ChannelSender<Inbound>) {
     let groups = common_groups(&client, &chat)
         .await
-        .map_err(|error| eprintln!("could not load the groups in common: {error}"))
+        .map_err(|error| log::error!("could not load the groups in common: {error}"))
         .ok();
     answer(&inbound, InfoAnswer::CommonGroups { chat, groups }).await;
 }
@@ -264,7 +264,7 @@ async fn common_groups(client: &Arc<Client>, chat: &str) -> Result<Vec<CommonGro
             GroupLookupResult::Truncated { id, .. } => match groups.fetch_metadata(&id).await {
                 Ok(meta) => meta,
                 Err(error) => {
-                    eprintln!("could not load a large group: {error}");
+                    log::error!("could not load a large group: {error}");
                     continue;
                 }
             },

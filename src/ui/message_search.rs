@@ -143,7 +143,7 @@ impl MessageSearch {
                         cx.notify();
                     }
                     Ok(None) => {}
-                    Err(error) => eprintln!("could not count the search results: {error}"),
+                    Err(error) => log::error!("could not count the search results: {error}"),
                 }
             })
             .ok();
@@ -165,7 +165,7 @@ impl MessageSearch {
             Ok(Some(page)) => page,
             Ok(None) => return false,
             Err(error) => {
-                eprintln!("could not search all chats: {error}");
+                log::error!("could not search all chats: {error}");
                 return false;
             }
         };

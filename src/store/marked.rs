@@ -167,7 +167,7 @@ impl Store {
         let pins = match result {
             Ok(pins) => pins,
             Err(error) => {
-                eprintln!("could not load the pinned messages: {error}");
+                log::error!("could not load the pinned messages: {error}");
                 return;
             }
         };

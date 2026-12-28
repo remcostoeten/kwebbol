@@ -82,7 +82,7 @@ pub fn prepare(path: &Path, data: &[u8], folder: &Path) -> Result<PreparedVideo,
     if output.exists()
         && let Err(error) = std::fs::remove_file(&output)
     {
-        eprintln!("could not remove a converted video: {error}");
+        log::error!("could not remove a converted video: {error}");
     }
     video
 }

@@ -310,7 +310,7 @@ pub struct Bridge {
 impl Bridge {
     pub fn send(&self, command: Command) {
         if let Err(error) = self.commands.try_send(command) {
-            eprintln!("could not hand a command to WhatsApp: {error}");
+            log::error!("could not hand a command to WhatsApp: {error}");
         }
     }
 }
@@ -473,7 +473,7 @@ fn not_started(problem: &str, error: impl std::fmt::Display) -> String {
 }
 
 fn report_stop(inbound: &ChannelSender<Inbound>, reason: String) {
-    eprintln!("{reason}");
+    log::error!("{reason}");
     inbound.try_send(Inbound::Stopped(reason)).ok();
 }
 
@@ -563,7 +563,7 @@ async fn session(
     let database = match whatsapp_rust::store::SqliteDatabase::open(path.to_string_lossy().as_ref(), config).await {
         Ok(store) => store,
         Err(error) => {
-            eprintln!("could not open the session store: {error}");
+            log::error!("could not open the session store: {error}");
             inbound.send(Inbound::Error(format!("Could not open the WhatsApp session: {error}"))).await.ok();
             return SessionEnd::Retry;
         }
@@ -596,7 +596,7 @@ async fn session(
     let bot = match bot {
         Ok(bot) => bot,
         Err(error) => {
-            eprintln!("could not start WhatsApp: {error}");
+            log::error!("could not start WhatsApp: {error}");
             inbound.send(Inbound::Error(format!("Could not start WhatsApp: {error}"))).await.ok();
             return SessionEnd::Retry;
         }
@@ -649,7 +649,7 @@ async fn serve_commands(
                     Ok(jid) => client
                         .send_message(jid, outgoing_message)
                         .await
-                        .map_err(|error| eprintln!("send failed: {error}"))
+                        .map_err(|error| log::error!("send failed: {error}"))
                         .ok(),
                     Err(_) => None,
                 };
@@ -696,7 +696,7 @@ async fn serve_commands(
                         Ok(jid) => client
                             .send_message(jid, message)
                             .await
-                            .map_err(|error| eprintln!("forward failed: {error}"))
+                            .map_err(|error| log::error!("forward failed: {error}"))
                             .ok(),
                         Err(_) => None,
                     };
@@ -779,7 +779,7 @@ async fn serve_commands(
                             db::keep_unsent_receipts(db, &chat, sender.as_deref(), &ids)
                         });
                         if let Err(error) = kept {
-                            eprintln!("could not keep read receipts for later: {error}");
+                            log::error!("could not keep read receipts for later: {error}");
                         }
                     }
                 }
@@ -892,7 +892,7 @@ async fn serve_commands(
                     client
                         .fetch_message_history(&jid, &id, from_me, ts * 1000, 50)
                         .await
-                        .map_err(|error| eprintln!("could not ask the phone for older messages: {error}"))
+                        .map_err(|error| log::error!("could not ask the phone for older messages: {error}"))
                         .ok();
                 }
             }
@@ -935,7 +935,7 @@ async fn serve_commands(
             Command::Logout => {
                 logged_out.store(true, std::sync::atomic::Ordering::SeqCst);
                 let outcome = client.logout().await;
-                eprintln!("unlinked: {outcome:?}");
+                log::warn!("unlinked: {outcome:?}");
                 if let Err(error) = state.with(State::erase) {
                     report(&inbound, format!("Could not remove your local messages: {error}")).await;
                 }
@@ -1013,7 +1013,7 @@ async fn send_read_receipts(client: &Arc<Client>, chat: &Jid, sender: Option<&st
     client
         .mark_as_read(chat, sender.as_ref(), &refs)
         .await
-        .map_err(|error| eprintln!("could not send read receipts: {error}"))
+        .map_err(|error| log::error!("could not send read receipts: {error}"))
         .is_ok()
 }
 
@@ -1023,14 +1023,14 @@ async fn mark_chat(client: &Arc<Client>, state: &Shared, chat: &str, read: bool)
     };
     let sent = client.chat_actions().mark_chat_as_read(&jid, read, None).await;
     if let Err(error) = &sent {
-        eprintln!("could not mark a chat on your other devices: {error}");
+        log::error!("could not mark a chat on your other devices: {error}");
     }
     let kept = store_locally(state, |db| match &sent {
         Ok(_) => db::drop_unsent_mark(db, chat),
         Err(_) => db::keep_unsent_mark(db, chat, read),
     });
     if let Err(error) = kept {
-        eprintln!("could not keep a read change for later: {error}");
+        log::error!("could not keep a read change for later: {error}");
     }
     state.with(|state| state.marked(chat, u32::from(!read)));
 }
@@ -1047,7 +1047,7 @@ async fn retry_reads(client: &Arc<Client>, state: &Shared) {
         if send_read_receipts(client, &jid, unsent.sender.as_deref(), &unsent.ids).await {
             let dropped = store_locally(state, |db| db::drop_unsent_receipts(db, &unsent.chat, &unsent.ids));
             if let Err(error) = dropped {
-                eprintln!("could not forget sent read receipts: {error}");
+                log::error!("could not forget sent read receipts: {error}");
             }
         }
     }
@@ -1064,13 +1064,13 @@ async fn announce_presence(client: &Arc<Client>, hidden: bool) {
         presence.set_available().await
     };
     if let Err(error) = sent {
-        eprintln!("could not set your online status, it is set again after a reconnect: {error}");
+        log::error!("could not set your online status, it is set again after a reconnect: {error}");
     }
 }
 
 async fn request_link_code(client: Arc<Client>, number: String, inbound: ChannelSender<Inbound>) {
     if let Err(error) = client.wait_for_socket_ready(SOCKET_TIMEOUT).await {
-        eprintln!("could not get a linking code: {error}");
+        log::error!("could not get a linking code: {error}");
         inbound.send(Inbound::LinkCodeFailed(link_code_problem(None).to_string())).await.ok();
         return;
     }
@@ -1085,7 +1085,7 @@ async fn request_link_code(client: Arc<Client>, number: String, inbound: Channel
 }
 
 async fn report(inbound: &ChannelSender<Inbound>, message: String) {
-    eprintln!("{message}");
+    log::error!("{message}");
     inbound.send(Inbound::Error(message)).await.ok();
 }
 
@@ -1227,7 +1227,7 @@ async fn fetch_members(client: &Arc<Client>, state: &Shared, chat: &str) -> Opti
         .groups()
         .fetch_metadata(&jid)
         .await
-        .map_err(|error| eprintln!("could not load the group members: {error}"))
+        .map_err(|error| log::error!("could not load the group members: {error}"))
         .ok()?;
     let mut members: Vec<Member> = state.with(|state| {
         meta.participants
@@ -1298,7 +1298,7 @@ async fn fetch_avatars(client: &Arc<Client>, state: &Shared, inbound: &ChannelSe
     let mut due = state.with(|state| db::avatars_due(&state.db, now));
     let dir = media_dir().with_file_name("avatars");
     if let Err(error) = ensure_private_cache_dir(&dir) {
-        eprintln!("could not secure the avatar cache: {error}");
+        log::error!("could not secure the avatar cache: {error}");
         return;
     }
     while !due.is_empty() {
@@ -1361,7 +1361,7 @@ async fn picture_changed(
         };
         let dir = media_dir().with_file_name("avatars");
         if let Err(error) = ensure_private_cache_dir(&dir) {
-            eprintln!("could not secure the avatar cache: {error}");
+            log::error!("could not secure the avatar cache: {error}");
             return;
         }
         match fetch_avatar(&client, &jid, dir, &chat).await {
@@ -1600,7 +1600,7 @@ async fn send_file(
         tokio::task::spawn_blocking(move || match crate::video::prepare(&input, &data, &media_dir()) {
             Ok(mut video) => (video.converted.take().unwrap_or(data), Some(video)),
             Err(error) => {
-                eprintln!("sending a video as a file: {error}");
+                log::warn!("sending a video as a file: {error}");
                 (data, None)
             }
         })
@@ -1611,7 +1611,7 @@ async fn send_file(
     };
     let (data, length) = if voice.is_none() && !as_document && caption.is_empty() && crate::audio::is_audio(&file) {
         tokio::task::spawn_blocking(move || {
-            let length = crate::audio::probe(&data).map_err(|error| eprintln!("sending audio as a file: {error}")).ok();
+            let length = crate::audio::probe(&data).map_err(|error| log::warn!("sending audio as a file: {error}")).ok();
             (data, length)
         })
         .await
@@ -1639,7 +1639,7 @@ async fn send_file(
     let upload = client
         .upload(data, media_type, UploadOptions::default())
         .await
-        .map_err(|error| eprintln!("upload failed: {error}"))
+        .map_err(|error| log::error!("upload failed: {error}"))
         .ok()?;
     let caption = (!caption.is_empty()).then(|| caption.to_string());
     let context = context.map(MessageField::some).unwrap_or_default();
@@ -1740,7 +1740,7 @@ async fn send_file(
     let sent = client
         .send_message(jid, message)
         .await
-        .map_err(|error| eprintln!("send failed: {error}"))
+        .map_err(|error| log::error!("send failed: {error}"))
         .ok()?;
     let keys = MediaKeys {
         direct_path: upload.direct_path,
@@ -1813,7 +1813,7 @@ async fn reupload(
             media_key: &key,
         })
         .await
-        .map_err(|error| eprintln!("re-upload request failed: {error}"))
+        .map_err(|error| log::error!("re-upload request failed: {error}"))
         .ok()?;
     match result {
         MediaRetryResult::Success { direct_path, .. } => {
@@ -1854,14 +1854,14 @@ async fn download(
     let bytes = match client.download(&first, DownloadLimits::default()).await {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("download failed, asking the phone to upload it again: {error}");
+            log::error!("download failed, asking the phone to upload it again: {error}");
             let path = reupload(client, state, chat, wire_id, &keys.media_key).await?;
             let params =
                 DownloadParams::reupload(path, &keys.media_key, &keys.sha, keys.len, media_type).ok()?;
             client
                 .download(&params, DownloadLimits::default())
                 .await
-                .map_err(|error| eprintln!("download after re-upload failed: {error}"))
+                .map_err(|error| log::error!("download after re-upload failed: {error}"))
                 .ok()?
         }
     };
@@ -1914,7 +1914,7 @@ async fn handle(
             inbound.send(Inbound::LinkCode { code, valid_for }).await.ok();
         }
         Event::PairingCodeError(failed) => {
-            eprintln!("could not link with a code: {}", failed.error);
+            log::error!("could not link with a code: {}", failed.error);
             let problem = link_code_problem(failed.rejection).to_string();
             inbound.send(Inbound::LinkCodeFailed(problem)).await.ok();
         }
@@ -1968,8 +1968,8 @@ async fn handle(
         | Event::PairError(_)
         | Event::QrScannedWithoutMultidevice(_) => {
             match &*event {
-                Event::PairError(error) => eprintln!("linking failed: {}", error.error),
-                Event::StreamError(error) => eprintln!("WhatsApp stream error: {}", error.code),
+                Event::PairError(error) => log::error!("linking failed: {}", error.error),
+                Event::StreamError(error) => log::error!("WhatsApp stream error: {}", error.code),
                 _ => {}
             }
             if let Some(Failure::Passes(message)) = failure(&event) {
@@ -1987,7 +1987,7 @@ async fn handle(
             let live = match state.with(|state| live_messages(state, batch)) {
                 Ok(live) => live,
                 Err(error) => {
-                    eprintln!("could not save incoming messages: {error}");
+                    log::error!("could not save incoming messages: {error}");
                     inbound.send(Inbound::Error(format!("Could not process incoming messages: {error}"))).await.ok();
                     return;
                 }
@@ -2165,7 +2165,7 @@ async fn handle(
                     inbound.send(Inbound::Messages(vec![stored])).await.ok();
                 }
                 Ok(None) => {}
-                Err(error) => eprintln!("could not save a view once message: {error}"),
+                Err(error) => log::error!("could not save a view once message: {error}"),
             }
         }
         Event::StarUpdate(update) => {
@@ -2226,7 +2226,7 @@ async fn mark_read_quietly(client: &Client, chat: &Jid, ids: &[&str]) -> bool {
             receipt = receipt.children(vec![whatsapp_rust::NodeBuilder::new("list").children(items).build()]);
         }
         if let Err(error) = client.send_node(receipt.build()).await {
-            eprintln!("could not mark messages read on your other devices: {error}");
+            log::error!("could not mark messages read on your other devices: {error}");
             return false;
         }
     }
@@ -3291,14 +3291,14 @@ async fn send_card(
     let jid = chat.parse::<Jid>().ok()?;
     let mut secret = [0; 32];
     getrandom::fill(&mut secret)
-        .map_err(|error| eprintln!("could not create a message key: {error}"))
+        .map_err(|error| log::error!("could not create a message key: {error}"))
         .ok()?;
     let mut message = card_message(&media, &secret)?;
     with_chat_timer(state, chat, &mut message);
     let sent = client
         .send_message(jid, message)
         .await
-        .map_err(|error| eprintln!("send failed: {error}"))
+        .map_err(|error| log::error!("send failed: {error}"))
         .ok()?;
     let id = sent.message_id.to_string();
     let saved = save_own_poll(state, chat, &id, &media, &secret)

@@ -122,7 +122,7 @@ impl Store {
                 };
                 match loaded {
                     Ok(people) => list.people = people,
-                    Err(error) => eprintln!("could not load who received a message: {error}"),
+                    Err(error) => log::error!("could not load who received a message: {error}"),
                 }
                 list.revision = turn;
                 cx.notify();

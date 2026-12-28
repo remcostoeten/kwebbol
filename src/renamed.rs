@@ -29,7 +29,7 @@ pub(crate) fn move_settings() {
         return;
     };
     if let Err(error) = move_folder(&former(folder), folder) {
-        eprintln!("could not take over the settings: {error}");
+        log::error!("could not take over the settings: {error}");
     }
 }
 

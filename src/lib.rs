@@ -16,6 +16,7 @@ pub mod formatting;
 pub mod group_events;
 pub mod images;
 pub mod links;
+pub mod logging;
 pub mod marked;
 pub mod player;
 pub mod mentions;
@@ -69,6 +70,7 @@ pub fn run() {
     if !autostart::launched_at_login() && running::hand_over(&running::socket_path(), &running::Launch::current()) {
         return;
     }
+    logging::start();
     let app = application().with_assets(assets::Assets);
     #[cfg(target_os = "macos")]
     app.on_reopen(ui::app::show_windows);
@@ -121,7 +123,7 @@ pub fn run() {
         });
         cx.spawn(async move |cx| {
             if let Err(error) = opened.await {
-                eprintln!("could not open the window: {error}");
+                log::error!("could not open the window: {error}");
                 let _ = cx.update(|cx| cx.quit());
             }
         })

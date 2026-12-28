@@ -183,7 +183,7 @@ impl DevicesPanel {
             cx.notify();
             return;
         }
-        match listen(&self.recording, CALL_RATE, |problem| eprintln!("{problem}")) {
+        match listen(&self.recording, CALL_RATE, |problem| log::error!("{problem}")) {
             Ok(playing) => {
                 let length = playing.length + Duration::from_millis(300);
                 let finished = cx.spawn(async move |this, cx| {

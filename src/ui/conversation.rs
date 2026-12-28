@@ -1537,7 +1537,7 @@ impl Conversation {
                 }
                 match result {
                     Ok(matches) => this.matches = matches,
-                    Err(error) => eprintln!("could not search the chat history: {error}"),
+                    Err(error) => log::error!("could not search the chat history: {error}"),
                 }
                 this.match_ix = this.matches.len().saturating_sub(1);
                 this.reveal_match(cx);

@@ -51,7 +51,7 @@ pub(crate) fn sound_host() -> cpal::Host {
         && let Some(home) = std::env::var_os("HOME")
         && let Err(error) = ensure_sound_cookie(Path::new(&home))
     {
-        eprintln!("could not prepare the sound server cookie: {error}");
+        log::error!("could not prepare the sound server cookie: {error}");
     }
     cpal::default_host()
 }
