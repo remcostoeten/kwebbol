@@ -7,7 +7,10 @@ use chrono::NaiveDate;
 use gpui_kit::SharedString;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, ErrorCode, InterruptHandle, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{
+    Connection, ErrorCode, InterruptHandle, OptionalExtension, Transaction, TransactionBehavior, params,
+    params_from_iter,
+};
 
 use std::collections::{HashMap, HashSet};
 
@@ -93,10 +96,6 @@ WHEN old.text <> new.text OR old.ts <> new.ts BEGIN
     DELETE FROM search_queue WHERE message = old.rowid;
     INSERT INTO search_queue (message) SELECT new.rowid WHERE new.text <> '';
 END;
-CREATE TRIGGER IF NOT EXISTS search_removed AFTER DELETE ON messages BEGIN
-    DELETE FROM message_search WHERE rowid = (old.ts << 30) | old.rowid;
-    DELETE FROM search_queue WHERE message = old.rowid;
-END;
 CREATE TABLE IF NOT EXISTS stars (
     chat TEXT NOT NULL, wire_id TEXT NOT NULL, starred INTEGER NOT NULL, PRIMARY KEY (chat, wire_id)
 );
@@ -123,55 +122,82 @@ CREATE TABLE IF NOT EXISTS stickers (
 );
 ";
 
+const SEARCH_REMOVED: &str = "
+CREATE TRIGGER IF NOT EXISTS search_removed AFTER DELETE ON messages BEGIN
+    DELETE FROM message_search WHERE rowid = (old.ts << 30) | old.rowid;
+    DELETE FROM search_queue WHERE message = old.rowid;
+END;
+";
+
 const NEARBY: usize = 3000;
 const SEARCH_ROW: &str = "(s.rowid & 1073741823)";
 
-const MIGRATIONS: [&str; 23] = [
-    "ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE chats ADD COLUMN avatar TEXT",
-    "ALTER TABLE chats ADD COLUMN avatar_checked INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE messages ADD COLUMN dl_path TEXT",
-    "ALTER TABLE messages ADD COLUMN dl_key BLOB",
-    "ALTER TABLE messages ADD COLUMN dl_sha BLOB",
-    "ALTER TABLE messages ADD COLUMN dl_enc BLOB",
-    "ALTER TABLE messages ADD COLUMN dl_len INTEGER",
-    "ALTER TABLE messages ADD COLUMN dl_kind TEXT",
-    "ALTER TABLE messages ADD COLUMN mime TEXT",
-    "ALTER TABLE messages ADD COLUMN width INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE messages ADD COLUMN height INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE messages ADD COLUMN thumb BLOB",
-    "ALTER TABLE messages ADD COLUMN local_path TEXT",
-    "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE messages ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE messages ADD COLUMN expires INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE chats ADD COLUMN timer INTEGER NOT NULL DEFAULT 0",
-    "CREATE INDEX IF NOT EXISTS messages_by_expiry ON messages (expires) WHERE expires > 0",
-    "ALTER TABLE messages ADD COLUMN mentions TEXT NOT NULL DEFAULT ''",
-    "INSERT OR IGNORE INTO search_queue (message) SELECT rowid FROM messages
-     WHERE text <> '' AND (ts << 30) | rowid NOT IN (SELECT id FROM message_search_docsize)",
-    "ALTER TABLE chats ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE chats ADD COLUMN emptied INTEGER NOT NULL DEFAULT 0",
+type Migration = fn(&Connection) -> rusqlite::Result<()>;
+
+// Each entry runs once. Add new ones at the end and never change one that has been released.
+const MIGRATIONS: [Migration; 1] = [first_schema];
+
+// Before migrations were numbered, user_version held a hash of the schema, which is far above this.
+const MOST_MIGRATIONS: i32 = 10_000;
+
+const UNNUMBERED_COLUMNS: [(&str, &str, &str); 21] = [
+    ("chats", "archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "avatar", "TEXT"),
+    ("chats", "avatar_checked", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "dl_path", "TEXT"),
+    ("messages", "dl_key", "BLOB"),
+    ("messages", "dl_sha", "BLOB"),
+    ("messages", "dl_enc", "BLOB"),
+    ("messages", "dl_len", "INTEGER"),
+    ("messages", "dl_kind", "TEXT"),
+    ("messages", "mime", "TEXT"),
+    ("messages", "width", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "height", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "thumb", "BLOB"),
+    ("messages", "local_path", "TEXT"),
+    ("messages", "edited", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "revoked", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "expires", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "timer", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "mentions", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "muted_until", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "emptied", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
-const SCHEMA_VERSION: i32 = schema_version();
-
-const fn schema_version() -> i32 {
-    let mut hash = fingerprint(0x811c_9dc5, SCHEMA.as_bytes());
-    let mut ix = 0;
-    while ix < MIGRATIONS.len() {
-        hash = fingerprint(hash, MIGRATIONS[ix].as_bytes());
-        ix += 1;
+fn first_schema(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(SCHEMA)?;
+    db.execute_batch(SEARCH_REMOVED)?;
+    for (table, column, definition) in UNNUMBERED_COLUMNS {
+        let present = db
+            .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+            .exists(params![table, column])?;
+        if !present {
+            db.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+        }
     }
-    (hash >> 1) as i32
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS messages_by_expiry ON messages (expires) WHERE expires > 0;
+         INSERT OR IGNORE INTO search_queue (message) SELECT rowid FROM messages
+         WHERE text <> '' AND (ts << 30) | rowid NOT IN (SELECT id FROM message_search_docsize);",
+    )
 }
 
-const fn fingerprint(mut hash: u32, text: &[u8]) -> u32 {
-    let mut ix = 0;
-    while ix < text.len() {
-        hash = (hash ^ text[ix] as u32).wrapping_mul(0x0100_0193);
-        ix += 1;
+fn applied_migrations(db: &Connection) -> rusqlite::Result<i32> {
+    let version: i32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(if version > MOST_MIGRATIONS { 0 } else { version })
+}
+
+fn migrate(db: &Connection) -> rusqlite::Result<()> {
+    for (number, migration) in (1..).zip(MIGRATIONS) {
+        if applied_migrations(db)? >= number {
+            continue;
+        }
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        migration(&tx)?;
+        tx.pragma_update(None, "user_version", number)?;
+        tx.commit()?;
     }
-    hash
+    Ok(())
 }
 
 pub const THREAD_LIMIT: i64 = 400;
@@ -269,18 +295,7 @@ fn prepare(db: &Connection, path: &Path) -> rusqlite::Result<()> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(CONNECTION_SETUP)?;
     add_fold(db)?;
-    let version: i32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != SCHEMA_VERSION {
-        db.execute_batch(SCHEMA)?;
-        for migration in MIGRATIONS {
-            if let Err(error) = db.execute(migration, [])
-                && !error.to_string().contains("duplicate column")
-            {
-                return Err(error);
-            }
-        }
-        db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    }
+    migrate(db)?;
     secure_sidecars(path)
 }
 
@@ -528,7 +543,7 @@ pub fn clear_account(db: &Connection) -> rusqlite::Result<()> {
          DELETE FROM stars; DELETE FROM pins; DELETE FROM unsent_marks; DELETE FROM unsent_receipts;
          DELETE FROM receipts; DELETE FROM drafts; DELETE FROM stickers;",
     )?;
-    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(SEARCH_REMOVED)?;
     tx.commit()
 }
 
